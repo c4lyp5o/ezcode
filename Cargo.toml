@@ -1,0 +1,19 @@
+[package]
+name = "ezcode"
+version = "0.1.0"
+edition = "2024"
+description = "Diff-first terminal IDE in Rust for reviewing agent changes, editing code, and chatting with AI."
+license = "MIT"
+repository = "https://github.com/c4lyp5o/ezcode"
+homepage = "https://github.com/c4lyp5o/ezcode"
+keywords = ["tui", "ide", "diff", "git", "editor"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+ratatui = "0.30.2"
+serde_json = "1.0.154"
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+ureq = { version = "3", features = ["json"] }
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,317 @@
+use crate::config::AppConfig;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Formatter {
+    Preset(&'static str),
+    Custom(String),
+    None,
+}
+
+impl Formatter {
+    pub fn name(&self) -> &str {
+        match self {
+            Formatter::Preset(s) => s,
+            Formatter::Custom(cmd) => cmd.split_whitespace().next().unwrap_or("custom"),
+            Formatter::None => "none",
+        }
+    }
+}
+
+fn ext_of(path: &str) -> String {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_biome_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "json" | "jsonc" | "css"
+    )
+}
+
+fn is_prettier_ext(ext: &str) -> bool {
+    is_biome_ext(ext)
+        || matches!(
+            ext,
+            "html"
+                | "htm"
+                | "md"
+                | "markdown"
+                | "scss"
+                | "less"
+                | "yaml"
+                | "yml"
+                | "vue"
+                | "svelte"
+                | "graphql"
+        )
+}
+
+fn has_any(root: &Path, names: &[&str]) -> bool {
+    names.iter().any(|n| root.join(n).exists())
+}
+
+/// Find a binary in `node_modules/.bin` (handling `.cmd` / `.exe` on Windows) or in PATH.
+fn find_bin(root: &Path, name: &str) -> Option<PathBuf> {
+    let local_dir = root.join("node_modules").join(".bin");
+    #[cfg(windows)]
+    let candidates = [
+        format!("{name}.cmd"),
+        format!("{name}.exe"),
+        name.to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [name.to_string()];
+
+    for c in &candidates {
+        let p = local_dir.join(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for c in &candidates {
+                let p = dir.join(c);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn preset_from_str(s: &str) -> Option<&'static str> {
+    match s.trim().to_lowercase().as_str() {
+        "biome" => Some("biome"),
+        "prettier" => Some("prettier"),
+        "rustfmt" => Some("rustfmt"),
+        "gofmt" => Some("gofmt"),
+        "ruff" => Some("ruff"),
+        "black" => Some("black"),
+        "clang-format" => Some("clang-format"),
+        "shfmt" => Some("shfmt"),
+        _ => None,
+    }
+}
+
+/// Determine which formatter applies to `rel_path` in `root`.
+pub fn resolve(root: &Path, rel_path: &str, cfg: &AppConfig) -> Formatter {
+    let ext = ext_of(rel_path);
+    let override_val = cfg
+        .formatters
+        .get(&ext)
+        .or_else(|| cfg.formatters.get("*"))
+        .or_else(|| cfg.formatters.get("default"));
+
+    if let Some(val) = override_val {
+        let trimmed = val.trim();
+        if trimmed.is_empty() || matches!(trimmed.to_lowercase().as_str(), "none" | "off" | "false")
+        {
+            return Formatter::None;
+        }
+        if let Some(p) = preset_from_str(trimmed) {
+            return Formatter::Preset(p);
+        }
+        return Formatter::Custom(trimmed.to_string());
+    }
+
+    // Auto-detect based on project config files and available binaries
+    if is_biome_ext(&ext) || is_prettier_ext(&ext) {
+        let has_biome_cfg = has_any(root, &["biome.json", "biome.jsonc"]);
+        let has_prettier_cfg = has_any(
+            root,
+            &[
+                ".prettierrc",
+                ".prettierrc.json",
+                ".prettierrc.yml",
+                ".prettierrc.yaml",
+                ".prettierrc.js",
+                ".prettierrc.cjs",
+                ".prettierrc.mjs",
+                "prettier.config.js",
+                "prettier.config.cjs",
+                "prettier.config.mjs",
+            ],
+        );
+        if is_biome_ext(&ext)
+            && (has_biome_cfg
+                || root.join("node_modules/.bin/biome").exists()
+                || root.join("node_modules/.bin/biome.cmd").exists())
+        {
+            return Formatter::Preset("biome");
+        }
+        if has_prettier_cfg
+            || root.join("node_modules/.bin/prettier").exists()
+            || root.join("node_modules/.bin/prettier.cmd").exists()
+        {
+            return Formatter::Preset("prettier");
+        }
+        if is_biome_ext(&ext) && find_bin(root, "biome").is_some() {
+            return Formatter::Preset("biome");
+        }
+        if find_bin(root, "prettier").is_some() {
+            return Formatter::Preset("prettier");
+        }
+        return Formatter::None;
+    }
+
+    match ext.as_str() {
+        "rs" => Formatter::Preset("rustfmt"),
+        "go" => Formatter::Preset("gofmt"),
+        "py" => {
+            if find_bin(root, "ruff").is_some() {
+                Formatter::Preset("ruff")
+            } else {
+                Formatter::Preset("black")
+            }
+        }
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => Formatter::Preset("clang-format"),
+        "sh" | "bash" => Formatter::Preset("shfmt"),
+        _ => Formatter::None,
+    }
+}
+
+/// Format `content` using the resolved formatter for `rel_path`.
+/// Returns `Ok((formatted_text, formatter_name))` or `Err(message)`.
+pub fn format_buffer(
+    root: &Path,
+    rel_path: &str,
+    content: &str,
+    cfg: &AppConfig,
+) -> Result<(String, String), String> {
+    let fmt = resolve(root, rel_path, cfg);
+    match fmt {
+        Formatter::None => Err(format!(
+            "no formatter for .{}; configure format.<ext> in {}",
+            ext_of(rel_path),
+            crate::config::config_path_hint()
+        )),
+        Formatter::Preset(name) => {
+            let full_path = root.join(rel_path);
+            let file_str = full_path.to_string_lossy().into_owned();
+            let bin = find_bin(root, name).unwrap_or_else(|| PathBuf::from(name));
+            let args: Vec<String> = match name {
+                "biome" => vec!["format".into(), "--stdin-file-path".into(), file_str],
+                "prettier" => vec!["--stdin-filepath".into(), file_str],
+                "rustfmt" => vec![],
+                "gofmt" => vec![],
+                "ruff" => vec![
+                    "format".into(),
+                    "--stdin-filename".into(),
+                    file_str,
+                    "-".into(),
+                ],
+                "black" => vec!["-q".into(), "-".into()],
+                "clang-format" => vec![format!("--assume-filename={file_str}")],
+                "shfmt" => vec![],
+                _ => vec![],
+            };
+            let mut cmd = Command::new(&bin);
+            cmd.current_dir(root).args(&args);
+            run_stdin_stdout(cmd, content, name)
+        }
+        Formatter::Custom(template) => {
+            let full_path = root.join(rel_path);
+            let cmd_str = template
+                .replace("{file}", &full_path.to_string_lossy())
+                .replace("{rel}", rel_path)
+                .replace("{root}", &root.to_string_lossy());
+            let mut cmd = shell_cmd(&cmd_str);
+            cmd.current_dir(root);
+            let label = template
+                .split_whitespace()
+                .next()
+                .unwrap_or("custom")
+                .to_string();
+            run_stdin_stdout(cmd, content, &label)
+        }
+    }
+}
+
+fn shell_cmd(cmd_str: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd_str]);
+        c
+    }
+    #[cfg(not(windows))]
+    {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd_str]);
+        c
+    }
+}
+
+fn run_stdin_stdout(mut cmd: Command, input: &str, name: &str) -> Result<(String, String), String> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{name} not found or failed to start: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{name} failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if err.is_empty() {
+            format!("{name} exited with {}", out.status)
+        } else {
+            let first = err.lines().next().unwrap_or(&err);
+            format!("{name}: {first}")
+        };
+        return Err(msg);
+    }
+    let formatted = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok((formatted, name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_biome_and_prettier_by_project_files() {
+        let d = std::env::temp_dir().join(format!("ezcode-fmt-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut cfg = AppConfig::default();
+
+        std::fs::write(d.join("biome.json"), "{}").unwrap();
+        assert_eq!(resolve(&d, "src/app.ts", &cfg), Formatter::Preset("biome"));
+
+        // Explicit user override wins over auto-detection
+        cfg.formatters.insert("ts".into(), "prettier".into());
+        assert_eq!(
+            resolve(&d, "src/app.ts", &cfg),
+            Formatter::Preset("prettier")
+        );
+
+        // Custom command override
+        cfg.formatters.insert("txt".into(), "tr a-z A-Z".into());
+        assert_eq!(
+            resolve(&d, "notes.txt", &cfg),
+            Formatter::Custom("tr a-z A-Z".into())
+        );
+
+        #[cfg(not(windows))]
+        {
+            let (out, label) = format_buffer(&d, "notes.txt", "hello\n", &cfg).unwrap();
+            assert_eq!(out, "HELLO\n");
+            assert_eq!(label, "tr");
+        }
+
+        std::fs::remove_dir_all(&d).ok();
+    }
+}

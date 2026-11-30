@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to ezcode are listed here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-01
+
+### Added
+- Diff-first terminal IDE built in Rust with `ratatui` and `syntect`.
+- Five diff bases: all vs HEAD (including untracked files), staged, unstaged, last commit, and branch vs main.
+- Unified and side-by-side diff views with intra-line change emphasis, hunk navigation, and per-file reviewed tracking.
+- Built-in code editor with CRLF/LF preservation, undo/redo, auto-indent, bracketed paste, and mouse cursor placement.
+- Formatter integration with auto-detection for Biome, Prettier, `rustfmt`, `gofmt`, `ruff`, `black`, `clang-format`, and `shfmt`, plus custom commands and `format_on_save`.
+- Read-only AI assistant panel with an OpenAI-compatible agentic tool loop (`read_file`, `list_files`, `search`, `git_diff`, `git_log`, `git_show`) and `1`-`9` jump to `path:line` references.
+- Cross-platform support for Windows (native MSVC, `%APPDATA%\ezcode\config`, `.cmd` formatter resolution), Linux, and macOS.
+- Dark (default) and light themes following the ez house style, switchable with `t`.

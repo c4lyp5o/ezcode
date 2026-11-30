@@ -1,0 +1,451 @@
+use ratatui::style::Color;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::process::Command;
+
+pub type Seg = (Color, String);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Ctx,
+    Add,
+    Del,
+}
+
+#[derive(Clone, Debug)]
+pub struct DLine {
+    pub kind: Kind,
+    pub old: Option<u32>,
+    pub new: Option<u32>,
+    pub text: String,
+    /// char range that differs from the paired line (intra-line highlight)
+    pub emph: Option<(usize, usize)>,
+    pub hl: Vec<Seg>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Hunk {
+    pub header: String,
+    pub lines: Vec<DLine>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Status {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+impl Status {
+    pub fn letter(self) -> char {
+        match self {
+            Status::Modified => 'M',
+            Status::Added => 'A',
+            Status::Deleted => 'D',
+            Status::Renamed => 'R',
+            Status::Untracked => '?',
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FileDiff {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: Status,
+    pub hunks: Vec<Hunk>,
+    pub adds: usize,
+    pub dels: usize,
+    pub binary: bool,
+    pub hash: u64,
+}
+
+impl FileDiff {
+    fn new(path: String) -> Self {
+        FileDiff {
+            path,
+            old_path: None,
+            status: Status::Modified,
+            hunks: vec![],
+            adds: 0,
+            dels: 0,
+            binary: false,
+            hash: 0,
+        }
+    }
+
+    fn finish(&mut self) {
+        let mut h = DefaultHasher::new();
+        self.path.hash(&mut h);
+        self.binary.hash(&mut h);
+        for hunk in &mut self.hunks {
+            mark_emph(&mut hunk.lines);
+            for l in &hunk.lines {
+                match l.kind {
+                    Kind::Add => self.adds += 1,
+                    Kind::Del => self.dels += 1,
+                    Kind::Ctx => {}
+                }
+                (l.kind as u8).hash(&mut h);
+                l.text.hash(&mut h);
+            }
+        }
+        self.hash = h.finish();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Base {
+    /// working tree vs HEAD (staged + unstaged + untracked): what an agent changed
+    Worktree,
+    Staged,
+    Unstaged,
+    LastCommit,
+    /// working tree vs merge-base with main/master
+    Branch,
+}
+
+impl Base {
+    pub const ALL: [Base; 5] = [
+        Base::Worktree,
+        Base::Staged,
+        Base::Unstaged,
+        Base::LastCommit,
+        Base::Branch,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Base::Worktree => "all changes vs HEAD",
+            Base::Staged => "staged",
+            Base::Unstaged => "unstaged",
+            Base::LastCommit => "last commit",
+            Base::Branch => "branch vs main",
+        }
+    }
+
+    fn has_untracked(self) -> bool {
+        matches!(self, Base::Worktree | Base::Unstaged | Base::Branch)
+    }
+}
+
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+pub fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.quotepath=off", "-c", "color.ui=never"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn toplevel(dir: &Path) -> Option<std::path::PathBuf> {
+    git(dir, &["rev-parse", "--show-toplevel"]).map(|s| s.trim().into())
+}
+
+pub fn branch_name(root: &Path) -> String {
+    git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "(no commits)".into())
+}
+
+fn has_rev(root: &Path, rev: &str) -> bool {
+    git(root, &["rev-parse", "--verify", "--quiet", rev]).is_some()
+}
+
+fn merge_base(root: &Path) -> Option<String> {
+    for b in ["origin/main", "origin/master", "main", "master"] {
+        if has_rev(root, b)
+            && let Some(mb) = git(root, &["merge-base", "HEAD", b])
+        {
+            return Some(mb.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Raw diff text for the given base (empty when nothing to show).
+pub fn raw_diff(root: &Path, base: Base) -> String {
+    let head = has_rev(root, "HEAD");
+    let common = ["diff", "--no-color", "--no-ext-diff", "-M", "-U4"];
+    let mut args: Vec<&str> = common.to_vec();
+    let owned;
+    match base {
+        Base::Worktree => args.push(if head { "HEAD" } else { EMPTY_TREE }),
+        Base::Staged => {
+            args.push("--cached");
+            if !head {
+                args.push(EMPTY_TREE);
+            }
+        }
+        Base::Unstaged => {}
+        Base::LastCommit => {
+            if !head {
+                return String::new();
+            }
+            owned = if has_rev(root, "HEAD~1") {
+                "HEAD~1".to_string()
+            } else {
+                EMPTY_TREE.to_string()
+            };
+            args.push(&owned);
+            args.push("HEAD");
+        }
+        Base::Branch => {
+            owned = merge_base(root).unwrap_or_else(|| "HEAD".into());
+            args.push(&owned);
+        }
+    }
+    git(root, &args).unwrap_or_default()
+}
+
+pub fn untracked(root: &Path) -> Vec<String> {
+    git(root, &["ls-files", "--others", "--exclude-standard"])
+        .map(|s| s.lines().map(String::from).collect())
+        .unwrap_or_default()
+}
+
+pub fn all_files(root: &Path) -> Vec<String> {
+    let mut v: Vec<String> = git(
+        root,
+        &["ls-files", "--cached", "--others", "--exclude-standard"],
+    )
+    .map(|s| s.lines().map(String::from).collect())
+    .unwrap_or_default();
+    v.sort();
+    v.dedup();
+    v.retain(|p| root.join(p).is_file());
+    v
+}
+
+/// Returns (files, fingerprint). The fingerprint changes whenever visible content changes.
+pub fn load(root: &Path, base: Base) -> (Vec<FileDiff>, u64) {
+    let raw = raw_diff(root, base);
+    let mut fp = DefaultHasher::new();
+    raw.hash(&mut fp);
+    let mut files = parse_diff(&raw);
+    if base.has_untracked() {
+        for p in untracked(root) {
+            let full = root.join(&p);
+            let meta = std::fs::metadata(&full).ok();
+            let sig = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
+            (&p, sig).hash(&mut fp);
+            if let Some(f) = untracked_diff(&full, p) {
+                files.push(f);
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    (files, fp.finish())
+}
+
+fn untracked_diff(full: &Path, path: String) -> Option<FileDiff> {
+    let meta = std::fs::metadata(full).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut f = FileDiff::new(path);
+    f.status = Status::Untracked;
+    if meta.len() > 1_000_000 {
+        f.binary = true;
+    } else {
+        let bytes = std::fs::read(full).ok()?;
+        if bytes.contains(&0) {
+            f.binary = true;
+        } else {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<DLine> = text
+                .lines()
+                .enumerate()
+                .map(|(i, l)| DLine {
+                    kind: Kind::Add,
+                    old: None,
+                    new: Some(i as u32 + 1),
+                    text: clean(l),
+                    emph: None,
+                    hl: vec![],
+                })
+                .collect();
+            if !lines.is_empty() {
+                f.hunks.push(Hunk {
+                    header: format!("@@ -0,0 +1,{} @@ (untracked)", lines.len()),
+                    lines,
+                });
+            }
+        }
+    }
+    f.finish();
+    Some(f)
+}
+
+pub fn clean(s: &str) -> String {
+    s.trim_end_matches('\r').replace('\t', "    ")
+}
+
+fn parse_range(h: &str) -> (u32, u32) {
+    // "@@ -a,b +c,d @@ ..."
+    let mut old = 0;
+    let mut new = 0;
+    for tok in h.split_whitespace().skip(1).take(2) {
+        let num = tok[1..]
+            .split(',')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+        if tok.starts_with('-') {
+            old = num;
+        } else if tok.starts_with('+') {
+            new = num;
+        }
+    }
+    (old, new)
+}
+
+pub fn parse_diff(text: &str) -> Vec<FileDiff> {
+    let mut files = vec![];
+    let mut cur: Option<FileDiff> = None;
+    let (mut old, mut new) = (0u32, 0u32);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(mut f) = cur.take() {
+                f.finish();
+                files.push(f);
+            }
+            let path = rest.rsplit_once(" b/").map(|x| x.1).unwrap_or(rest);
+            cur = Some(FileDiff::new(path.to_string()));
+            continue;
+        }
+        let Some(f) = cur.as_mut() else { continue };
+        if f.hunks.is_empty() && !line.starts_with("@@") {
+            if line.starts_with("new file mode") {
+                f.status = Status::Added;
+            } else if line.starts_with("deleted file mode") {
+                f.status = Status::Deleted;
+            } else if let Some(p) = line.strip_prefix("rename from ") {
+                f.status = Status::Renamed;
+                f.old_path = Some(p.to_string());
+            } else if let Some(p) = line.strip_prefix("rename to ") {
+                f.path = p.to_string();
+            } else if line.starts_with("Binary files") || line.starts_with("GIT binary patch") {
+                f.binary = true;
+            } else if let Some(p) = line.strip_prefix("--- a/") {
+                if f.status != Status::Renamed {
+                    f.path = p.trim_end_matches('\t').to_string();
+                }
+            } else if let Some(p) = line.strip_prefix("+++ b/") {
+                f.path = p.trim_end_matches('\t').to_string();
+            }
+            continue;
+        }
+        if line.starts_with("@@") {
+            let (o, n) = parse_range(line);
+            old = o;
+            new = n;
+            f.hunks.push(Hunk {
+                header: line.to_string(),
+                lines: vec![],
+            });
+            continue;
+        }
+        let Some(h) = f.hunks.last_mut() else {
+            continue;
+        };
+        let (kind, body) = match line.chars().next() {
+            Some('+') => (Kind::Add, &line[1..]),
+            Some('-') => (Kind::Del, &line[1..]),
+            Some(' ') => (Kind::Ctx, &line[1..]),
+            None => (Kind::Ctx, ""),
+            _ => continue, // "\ No newline at end of file"
+        };
+        let (o, n) = match kind {
+            Kind::Add => (None, Some(new)),
+            Kind::Del => (Some(old), None),
+            Kind::Ctx => (Some(old), Some(new)),
+        };
+        if o.is_some() {
+            old += 1;
+        }
+        if n.is_some() {
+            new += 1;
+        }
+        h.lines.push(DLine {
+            kind,
+            old: o,
+            new: n,
+            text: clean(body),
+            emph: None,
+            hl: vec![],
+        });
+    }
+    if let Some(mut f) = cur.take() {
+        f.finish();
+        files.push(f);
+    }
+    files
+}
+
+/// For runs of deletions followed by additions, mark the differing middle of paired lines.
+fn mark_emph(lines: &mut [DLine]) {
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind != Kind::Del {
+            i += 1;
+            continue;
+        }
+        let ds = i;
+        while i < lines.len() && lines[i].kind == Kind::Del {
+            i += 1;
+        }
+        let as_ = i;
+        while i < lines.len() && lines[i].kind == Kind::Add {
+            i += 1;
+        }
+        let n = (as_ - ds).min(i - as_);
+        for k in 0..n {
+            let a: Vec<char> = lines[ds + k].text.chars().collect();
+            let b: Vec<char> = lines[as_ + k].text.chars().collect();
+            let p = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+            let s = a[p..]
+                .iter()
+                .rev()
+                .zip(b[p..].iter().rev())
+                .take_while(|(x, y)| x == y)
+                .count();
+            if p + s == 0 {
+                continue; // fully rewritten, line colour is enough
+            }
+            lines[ds + k].emph = Some((p, a.len() - s));
+            lines[as_ + k].emph = Some((p, b.len() - s));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const D: &str = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@ fn x\n keep\n-let a = 1;\n+let a = 2;\n tail\ndiff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n";
+
+    #[test]
+    fn parses() {
+        let f = parse_diff(D);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].path, "src/a.rs");
+        assert_eq!((f[0].adds, f[0].dels), (1, 1));
+        let l = &f[0].hunks[0].lines;
+        assert_eq!(l[1].old, Some(2));
+        assert_eq!(l[2].new, Some(2));
+        assert_eq!(l[1].emph, Some((8, 9)));
+        assert_eq!(f[1].status, Status::Added);
+    }
+}

@@ -1,0 +1,15 @@
+theme = dark
+
+format_on_save = true
+tab_width = 4
+
+base_url = https://api.openai.com/v1
+api_key = sk-your-key
+model = gpt-4o-mini
+
+format.ts,tsx,js,jsx,json = biome
+format.css,html,md,yaml = prettier
+format.rs = rustfmt
+format.go = gofmt
+format.py = ruff
+format.sql = sql-formatter --language postgresql

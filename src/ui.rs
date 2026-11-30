@@ -1,0 +1,983 @@
+use crate::app::{App, Focus, Row, View};
+use crate::chat::{self, Item};
+use crate::git::{DLine, Kind, Seg, Status};
+use crate::theme::{Palette, ThemeMode};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph};
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let p = app.palette();
+    // Fill canvas with semantic bg so there are no terminal-default gaps.
+    f.render_widget(
+        Block::new().style(Style::new().bg(p.bg).fg(p.ink)),
+        f.area(),
+    );
+
+    let [head, body, foot] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    draw_header(f, app, head);
+    let lw = (f.area().width / 4).clamp(26, 48);
+    if app.chat.open {
+        let cw = (f.area().width * 2 / 5).clamp(36, 80);
+        let [list, content, chat] = Layout::horizontal([
+            Constraint::Length(lw),
+            Constraint::Min(10),
+            Constraint::Length(cw),
+        ])
+        .areas(body);
+        draw_list(f, app, list);
+        draw_content(f, app, content);
+        draw_chat(f, app, chat);
+    } else {
+        let [list, content] =
+            Layout::horizontal([Constraint::Length(lw), Constraint::Min(10)]).areas(body);
+        draw_list(f, app, list);
+        draw_content(f, app, content);
+    }
+    draw_footer(f, app, foot);
+    if app.help {
+        draw_help(f, p);
+    }
+}
+
+fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let p = app.palette();
+    let (a, d, v) = app.totals();
+    let tab = |label: &'static str, on: bool| {
+        if on {
+            Span::styled(
+                format!(" {label} "),
+                Style::new()
+                    .fg(p.ink)
+                    .bg(p.raised)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                    .underline_color(p.accent),
+            )
+        } else {
+            Span::styled(format!(" {label} "), Style::new().fg(p.mute).bg(p.raised))
+        }
+    };
+    let name = app
+        .root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut header_spans = vec![
+        Span::styled(" ez ", Style::new().bg(p.accent).fg(p.accent_fg).bold()),
+        Span::styled(" ezcode", Style::new().fg(p.ink).bold()),
+        Span::styled(
+            format!(" v{} ", env!("CARGO_PKG_VERSION")),
+            Style::new().fg(p.mute),
+        ),
+        Span::styled("│", Style::new().fg(p.line_focus)),
+        tab("Diff", app.view == View::Diff),
+        tab("Files", app.view == View::Files),
+    ];
+    if app.editing {
+        header_spans.push(Span::styled(" · ", Style::new().fg(p.line_focus)));
+        header_spans.push(Span::styled("EDIT", Style::new().fg(p.ok).bold()));
+    }
+    header_spans.extend([
+        Span::styled("  │  ", Style::new().fg(p.line_focus)),
+        Span::styled(name, Style::new().fg(p.ink).bold()),
+        Span::styled(format!("  {}  ", app.branch), Style::new().fg(p.mute)),
+        Span::styled(
+            format!("[{}]", app.base().label()),
+            Style::new().fg(p.accent),
+        ),
+        Span::styled(
+            format!("  {} files ", app.files.len()),
+            Style::new().fg(p.dim),
+        ),
+        Span::styled(format!("+{a}"), Style::new().fg(p.ok)),
+        Span::raw(" "),
+        Span::styled(format!("-{d}"), Style::new().fg(p.bad)),
+        Span::styled(
+            format!("  reviewed {v}/{}", app.files.len()),
+            Style::new().fg(p.mute),
+        ),
+    ]);
+    let line = Line::from(header_spans);
+    f.render_widget(
+        Paragraph::new(line).style(Style::new().bg(p.raised).fg(p.ink)),
+        area,
+    );
+}
+
+fn key_hints<'a>(pairs: &[(&'a str, &'a str)], p: &Palette) -> Line<'a> {
+    let mut out = vec![Span::raw(" ")];
+    for (i, (k, label)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push(Span::styled("  ", Style::new().fg(p.mute)));
+        }
+        out.push(Span::styled(*k, Style::new().fg(p.dim).bold()));
+        out.push(Span::styled(format!(" {label}"), Style::new().fg(p.mute)));
+    }
+    Line::from(out)
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    let p = app.palette();
+    let line = if app.filtering {
+        Line::from(vec![
+            Span::styled(" /", Style::new().fg(p.accent).bold()),
+            Span::styled(app.filter.clone(), Style::new().fg(p.ink)),
+            Span::styled("█", Style::new().fg(p.accent)),
+        ])
+    } else if !app.msg.is_empty() {
+        Line::styled(format!(" {}", app.msg), Style::new().fg(p.warn))
+    } else if app.editing {
+        key_hints(
+            &[
+                ("Esc", "normal"),
+                ("Ctrl-S", "save"),
+                ("Ctrl-F", "format"),
+                ("Ctrl-Z", "undo"),
+                ("Ctrl-Y", "redo"),
+            ],
+            p,
+        )
+    } else {
+        let theme_lbl = match app.theme {
+            ThemeMode::Dark => "light",
+            ThemeMode::Light => "dark",
+        };
+        match app.view {
+            View::Diff => key_hints(
+                &[
+                    ("j/k", "scroll"),
+                    ("n/p", "hunk"),
+                    ("[/]", "file"),
+                    ("v", "reviewed"),
+                    ("s", "split"),
+                    ("b", "base"),
+                    ("Enter", "open"),
+                    ("i", "edit"),
+                    ("a", "AI"),
+                    ("t", theme_lbl),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ],
+                p,
+            ),
+            View::Files => key_hints(
+                &[
+                    ("j/k", "scroll"),
+                    ("i", "edit"),
+                    ("F", "format"),
+                    ("Ctrl-S", "save"),
+                    ("n/p", "change"),
+                    ("[/]", "file"),
+                    ("f", "diff"),
+                    ("a", "AI"),
+                    ("t", theme_lbl),
+                    ("?", "help"),
+                    ("q", "quit"),
+                ],
+                p,
+            ),
+        }
+    };
+    f.render_widget(
+        Paragraph::new(line).style(Style::new().bg(p.raised).fg(p.dim)),
+        area,
+    );
+}
+
+fn border_style(focused: bool, p: &Palette) -> Style {
+    Style::new().fg(if focused { p.accent } else { p.line_focus })
+}
+
+fn pane_block<'a>(title: impl Into<Line<'a>>, focused: bool, bg: Color, p: &Palette) -> Block<'a> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border_style(focused, p))
+        .style(Style::new().bg(bg).fg(p.ink))
+        .title(title)
+}
+
+fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
+    let p = app.palette();
+    let focused = app.focus == Focus::List;
+    let w = area.width.saturating_sub(2) as usize;
+    let mut items: Vec<ListItem> = vec![];
+    let title;
+    if app.view == View::Diff {
+        title = format!(
+            " Changes{} ",
+            if app.filter.is_empty() {
+                String::new()
+            } else {
+                format!(" /{}", app.filter)
+            }
+        );
+        for i in app.visible_diff() {
+            let fd = &app.files[i];
+            let (sc, col) = match fd.status {
+                Status::Added | Status::Untracked => (fd.status.letter(), p.ok),
+                Status::Deleted => ('D', p.bad),
+                Status::Renamed => ('R', p.accent),
+                Status::Modified => ('M', p.warn),
+            };
+            let stat = format!(" +{} -{}", fd.adds, fd.dels);
+            let seen = app.is_viewed(fd);
+            let avail = w.saturating_sub(stat.chars().count() + 4);
+            let path = fit_path(&fd.path, avail);
+            let pad = avail.saturating_sub(path.chars().count());
+            let (dir, base) = match path.rsplit_once('/') {
+                Some((d, b)) => (format!("{d}/"), b.to_string()),
+                None => (String::new(), path.clone()),
+            };
+            let tone = if seen {
+                Style::new().fg(p.mute)
+            } else {
+                Style::new().fg(p.ink)
+            };
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(format!("{sc} "), Style::new().fg(col).bold()),
+                Span::styled(if seen { "✓ " } else { "  " }, Style::new().fg(p.ok)),
+                Span::styled(dir, Style::new().fg(p.mute)),
+                Span::styled(base, tone),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(format!(" +{}", fd.adds), Style::new().fg(p.ok)),
+                Span::styled(format!(" -{}", fd.dels), Style::new().fg(p.bad)),
+            ])));
+        }
+    } else {
+        title = format!(
+            " Files{} ",
+            if app.filter.is_empty() {
+                String::new()
+            } else {
+                format!(" /{}", app.filter)
+            }
+        );
+        for i in app.visible_all() {
+            let path_str = &app.all[i];
+            let changed = app.files.iter().any(|f| f.path == *path_str);
+            let path = fit_path(path_str, w.saturating_sub(2));
+            let (dir, base) = match path.rsplit_once('/') {
+                Some((d, b)) => (format!("{d}/"), b.to_string()),
+                None => (String::new(), path.clone()),
+            };
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(if changed { "● " } else { "  " }, Style::new().fg(p.warn)),
+                Span::styled(dir, Style::new().fg(p.mute)),
+                Span::styled(base, Style::new().fg(p.ink)),
+            ])));
+        }
+    }
+    let n = items.len();
+    let title_line = Line::styled(
+        title,
+        Style::new().fg(if focused { p.ink } else { p.dim }).bold(),
+    );
+    let block = pane_block(title_line, focused, p.bg, p);
+    app.list_rect = area;
+    app.list_state.select(if n == 0 {
+        None
+    } else {
+        Some(app.sel().min(n - 1))
+    });
+    let list = List::new(items).block(block).highlight_style(
+        Style::new()
+            .bg(p.hover)
+            .fg(p.ink)
+            .add_modifier(Modifier::BOLD),
+    );
+    f.render_stateful_widget(list, area, &mut app.list_state);
+}
+
+fn fit_path(p: &str, max: usize) -> String {
+    let n = p.chars().count();
+    if n <= max || max < 4 {
+        return p.to_string();
+    }
+    let tail: String = p.chars().skip(n - (max - 1)).collect();
+    format!("…{tail}")
+}
+
+fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
+    let p = app.palette();
+    let focused = app.focus == Focus::Content;
+    let inner = area.inner(Margin::new(1, 1));
+    app.content_rect = inner;
+    app.view_h = inner.height as usize;
+    app.view_w = inner.width as usize;
+    let title = content_title(app, p);
+    let bstyle = if app.editing {
+        Style::new().fg(p.ok)
+    } else {
+        border_style(focused, p)
+    };
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(bstyle)
+        .style(Style::new().bg(p.surface).fg(p.ink))
+        .title(title);
+    if let Some(pos) = content_pos(app, p) {
+        block = block.title_top(pos.right_aligned());
+    }
+    f.render_widget(block, area);
+    let (h, w) = (inner.height as usize, inner.width as usize);
+    let lines = match app.view {
+        View::Diff => diff_lines(app, h, w, p),
+        View::Files => file_lines(app, h, w, p),
+    };
+    f.render_widget(
+        Paragraph::new(lines).style(Style::new().bg(p.surface).fg(p.ink)),
+        inner,
+    );
+    if app.editing
+        && app.view == View::Files
+        && let Some(o) = &app.open
+        && o.buf.row >= app.scroll
+        && o.buf.row < app.scroll + h
+    {
+        let vcol = o.buf.visual_col();
+        if vcol >= app.hscroll {
+            let cx = inner.x + 8 + (vcol - app.hscroll) as u16;
+            let cy = inner.y + (o.buf.row - app.scroll) as u16;
+            if cx < inner.x + inner.width && cy < inner.y + inner.height {
+                f.set_cursor_position((cx, cy));
+            }
+        }
+    }
+    if app.content_len() == 0 {
+        let m = if app.view == View::Diff {
+            "No changes for this diff base. Press b to switch base, f for files."
+        } else {
+            "No file"
+        };
+        f.render_widget(
+            Paragraph::new(m)
+                .style(Style::new().fg(p.mute).bg(p.surface))
+                .alignment(Alignment::Center),
+            inner.inner(Margin::new(0, inner.height / 2)),
+        );
+    }
+}
+
+fn content_pos(app: &App, p: &Palette) -> Option<Line<'static>> {
+    let total = app.content_len();
+    if total == 0 {
+        return None;
+    }
+    let pct = ((app.scroll + 1).min(total) * 100) / total;
+    Some(Line::styled(format!(" {pct}% "), Style::new().fg(p.mute)))
+}
+
+fn content_title(app: &App, p: &Palette) -> Line<'static> {
+    match app.view {
+        View::Diff => match app.cur_diff() {
+            Some(fd) => {
+                let mut s = vec![Span::styled(
+                    format!(" {} ", fd.path),
+                    Style::new().fg(p.ink).bold(),
+                )];
+                if let Some(o) = &fd.old_path {
+                    s.push(Span::styled(
+                        format!("(from {o}) "),
+                        Style::new().fg(p.mute),
+                    ));
+                }
+                s.push(Span::styled(
+                    format!("+{} ", fd.adds),
+                    Style::new().fg(p.ok),
+                ));
+                s.push(Span::styled(
+                    format!("-{} ", fd.dels),
+                    Style::new().fg(p.bad),
+                ));
+                if app.split {
+                    s.push(Span::styled("split ", Style::new().fg(p.mute)));
+                }
+                Line::from(s)
+            }
+            None => Line::styled(" Diff ", Style::new().fg(p.dim)),
+        },
+        View::Files => match &app.open {
+            Some(o) => {
+                let mut s = vec![Span::styled(
+                    format!(" {} ", o.path),
+                    Style::new().fg(p.ink).bold(),
+                )];
+                if o.buf.dirty {
+                    s.push(Span::styled("[+] ", Style::new().fg(p.warn).bold()));
+                }
+                if app.editing {
+                    s.push(Span::styled(
+                        format!("Ln {}, Col {} ", o.buf.row + 1, o.buf.col + 1),
+                        Style::new().fg(p.ok),
+                    ));
+                } else {
+                    s.push(Span::styled(
+                        format!("{}/{} ", (app.scroll + 1).min(o.lines.len()), o.lines.len()),
+                        Style::new().fg(p.mute),
+                    ));
+                }
+                if o.formatter != "none" {
+                    s.push(Span::styled(
+                        format!("fmt:{} ", o.formatter),
+                        Style::new().fg(p.mute),
+                    ));
+                }
+                Line::from(s)
+            }
+            None => Line::styled(" File ", Style::new().fg(p.dim)),
+        },
+    }
+}
+
+/// Horizontal slice of highlighted segments, with intra-line emphasis and padded background.
+fn spans(
+    segs: &[Seg],
+    text: &str,
+    emph: Option<(usize, usize)>,
+    skip: usize,
+    width: usize,
+    bgs: (Color, Color),
+    fallback_fg: Color,
+) -> Vec<Span<'static>> {
+    let (bg, ebg) = bgs;
+    let fallback = [(fallback_fg, text.to_string())];
+    let segs = if segs.is_empty() { &fallback[..] } else { segs };
+    let mut out: Vec<Span> = vec![];
+    let mut run = String::new();
+    let mut run_key: Option<(Color, bool)> = None;
+    let mut idx = 0usize;
+    let mut taken = 0usize;
+    let style = |fg: Color, em: bool| Style::new().fg(fg).bg(if em { ebg } else { bg });
+    'outer: for (fg, t) in segs {
+        for ch in t.chars() {
+            if idx >= skip {
+                if taken >= width {
+                    break 'outer;
+                }
+                let em = emph.is_some_and(|(a, b)| idx >= a && idx < b);
+                if run_key != Some((*fg, em)) {
+                    if let Some((c, e)) = run_key {
+                        out.push(Span::styled(std::mem::take(&mut run), style(c, e)));
+                    }
+                    run_key = Some((*fg, em));
+                }
+                run.push(ch);
+                taken += 1;
+            }
+            idx += 1;
+        }
+    }
+    if let Some((c, e)) = run_key {
+        out.push(Span::styled(run, style(c, e)));
+    }
+    if taken < width {
+        out.push(Span::styled(" ".repeat(width - taken), Style::new().bg(bg)));
+    }
+    out
+}
+
+fn bg_for(k: Kind, p: &Palette) -> (Color, Color) {
+    match k {
+        Kind::Add => (p.ok_dim, p.ok_emph),
+        Kind::Del => (p.bad_dim, p.bad_emph),
+        Kind::Ctx => (p.surface, p.surface),
+    }
+}
+
+fn num(n: Option<u32>, w: usize) -> String {
+    n.map_or(" ".repeat(w), |n| format!("{n:>w$}"))
+}
+
+fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> {
+    let Some(fd) = app.cur_diff() else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for row in app.rows.iter().skip(app.scroll).take(h) {
+        out.push(match row {
+            Row::Msg(m) => Line::styled(format!(" {m}"), Style::new().fg(p.mute).bg(p.surface)),
+            Row::Hunk(hi) => {
+                let t = &fd.hunks[*hi].header;
+                let mut s = format!(" {t}");
+                s.push_str(&" ".repeat(w.saturating_sub(s.chars().count())));
+                Line::styled(s, Style::new().fg(p.accent).bg(p.hunk_bg))
+            }
+            Row::Line(hi, li) => {
+                let l = &fd.hunks[*hi].lines[*li];
+                let (bg, ebg) = bg_for(l.kind, p);
+                let sign = match l.kind {
+                    Kind::Add => ('+', p.ok),
+                    Kind::Del => ('-', p.bad),
+                    Kind::Ctx => (' ', p.mute),
+                };
+                let mut v = vec![
+                    Span::styled(
+                        format!("{} {} ", num(l.old, 5), num(l.new, 5)),
+                        Style::new().fg(p.mute).bg(bg),
+                    ),
+                    Span::styled(
+                        format!("{} ", sign.0),
+                        Style::new().fg(sign.1).bg(bg).bold(),
+                    ),
+                ];
+                v.extend(spans(
+                    &l.hl,
+                    &l.text,
+                    l.emph,
+                    app.hscroll,
+                    w.saturating_sub(14),
+                    (bg, ebg),
+                    p.dim,
+                ));
+                Line::from(v)
+            }
+            Row::Pair(a, b) => {
+                let half = w.saturating_sub(1) / 2;
+                let mut v = side(fd, *a, half, app.hscroll, true, p);
+                v.push(Span::styled("│", Style::new().fg(p.line).bg(p.surface)));
+                v.extend(side(
+                    fd,
+                    *b,
+                    w.saturating_sub(1) - half,
+                    app.hscroll,
+                    false,
+                    p,
+                ));
+                Line::from(v)
+            }
+        });
+    }
+    out
+}
+
+fn side(
+    fd: &crate::git::FileDiff,
+    pos: Option<(usize, usize)>,
+    width: usize,
+    hs: usize,
+    left: bool,
+    p: &Palette,
+) -> Vec<Span<'static>> {
+    let code_w = width.saturating_sub(8);
+    let Some((h, l)) = pos else {
+        return vec![Span::styled(" ".repeat(width), Style::new().bg(p.empty_bg))];
+    };
+    let l: &DLine = &fd.hunks[h].lines[l];
+    let (bg, ebg) = bg_for(l.kind, p);
+    let n = if left { l.old } else { l.new };
+    let sign = match l.kind {
+        Kind::Add => '+',
+        Kind::Del => '-',
+        Kind::Ctx => ' ',
+    };
+    let mut v = vec![Span::styled(
+        format!("{} {sign} ", num(n, 5)),
+        Style::new().fg(p.mute).bg(bg),
+    )];
+    v.extend(spans(&l.hl, &l.text, l.emph, hs, code_w, (bg, ebg), p.dim));
+    v
+}
+
+fn file_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> {
+    let Some(o) = &app.open else { return vec![] };
+    let mut out = vec![];
+    for (i, segs) in o.lines.iter().enumerate().skip(app.scroll).take(h) {
+        let n = i as u32 + 1;
+        let ch = o.changed.contains(&n);
+        let bg = if ch { p.ok_dim } else { p.surface };
+        let mut v = vec![
+            Span::styled(format!("{n:>5} "), Style::new().fg(p.mute).bg(p.surface)),
+            Span::styled(
+                if ch { "▎" } else { " " },
+                Style::new().fg(p.ok).bg(p.surface),
+            ),
+            Span::styled(" ", Style::new().bg(bg)),
+        ];
+        v.extend(spans(
+            segs,
+            "",
+            None,
+            app.hscroll,
+            w.saturating_sub(8),
+            (bg, p.ok_dim),
+            p.dim,
+        ));
+        out.push(Line::from(v));
+    }
+    out
+}
+
+fn draw_help(f: &mut Frame, p: &Palette) {
+    let text = "\
+ Navigation
+   j/k ↑/↓      scroll (or move in list when list focused)
+   Ctrl-d/u     half page      Space/PgDn/PgUp   page
+   g / G        top / bottom   h/l  horizontal scroll
+   n / p        next / previous hunk (diff) or change (file)
+   ] / [        next / previous file  (also J / K)
+   Tab          focus list <-> content
+ Diff
+   b / B        cycle base: all vs HEAD, staged, unstaged, last commit, branch
+   s            unified <-> side-by-side
+   v            mark file reviewed (resets if the file changes again)
+   Enter        open file at cursor line   i  open & edit at cursor line
+ Editing & Formatting (Prettier, Biome, rustfmt, gofmt, ruff, custom)
+   i            enter Edit mode (Esc leaves Edit mode)
+   Ctrl-S       save file (preserves CRLF/LF; runs formatter if format_on_save=true)
+   Ctrl-F / F   format buffer (auto-detects biome/prettier/rustfmt or config)
+   Ctrl-Z / Y   undo / redo      click in editor to place cursor
+ AI & Appearance
+   a / A        ask AI (chat panel) / toggle panel   e explain   R review
+   1-9          jump to path:line refs in the AI's answer
+   /review /explain /summary /clear   chat commands; Esc leaves input, Ctrl-C cancels
+   t            toggle dark / light theme
+   f            switch Diff <-> Files    /  filter list    r refresh    q/Q quit
+
+ press any key";
+    let area = f.area();
+    let (w, h) = (84.min(area.width), 29.min(area.height));
+    let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(Line::styled(" ezcode help ", Style::new().fg(p.ink).bold()))
+        .border_style(Style::new().fg(p.accent))
+        .style(Style::new().bg(p.raised).fg(p.dim));
+    f.render_widget(Paragraph::new(text).block(block), r);
+}
+
+fn md_line(l: &str, in_code: bool, p: &Palette) -> Line<'static> {
+    if in_code {
+        return Line::styled(format!(" {l}"), Style::new().fg(p.ink).bg(p.raised));
+    }
+    let t = l.trim_start();
+    if t.starts_with('#') {
+        return Line::styled(
+            l.trim_start_matches('#').trim().to_string(),
+            Style::new().fg(p.accent).bold(),
+        );
+    }
+    let mut spans = vec![];
+    for (i, part) in l.split('`').enumerate() {
+        if i % 2 == 1 {
+            spans.push(Span::styled(
+                part.to_string(),
+                Style::new().fg(p.accent).bg(p.raised),
+            ));
+        } else {
+            spans.push(Span::styled(part.to_string(), Style::new().fg(p.ink)));
+        }
+    }
+    Line::from(spans)
+}
+
+fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
+    let p = app.palette();
+    let c = &app.chat;
+    let model = c
+        .cfg
+        .as_ref()
+        .map(|c| c.model.clone())
+        .unwrap_or_else(|| "not configured".into());
+    let title = Line::from(vec![
+        Span::styled(" AI ", Style::new().fg(p.ink).bold()),
+        Span::styled(format!("· {model} "), Style::new().fg(p.mute)),
+    ]);
+    let block = pane_block(title, c.typing, p.surface, p);
+    let inner = area.inner(Margin::new(1, 1));
+    f.render_widget(block, area);
+    let [log, input] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+    app.chat.rect = area;
+    let c = &app.chat;
+    let w = log.width as usize;
+    let mut lines: Vec<Line<'static>> = vec![];
+    if c.items.is_empty() {
+        for l in chat::wrap(
+            "Ask about the code or the diff. Try /review, /explain, /summary. The AI can read files, search and inspect git history (read-only).",
+            w,
+        ) {
+            lines.push(Line::styled(l, Style::new().fg(p.mute)));
+        }
+    }
+    for it in &c.items {
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        match it {
+            Item::User(t) => {
+                for (i, l) in chat::wrap(t, w.saturating_sub(2)).into_iter().enumerate() {
+                    lines.push(Line::styled(
+                        format!("{}{l}", if i == 0 { "› " } else { "  " }),
+                        Style::new().fg(p.accent).bold(),
+                    ));
+                }
+            }
+            Item::Assistant(t) => {
+                let mut code = false;
+                for raw in t.lines() {
+                    if raw.trim_start().starts_with("```") {
+                        code = !code;
+                        continue;
+                    }
+                    for l in chat::wrap(raw, w) {
+                        lines.push(md_line(&l, code, p));
+                    }
+                }
+            }
+            Item::Tool(t) => {
+                lines.pop();
+                for l in chat::wrap(&format!("⚙ {t}"), w) {
+                    lines.push(Line::styled(l, Style::new().fg(p.mute)));
+                }
+            }
+            Item::Error(t) => {
+                for l in chat::wrap(&format!("✗ {t}"), w) {
+                    lines.push(Line::styled(l, Style::new().fg(p.bad)));
+                }
+            }
+            Item::Info(t) => {
+                for l in t.lines() {
+                    for l in chat::wrap(l, w) {
+                        lines.push(Line::styled(l, Style::new().fg(p.warn)));
+                    }
+                }
+            }
+        }
+    }
+    if c.busy {
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let i = (c.started.elapsed().as_millis() / 100) as usize % frames.len();
+        lines.push(Line::styled(
+            format!("{} thinking… Esc/Ctrl-C cancels", frames[i]),
+            Style::new().fg(p.warn),
+        ));
+    } else if !c.refs.is_empty() {
+        lines.push(Line::raw(""));
+        for (i, (path, n)) in c.refs.iter().enumerate() {
+            lines.push(Line::from(vec![
+                Span::styled(format!("[{}] ", i + 1), Style::new().fg(p.warn).bold()),
+                Span::styled(
+                    format!("{path}:{n}"),
+                    Style::new().fg(p.accent).underlined(),
+                ),
+            ]));
+        }
+    }
+    let h = log.height as usize;
+    let max_up = lines.len().saturating_sub(h);
+    let up = c.scroll.min(max_up);
+    app.chat.scroll = up;
+    let start = lines.len().saturating_sub(h + up);
+    let shown: Vec<Line> = lines.into_iter().skip(start).take(h).collect();
+    f.render_widget(
+        Paragraph::new(shown).style(Style::new().bg(p.surface).fg(p.ink)),
+        log,
+    );
+
+    let c = &app.chat;
+    let [sep, line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(input);
+    f.render_widget(
+        Paragraph::new("─".repeat(sep.width as usize)).style(Style::new().fg(p.line).bg(p.surface)),
+        sep,
+    );
+    let cap = line.width.saturating_sub(3) as usize;
+    let n = c.input.chars().count();
+    let tail: String = c.input.chars().skip(n.saturating_sub(cap)).collect();
+    let l = if c.typing {
+        Line::from(vec![
+            Span::styled("› ", Style::new().fg(p.accent).bold()),
+            Span::styled(tail, Style::new().fg(p.ink)),
+            Span::styled("█", Style::new().fg(p.accent)),
+        ])
+    } else {
+        Line::styled("  press a to ask", Style::new().fg(p.mute))
+    };
+    f.render_widget(
+        Paragraph::new(l).style(Style::new().bg(p.raised).fg(p.ink)),
+        line,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::process::Command;
+
+    fn sh(dir: &std::path::Path, args: &[&str]) {
+        let s = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(s.status.success(), "{args:?}");
+    }
+
+    fn screen(t: &Terminal<TestBackend>) -> String {
+        let b = t.backend().buffer();
+        let w = b.area.width as usize;
+        b.content()
+            .chunks(w)
+            .map(|r| r.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    #[test]
+    fn renders_diff_split_and_files() {
+        let d = std::env::temp_dir().join(format!("ezcode-t-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.rs"), "fn main() {\n    let x = 1;\n}\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(
+            d.join("a.rs"),
+            "fn main() {\n    let x = 2;\n    println!(\"hi\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("new.txt"), "untracked\n").unwrap();
+
+        let mut app = App::new(d.clone());
+        let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("a.rs") && s.contains("new.txt"), "{s}");
+        assert!(s.contains("let x = 2;") && s.contains("let x = 1;"), "{s}");
+        assert!(s.contains("+2 -1"), "{s}");
+
+        app.key(ratatui::crossterm::event::KeyCode::Char('s').into());
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&t).contains("│"));
+
+        app.key(ratatui::crossterm::event::KeyCode::Enter.into());
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(app.view == View::Files && s.contains("println!"), "{s}");
+        println!("{s}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn renders_chat_panel_and_jumps_to_ref() {
+        let d = std::env::temp_dir().join(format!("ezcode-c-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.rs"), "one\ntwo\nthree\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.rs"), "one\n2\nthree\n").unwrap();
+        let mut app = App::new(d.clone());
+        app.chat.open = true;
+        app.chat.items.push(Item::User("why?".into()));
+        app.chat.items.push(Item::Tool("read a.rs".into()));
+        app.chat.items.push(Item::Assistant(
+            "It changes `a.rs:2`.\n```\ncode\n```".into(),
+        ));
+        app.chat.refs = chat::extract_refs("a.rs:2", &app.all);
+        let mut t = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(
+            s.contains("AI ·")
+                && s.contains("› why?")
+                && s.contains("⚙ read a.rs")
+                && s.contains("[1] a.rs:2"),
+            "{s}"
+        );
+        app.key(ratatui::crossterm::event::KeyCode::Char('1').into());
+        assert!(app.view == View::Files);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn edits_formats_and_saves_file() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let d = std::env::temp_dir().join(format!("ezcode-ed-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("note.txt"), "hello\n").unwrap();
+        std::fs::write(d.join(".ezcode"), "format.txt = tr a-z A-Z\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+
+        let mut app = App::new(d.clone());
+        app.key(KeyCode::Char('f').into()); // switch to Files
+        // select note.txt
+        let idx = app
+            .visible_all()
+            .iter()
+            .position(|&i| app.all[i] == "note.txt")
+            .unwrap();
+        app.select(idx);
+        app.key(KeyCode::Char('i').into()); // enter Edit mode
+        assert!(app.editing);
+        app.key(KeyCode::End.into());
+        app.key(KeyCode::Char('!').into());
+        assert!(app.is_dirty());
+
+        let mut t = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(
+            s.contains("EDIT") && s.contains("[+]") && s.contains("hello!"),
+            "{s}"
+        );
+
+        // Format with custom formatter from .ezcode
+        #[cfg(not(windows))]
+        {
+            app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+            assert_eq!(app.open.as_ref().unwrap().buf.lines[0], "HELLO!");
+        }
+
+        // Save with Ctrl-S
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(!app.is_dirty());
+        let on_disk = std::fs::read_to_string(d.join("note.txt")).unwrap();
+        #[cfg(not(windows))]
+        assert_eq!(on_disk, "HELLO!\n");
+        #[cfg(windows)]
+        assert_eq!(on_disk, "hello!\n");
+
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn toggles_dark_and_light_theme() {
+        let d = std::env::temp_dir().join(format!("ezcode-th-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.rs"), "fn main() {}\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.rs"), "fn main() { let x = 1; }\n").unwrap();
+
+        let mut app = App::new(d.clone());
+        assert_eq!(app.theme, ThemeMode::Dark);
+        app.key(ratatui::crossterm::event::KeyCode::Char('t').into());
+        assert_eq!(app.theme, ThemeMode::Light);
+        let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("ezcode") && s.contains("a.rs"), "{s}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn version_matches_version_md() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/VERSION.md"))
+            .expect("VERSION.md must exist");
+        let expected = format!("Current: v{}", env!("CARGO_PKG_VERSION"));
+        assert!(text.contains(&expected), "VERSION.md missing `{expected}`");
+    }
+}

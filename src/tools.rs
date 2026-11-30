@@ -1,0 +1,276 @@
+use crate::git::{self, Base};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const MAX_OUT: usize = 24_000;
+
+pub fn specs() -> Value {
+    let f = |name: &str, desc: &str, props: Value, req: Value| {
+        json!({"type":"function","function":{"name":name,"description":desc,
+            "parameters":{"type":"object","properties":props,"required":req}}})
+    };
+    json!([
+        f(
+            "read_file",
+            "Read a file from the repository with line numbers. Returns at most 400 lines; use start/end to page.",
+            json!({"path":{"type":"string"},"start":{"type":"integer","description":"1-based first line"},"end":{"type":"integer","description":"1-based last line"}}),
+            json!(["path"])
+        ),
+        f(
+            "list_files",
+            "List repository files (tracked and untracked, gitignore respected), optionally filtered by a substring.",
+            json!({"contains":{"type":"string"}}),
+            json!([])
+        ),
+        f(
+            "search",
+            "Search file contents with git grep (regex). Returns path:line:text matches.",
+            json!({"pattern":{"type":"string"},"path":{"type":"string","description":"optional path/dir to limit the search"},"ignore_case":{"type":"boolean"}}),
+            json!(["pattern"])
+        ),
+        f(
+            "git_diff",
+            "Show a unified diff. base: worktree (all changes vs HEAD, default), staged, unstaged, last_commit, branch (vs main/master merge-base). Untracked files are not included; read them with read_file.",
+            json!({"base":{"type":"string","enum":["worktree","staged","unstaged","last_commit","branch"]},"path":{"type":"string","description":"only this file"}}),
+            json!([])
+        ),
+        f(
+            "git_log",
+            "Show recent commits (oneline), optionally for a path.",
+            json!({"n":{"type":"integer"},"path":{"type":"string"}}),
+            json!([])
+        ),
+        f(
+            "git_show",
+            "Show a commit (stat and patch), optionally limited to a path.",
+            json!({"rev":{"type":"string"},"path":{"type":"string"}}),
+            json!(["rev"])
+        ),
+    ])
+}
+
+fn trunc(mut s: String) -> String {
+    if s.len() > MAX_OUT {
+        let mut cut = MAX_OUT;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("\n…[truncated]");
+    }
+    if s.trim().is_empty() {
+        "(no output)".into()
+    } else {
+        s
+    }
+}
+
+/// Resolve a repo-relative path, refusing anything that escapes the repository.
+fn safe_path(root: &Path, p: &str) -> Result<PathBuf, String> {
+    let trimmed = p.trim_start_matches("./").trim_start_matches(".\\");
+    let full = root.join(trimmed);
+    let canon = full
+        .canonicalize()
+        .map_err(|_| format!("no such path: {p}"))?;
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if canon.starts_with(&root) {
+        Ok(canon)
+    } else {
+        Err("path is outside the repository".into())
+    }
+}
+
+fn rel(root: &Path, p: &Path) -> String {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let s = p.strip_prefix(&root).unwrap_or(p).to_string_lossy();
+    s.replace('\\', "/")
+}
+
+fn run_git(root: &Path, args: &[&str]) -> String {
+    match Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["-c", "core.quotepath=off", "--no-pager"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(o) => {
+            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+            if !o.status.success() && s.is_empty() {
+                s = String::from_utf8_lossy(&o.stderr).into_owned();
+            }
+            s
+        }
+        Err(e) => format!("git failed: {e}"),
+    }
+}
+
+pub fn label(name: &str, args: &Value) -> String {
+    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    match name {
+        "read_file" => format!("read {}", s("path")),
+        "list_files" => format!("list files {}", s("contains")),
+        "search" => format!("search {}", s("pattern")),
+        "git_diff" => format!("diff {} {}", s("base"), s("path")),
+        "git_log" => format!("log {}", s("path")),
+        "git_show" => format!("show {}", s("rev")),
+        _ => name.to_string(),
+    }
+}
+
+pub fn run(root: &Path, name: &str, args_json: &Value, default_base: Base) -> String {
+    let s = |k: &str| args_json.get(k).and_then(Value::as_str).map(str::to_string);
+    let n = |k: &str| args_json.get(k).and_then(Value::as_u64);
+    let out = (|| -> Result<String, String> {
+        match name {
+            "read_file" => {
+                let path = s("path").ok_or("missing path")?;
+                let full = safe_path(root, &path)?;
+                let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+                if bytes.contains(&0) {
+                    return Err("binary file".into());
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let lines: Vec<&str> = text.lines().collect();
+                let start = n("start").unwrap_or(1).max(1) as usize;
+                let end = (n("end").map(|e| e as usize).unwrap_or(start + 399))
+                    .min(start + 399)
+                    .min(lines.len());
+                let mut out = format!("{} ({} lines)\n", rel(root, &full), lines.len());
+                for (i, l) in lines.iter().enumerate().take(end).skip(start - 1) {
+                    out.push_str(&format!("{:>5}| {l}\n", i + 1));
+                }
+                if end < lines.len() {
+                    out.push_str(&format!(
+                        "…{} more lines; call again with start={}\n",
+                        lines.len() - end,
+                        end + 1
+                    ));
+                }
+                Ok(out)
+            }
+            "list_files" => {
+                let needle = s("contains").unwrap_or_default().to_lowercase();
+                let files: Vec<String> = git::all_files(root)
+                    .into_iter()
+                    .filter(|p| p.to_lowercase().contains(&needle))
+                    .collect();
+                let total = files.len();
+                let mut out = files.into_iter().take(300).collect::<Vec<_>>().join("\n");
+                if total > 300 {
+                    out.push_str(&format!("\n…{} more, narrow with `contains`", total - 300));
+                }
+                Ok(out)
+            }
+            "search" => {
+                let pat = s("pattern").ok_or("missing pattern")?;
+                let mut gargs = vec!["grep", "-n", "-I", "--no-color", "-E", "--max-count", "20"];
+                if args_get_bool(args_json, "ignore_case") {
+                    gargs.push("-i");
+                }
+                gargs.extend(["-e", &pat]);
+                let p;
+                if let Some(path) = s("path") {
+                    p = safe_path(root, &path).map(|f| rel(root, &f))?;
+                    gargs.extend(["--", &p]);
+                }
+                let out = run_git(root, &gargs);
+                Ok(out.lines().take(120).collect::<Vec<_>>().join("\n"))
+            }
+            "git_diff" => {
+                let base = match s("base").as_deref() {
+                    Some("staged") => Base::Staged,
+                    Some("unstaged") => Base::Unstaged,
+                    Some("last_commit") => Base::LastCommit,
+                    Some("branch") => Base::Branch,
+                    Some("worktree") => Base::Worktree,
+                    _ => default_base,
+                };
+                let raw = git::raw_diff(root, base);
+                Ok(match s("path") {
+                    Some(p) => filter_diff(&raw, &p),
+                    None => raw,
+                })
+            }
+            "git_log" => {
+                let count = n("n").unwrap_or(15).min(50).to_string();
+                let mut a = vec!["log", "--oneline", "--decorate", "-n", &count];
+                let p = s("path");
+                if let Some(p) = &p {
+                    a.extend(["--", p]);
+                }
+                Ok(run_git(root, &a))
+            }
+            "git_show" => {
+                let rev = s("rev").ok_or("missing rev")?;
+                if rev.starts_with('-') {
+                    return Err("invalid rev".into());
+                }
+                let mut a = vec!["show", "--stat", "--patch", &rev];
+                let p = s("path");
+                if let Some(p) = &p {
+                    a.extend(["--", p]);
+                }
+                Ok(run_git(root, &a))
+            }
+            _ => Err(format!("unknown tool {name}")),
+        }
+    })();
+    trunc(out.unwrap_or_else(|e| format!("error: {e}")))
+}
+
+fn args_get_bool(a: &Value, k: &str) -> bool {
+    a.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn filter_diff(raw: &str, path: &str) -> String {
+    let path = path.trim_start_matches("./");
+    let mut out = String::new();
+    let mut keep = false;
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            keep = line.trim_end().ends_with(&format!(" b/{path}"));
+        }
+        if keep {
+            out.push_str(line);
+        }
+    }
+    if out.is_empty() {
+        format!("no diff for {path} in this base")
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_file_is_confined_to_repo() {
+        let root = std::env::current_dir().unwrap();
+        let ok = run(
+            &root,
+            "read_file",
+            &json!({"path": "Cargo.toml", "end": 2}),
+            Base::Worktree,
+        );
+        assert!(ok.contains("[package]"), "{ok}");
+        let bad = run(
+            &root,
+            "read_file",
+            &json!({"path": "../../etc/passwd"}),
+            Base::Worktree,
+        );
+        assert!(bad.starts_with("error"), "{bad}");
+        let bad = run(
+            &root,
+            "git_show",
+            &json!({"rev": "--output=x"}),
+            Base::Worktree,
+        );
+        assert!(bad.starts_with("error"), "{bad}");
+    }
+}

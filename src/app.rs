@@ -1,0 +1,1181 @@
+use crate::chat::{self, Chat, Item};
+use crate::config::AppConfig;
+use crate::editor::EditorBuf;
+use crate::fmt;
+use crate::git::{self, Base, FileDiff, Kind, Seg};
+use crate::hl::Highlighter;
+use crate::llm::{self, Ev};
+use crate::theme::{Palette, ThemeMode};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::widgets::ListState;
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::{Instant, SystemTime};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Diff,
+    Files,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    List,
+    Content,
+}
+
+pub type Pos = (usize, usize);
+
+pub enum Row {
+    Hunk(usize),
+    Line(usize, usize),
+    Pair(Option<Pos>, Option<Pos>),
+    Msg(String),
+}
+
+pub struct OpenFile {
+    pub path: String,
+    pub buf: EditorBuf,
+    pub binary: bool,
+    pub formatter: String,
+    pub lines: Vec<Vec<Seg>>,
+    pub changed: HashSet<u32>,
+    /// first row of each contiguous changed block
+    pub chunks: Vec<usize>,
+    mtime: Option<SystemTime>,
+}
+
+pub struct App {
+    pub root: PathBuf,
+    pub cfg: AppConfig,
+    pub theme: ThemeMode,
+    pub branch: String,
+    pub base_idx: usize,
+    pub view: View,
+    pub focus: Focus,
+    pub editing: bool,
+    pub files: Vec<FileDiff>,
+    fp: u64,
+    pub sel_diff: usize,
+    pub sel_files: usize,
+    pub list_state: ListState,
+    pub list_rect: Rect,
+    pub content_rect: Rect,
+    pub rows: Vec<Row>,
+    pub scroll: usize,
+    pub hscroll: usize,
+    pub split: bool,
+    pub viewed: HashMap<String, u64>,
+    pub all: Vec<String>,
+    pub filter: String,
+    pub filtering: bool,
+    pub open: Option<OpenFile>,
+    pub msg: String,
+    pub help: bool,
+    pub view_h: usize,
+    pub view_w: usize,
+    pub quit: bool,
+    pub hl: Highlighter,
+    pub chat: Chat,
+    last_check: Instant,
+}
+
+impl App {
+    pub fn new(root: PathBuf) -> Self {
+        let cfg = AppConfig::load(&root);
+        let ai_cfg = cfg.ai.clone();
+        let theme = cfg.theme;
+        let mut a = App {
+            branch: git::branch_name(&root),
+            cfg,
+            theme,
+            root,
+            base_idx: 0,
+            view: View::Diff,
+            focus: Focus::Content,
+            editing: false,
+            files: vec![],
+            fp: 0,
+            sel_diff: 0,
+            sel_files: 0,
+            list_state: ListState::default(),
+            list_rect: Rect::default(),
+            content_rect: Rect::default(),
+            rows: vec![],
+            scroll: 0,
+            hscroll: 0,
+            split: false,
+            viewed: HashMap::new(),
+            all: vec![],
+            filter: String::new(),
+            filtering: false,
+            open: None,
+            msg: String::new(),
+            help: false,
+            view_h: 20,
+            view_w: 80,
+            quit: false,
+            hl: Highlighter::new(),
+            chat: Chat::new(ai_cfg),
+            last_check: Instant::now(),
+        };
+        a.reload(true);
+        a
+    }
+
+    pub fn palette(&self) -> &'static Palette {
+        Palette::for_mode(self.theme)
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.theme = match self.theme {
+            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+        };
+        self.hl.diff(&mut self.files, self.theme);
+        self.rehighlight_open();
+        self.msg = match self.theme {
+            ThemeMode::Dark => "theme: dark".into(),
+            ThemeMode::Light => "theme: light".into(),
+        };
+    }
+
+    pub fn base(&self) -> Base {
+        Base::ALL[self.base_idx]
+    }
+
+    fn matches(&self, p: &str) -> bool {
+        self.filter.is_empty() || p.to_lowercase().contains(&self.filter.to_lowercase())
+    }
+
+    pub fn visible_diff(&self) -> Vec<usize> {
+        (0..self.files.len())
+            .filter(|&i| self.matches(&self.files[i].path))
+            .collect()
+    }
+
+    pub fn visible_all(&self) -> Vec<usize> {
+        (0..self.all.len())
+            .filter(|&i| self.matches(&self.all[i]))
+            .collect()
+    }
+
+    pub fn cur_diff(&self) -> Option<&FileDiff> {
+        let v = self.visible_diff();
+        v.get(self.sel_diff).map(|&i| &self.files[i])
+    }
+
+    fn cur_path(&self) -> Option<String> {
+        match self.view {
+            View::Diff => self.cur_diff().map(|f| f.path.clone()),
+            View::Files => {
+                let v = self.visible_all();
+                v.get(self.sel_files).map(|&i| self.all[i].clone())
+            }
+        }
+    }
+
+    pub fn is_viewed(&self, f: &FileDiff) -> bool {
+        self.viewed.get(&f.path) == Some(&f.hash)
+    }
+
+    /// Re-run git and rebuild state. Without `force`, only when something changed.
+    pub fn reload(&mut self, force: bool) {
+        let (mut files, fp) = git::load(&self.root, self.base());
+        let all = git::all_files(&self.root);
+        if !force && fp == self.fp && all == self.all {
+            return;
+        }
+        let keep = self.cur_diff().map(|f| (f.path.clone(), f.hash));
+        self.hl.diff(&mut files, self.theme);
+        self.files = files;
+        self.fp = fp;
+        self.all = all;
+        self.branch = git::branch_name(&self.root);
+        if let Some((p, _)) = &keep
+            && let Some(i) = self
+                .visible_diff()
+                .iter()
+                .position(|&i| self.files[i].path == *p)
+        {
+            self.sel_diff = i;
+        }
+        let n = self.visible_diff().len();
+        self.sel_diff = self.sel_diff.min(n.saturating_sub(1));
+        let n = self.visible_all().len();
+        self.sel_files = self.sel_files.min(n.saturating_sub(1));
+        let same =
+            keep.is_some_and(|(p, h)| self.cur_diff().is_some_and(|f| f.path == p && f.hash == h));
+        self.build_rows();
+        if !same && self.view == View::Diff {
+            self.scroll = 0;
+        }
+        if self.view == View::Files && !self.is_dirty() {
+            self.load_open(true);
+        }
+        self.clamp();
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.open.as_ref().is_some_and(|o| o.buf.dirty)
+    }
+
+    pub fn tick(&mut self) {
+        if self.last_check.elapsed().as_millis() < 1200 {
+            return;
+        }
+        self.last_check = Instant::now();
+        self.reload(false);
+        if self.view == View::Files
+            && !self.is_dirty()
+            && let Some(o) = &self.open
+        {
+            let m = std::fs::metadata(self.root.join(&o.path))
+                .and_then(|m| m.modified())
+                .ok();
+            if m != o.mtime {
+                self.load_open(true);
+            }
+        }
+    }
+
+    fn build_rows(&mut self) {
+        self.rows.clear();
+        let Some(f) = self.cur_diff() else { return };
+        let mut rows = vec![];
+        if f.binary {
+            rows.push(Row::Msg("binary or very large file".into()));
+        } else if f.hunks.is_empty() {
+            rows.push(Row::Msg(
+                "no textual changes (mode change or empty file)".into(),
+            ));
+        }
+        for (hi, h) in f.hunks.iter().enumerate() {
+            rows.push(Row::Hunk(hi));
+            if !self.split {
+                rows.extend((0..h.lines.len()).map(|li| Row::Line(hi, li)));
+                continue;
+            }
+            let mut i = 0;
+            while i < h.lines.len() {
+                match h.lines[i].kind {
+                    Kind::Ctx => {
+                        rows.push(Row::Pair(Some((hi, i)), Some((hi, i))));
+                        i += 1;
+                    }
+                    _ => {
+                        let ds = i;
+                        while i < h.lines.len() && h.lines[i].kind == Kind::Del {
+                            i += 1;
+                        }
+                        let as_ = i;
+                        while i < h.lines.len() && h.lines[i].kind == Kind::Add {
+                            i += 1;
+                        }
+                        let (nd, na) = (as_ - ds, i - as_);
+                        for k in 0..nd.max(na) {
+                            rows.push(Row::Pair(
+                                (k < nd).then_some((hi, ds + k)),
+                                (k < na).then_some((hi, as_ + k)),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        self.rows = rows;
+    }
+
+    fn highlight_buf(&self, path: &str, buf: &EditorBuf, binary: bool) -> Vec<Vec<Seg>> {
+        let p = self.palette();
+        if binary {
+            return vec![vec![(p.mute, "<binary file>".into())]];
+        }
+        let cleaned: Vec<String> = buf.lines.iter().map(|l| git::clean(l)).collect();
+        if cleaned.len() > 20_000 {
+            cleaned.into_iter().map(|l| vec![(p.dim, l)]).collect()
+        } else {
+            let refs: Vec<&str> = cleaned.iter().map(String::as_str).collect();
+            self.hl.lines(path, &refs, self.theme)
+        }
+    }
+
+    fn rehighlight_open(&mut self) {
+        let Some(o) = &self.open else { return };
+        let hl = self.highlight_buf(&o.path, &o.buf, o.binary);
+        if let Some(o) = &mut self.open {
+            o.lines = hl;
+        }
+    }
+
+    fn load_open(&mut self, keep_scroll: bool) {
+        let Some(path) = self.cur_path() else {
+            self.open = None;
+            return;
+        };
+        let full = self.root.join(&path);
+        let mtime = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
+        let bytes = std::fs::read(&full).unwrap_or_default();
+        let binary = bytes.contains(&0);
+        let buf = if binary {
+            EditorBuf::from_bytes(b"")
+        } else {
+            EditorBuf::from_bytes(&bytes)
+        };
+        let lines = self.highlight_buf(&path, &buf, binary);
+        let formatter = fmt::resolve(&self.root, &path, &self.cfg)
+            .name()
+            .to_string();
+        let changed: HashSet<u32> = self
+            .files
+            .iter()
+            .find(|f| f.path == path)
+            .map(|f| {
+                f.hunks
+                    .iter()
+                    .flat_map(|h| &h.lines)
+                    .filter(|l| l.kind == Kind::Add)
+                    .filter_map(|l| l.new)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut sorted: Vec<u32> = changed.iter().copied().collect();
+        sorted.sort_unstable();
+        let mut chunks = vec![];
+        let mut prev = 0;
+        for n in sorted {
+            if prev == 0 || n != prev + 1 {
+                chunks.push(n as usize - 1);
+            }
+            prev = n;
+        }
+        self.open = Some(OpenFile {
+            path,
+            buf,
+            binary,
+            formatter,
+            lines,
+            changed,
+            chunks,
+            mtime,
+        });
+        if !keep_scroll {
+            self.scroll = 0;
+            self.hscroll = 0;
+        }
+        self.clamp();
+    }
+
+    pub fn content_len(&self) -> usize {
+        match self.view {
+            View::Diff => self.rows.len(),
+            View::Files => self.open.as_ref().map_or(0, |o| o.lines.len()),
+        }
+    }
+
+    fn clamp(&mut self) {
+        self.scroll = self.scroll.min(self.content_len().saturating_sub(1));
+    }
+
+    pub fn scroll_by(&mut self, d: isize) {
+        self.scroll = self.scroll.saturating_add_signed(d);
+        self.clamp();
+    }
+
+    fn list_len(&self) -> usize {
+        match self.view {
+            View::Diff => self.visible_diff().len(),
+            View::Files => self.visible_all().len(),
+        }
+    }
+
+    pub fn sel(&self) -> usize {
+        match self.view {
+            View::Diff => self.sel_diff,
+            View::Files => self.sel_files,
+        }
+    }
+
+    pub fn select(&mut self, i: usize) {
+        self.editing = false;
+        let n = self.list_len();
+        let i = i.min(n.saturating_sub(1));
+        match self.view {
+            View::Diff => self.sel_diff = i,
+            View::Files => self.sel_files = i,
+        }
+        self.scroll = 0;
+        self.hscroll = 0;
+        match self.view {
+            View::Diff => self.build_rows(),
+            View::Files => self.load_open(false),
+        }
+    }
+
+    fn select_delta(&mut self, d: isize) {
+        let n = self.list_len();
+        if n == 0 {
+            return;
+        }
+        self.select(self.sel().saturating_add_signed(d).min(n - 1));
+    }
+
+    fn jump_change(&mut self, forward: bool) {
+        let starts: Vec<usize> = match self.view {
+            View::Diff => self
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| matches!(r, Row::Hunk(_)))
+                .map(|(i, _)| i)
+                .collect(),
+            View::Files => self
+                .open
+                .as_ref()
+                .map(|o| o.chunks.clone())
+                .unwrap_or_default(),
+        };
+        let target = if forward {
+            starts.iter().find(|&&s| s > self.scroll)
+        } else {
+            starts.iter().rev().find(|&&s| s < self.scroll)
+        };
+        match target {
+            Some(&t) => self.scroll = t,
+            None if forward => self.next_file_hint(),
+            None => self.msg = "first change".into(),
+        }
+        self.clamp();
+    }
+
+    fn next_file_hint(&mut self) {
+        self.msg = "last change in file — ] for next file".into();
+    }
+
+    fn set_base(&mut self, i: usize) {
+        self.base_idx = i % Base::ALL.len();
+        self.sel_diff = 0;
+        self.reload(true);
+        self.select(0);
+        self.msg = format!("diff: {}", self.base().label());
+    }
+
+    fn open_at_cursor(&mut self, start_edit: bool) {
+        let Some(f) = self.cur_diff() else { return };
+        let path = f.path.clone();
+        let line = self.rows[self.scroll.min(self.rows.len().saturating_sub(1))..]
+            .iter()
+            .find_map(|r| match r {
+                Row::Line(h, l) => f.hunks[*h].lines[*l].new,
+                Row::Pair(_, Some((h, l))) | Row::Pair(Some((h, l)), _) => {
+                    f.hunks[*h].lines[*l].new
+                }
+                _ => None,
+            })
+            .unwrap_or(1);
+        if !self.root.join(&path).is_file() {
+            self.msg = "file no longer exists (deleted)".into();
+            return;
+        }
+        self.filter.clear();
+        self.view = View::Files;
+        let Some(i) = self.visible_all().iter().position(|&i| self.all[i] == path) else {
+            self.view = View::Diff;
+            return;
+        };
+        self.select(i);
+        let row = (line as usize).saturating_sub(1);
+        if let Some(o) = &mut self.open {
+            o.buf.row = row;
+            o.buf.col = 0;
+            o.buf.clamp_cursor();
+        }
+        self.scroll = row.saturating_sub(3);
+        self.focus = Focus::Content;
+        self.clamp();
+        if start_edit {
+            self.enter_edit();
+        }
+    }
+
+    pub fn enter_edit(&mut self) {
+        if self.view == View::Diff {
+            self.open_at_cursor(true);
+            return;
+        }
+        let Some(o) = &mut self.open else { return };
+        if o.binary {
+            self.msg = "cannot edit binary file".into();
+            return;
+        }
+        if o.buf.row < self.scroll || o.buf.row >= self.scroll + self.view_h.max(1) {
+            o.buf.row = self.scroll;
+            o.buf.clamp_cursor();
+        }
+        self.editing = true;
+        self.focus = Focus::Content;
+        self.ensure_cursor_visible();
+    }
+
+    fn ensure_cursor_visible(&mut self) {
+        let Some(o) = &self.open else { return };
+        let h = self.view_h.max(1);
+        if o.buf.row < self.scroll {
+            self.scroll = o.buf.row;
+        } else if o.buf.row >= self.scroll + h {
+            self.scroll = o.buf.row + 1 - h;
+        }
+        let code_w = self.view_w.saturating_sub(8).max(1);
+        let vcol = o.buf.visual_col();
+        if vcol < self.hscroll {
+            self.hscroll = vcol;
+        } else if vcol >= self.hscroll + code_w {
+            self.hscroll = vcol + 1 - code_w;
+        }
+    }
+
+    pub fn format_open(&mut self) -> bool {
+        let (path, content) = match &self.open {
+            Some(o) if !o.binary => (o.path.clone(), o.buf.to_text()),
+            Some(_) => {
+                self.msg = "cannot format binary file".into();
+                return false;
+            }
+            None => return false,
+        };
+        match fmt::format_buffer(&self.root, &path, &content, &self.cfg) {
+            Ok((formatted, tool)) => {
+                if let Some(o) = &mut self.open {
+                    o.buf.replace_all(&formatted);
+                }
+                self.rehighlight_open();
+                self.ensure_cursor_visible();
+                self.msg = format!("formatted with {tool}");
+                true
+            }
+            Err(e) => {
+                self.msg = e;
+                false
+            }
+        }
+    }
+
+    pub fn save_open(&mut self) {
+        if self.cfg.format_on_save && self.open.as_ref().is_some_and(|o| !o.binary) {
+            let _ = self.format_open();
+        }
+        let Some(o) = &mut self.open else { return };
+        if o.binary {
+            return;
+        }
+        let full = self.root.join(&o.path);
+        match o.buf.save(&full) {
+            Ok(()) => {
+                o.mtime = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
+                let saved_path = o.path.clone();
+                let prev_row = o.buf.row;
+                let prev_col = o.buf.col;
+                self.reload(true);
+                if let Some(o) = &mut self.open {
+                    o.buf.row = prev_row;
+                    o.buf.col = prev_col;
+                    o.buf.clamp_cursor();
+                }
+                self.msg = format!("saved {saved_path}");
+            }
+            Err(e) => {
+                self.msg = format!("save failed: {e}");
+            }
+        }
+    }
+
+    fn edit_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let page = self.view_h.max(2);
+        let tab_w = self.cfg.tab_width;
+        match k.code {
+            KeyCode::Esc => {
+                self.editing = false;
+                return;
+            }
+            KeyCode::Char('s') if ctrl => {
+                self.save_open();
+                return;
+            }
+            KeyCode::Char('f') if ctrl => {
+                self.format_open();
+                return;
+            }
+            KeyCode::Char('z') if ctrl => {
+                if let Some(o) = &mut self.open
+                    && o.buf.undo()
+                {
+                    self.rehighlight_open();
+                    self.ensure_cursor_visible();
+                }
+                return;
+            }
+            KeyCode::Char('y') if ctrl => {
+                if let Some(o) = &mut self.open
+                    && o.buf.redo()
+                {
+                    self.rehighlight_open();
+                    self.ensure_cursor_visible();
+                }
+                return;
+            }
+            KeyCode::Left if ctrl => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_word_left();
+                }
+            }
+            KeyCode::Right if ctrl => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_word_right();
+                }
+            }
+            KeyCode::Home if ctrl => {
+                if let Some(o) = &mut self.open {
+                    o.buf.row = 0;
+                    o.buf.col = 0;
+                }
+            }
+            KeyCode::End if ctrl => {
+                if let Some(o) = &mut self.open {
+                    o.buf.row = o.buf.lines.len().saturating_sub(1);
+                    o.buf.move_end();
+                }
+            }
+            KeyCode::Up => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_up(1);
+                }
+            }
+            KeyCode::Down => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_down(1);
+                }
+            }
+            KeyCode::Left => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_left();
+                }
+            }
+            KeyCode::Right => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_right();
+                }
+            }
+            KeyCode::Home => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_home();
+                }
+            }
+            KeyCode::End => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_end();
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_up(page.saturating_sub(2));
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(o) = &mut self.open {
+                    o.buf.move_down(page.saturating_sub(2));
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(o) = &mut self.open {
+                    o.buf.newline();
+                }
+                self.rehighlight_open();
+            }
+            KeyCode::Tab => {
+                if let Some(o) = &mut self.open {
+                    o.buf.insert_tab(tab_w);
+                }
+                self.rehighlight_open();
+            }
+            KeyCode::Backspace => {
+                if let Some(o) = &mut self.open {
+                    o.buf.backspace();
+                }
+                self.rehighlight_open();
+            }
+            KeyCode::Delete => {
+                if let Some(o) = &mut self.open {
+                    o.buf.delete();
+                }
+                self.rehighlight_open();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                if let Some(o) = &mut self.open {
+                    o.buf.insert_char(c);
+                }
+                self.rehighlight_open();
+            }
+            _ => {}
+        }
+        self.ensure_cursor_visible();
+    }
+
+    fn toggle_viewed(&mut self) {
+        let Some(f) = self.cur_diff() else { return };
+        let (p, h) = (f.path.clone(), f.hash);
+        if self.viewed.get(&p) == Some(&h) {
+            self.viewed.remove(&p);
+        } else {
+            self.viewed.insert(p, h);
+            // advance to the next file that is not yet viewed
+            let vis = self.visible_diff();
+            let next =
+                (self.sel_diff + 1..vis.len()).find(|&k| !self.is_viewed(&self.files[vis[k]]));
+            if let Some(k) = next {
+                self.select(k);
+            }
+        }
+    }
+
+    fn switch_view(&mut self) {
+        self.editing = false;
+        self.view = if self.view == View::Diff {
+            View::Files
+        } else {
+            View::Diff
+        };
+        self.filter.clear();
+        self.scroll = 0;
+        match self.view {
+            View::Diff => self.build_rows(),
+            View::Files => {
+                if let Some(p) = self.cur_diff().map(|f| f.path.clone())
+                    && let Some(i) = self.visible_all().iter().position(|&i| self.all[i] == p)
+                {
+                    self.sel_files = i;
+                }
+                self.load_open(false);
+            }
+        }
+    }
+
+    pub fn key(&mut self, k: KeyEvent) {
+        self.msg.clear();
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.help {
+            self.help = false;
+            return;
+        }
+        if self.chat.typing {
+            self.chat_key(k);
+            return;
+        }
+        if self.editing {
+            self.edit_key(k);
+            return;
+        }
+        if self.filtering {
+            match k.code {
+                KeyCode::Esc => {
+                    self.filter.clear();
+                    self.filtering = false;
+                }
+                KeyCode::Enter => self.filtering = false,
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                }
+                KeyCode::Char(c) if !ctrl => self.filter.push(c),
+                _ => {}
+            }
+            self.select(0);
+            return;
+        }
+        let page = self.view_h.max(2) as isize;
+        match k.code {
+            KeyCode::Char('c') if ctrl => self.quit = true,
+            KeyCode::Char('Q') => self.quit = true,
+            KeyCode::Char('q') => {
+                if self.is_dirty() {
+                    self.msg = "unsaved changes — Ctrl-S to save, Q to quit without saving".into();
+                } else {
+                    self.quit = true;
+                }
+            }
+            KeyCode::Char('s') if ctrl && self.view == View::Files => self.save_open(),
+            KeyCode::Char('f') if ctrl && self.view == View::Files => {
+                self.format_open();
+            }
+            KeyCode::Char('i') => self.enter_edit(),
+            KeyCode::Char('F') if self.view == View::Files => {
+                self.format_open();
+            }
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.select(0);
+            }
+            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('a') => {
+                self.chat.open = true;
+                self.chat.typing = true;
+            }
+            KeyCode::Char('A') => {
+                self.chat.open = !self.chat.open;
+                self.chat.typing = false;
+            }
+            KeyCode::Char('e') if self.view == View::Diff => self.chat_send("/explain".into()),
+            KeyCode::Char('R') => self.chat_send("/review".into()),
+            KeyCode::Char(c @ '1'..='9') if self.chat.open && !self.chat.refs.is_empty() => {
+                self.open_ref(c as usize - '1' as usize)
+            }
+            KeyCode::Esc if self.chat.busy => self.chat.cancel.store(true, Ordering::Relaxed),
+            KeyCode::Char('/') => {
+                self.filtering = true;
+                self.focus = Focus::List;
+            }
+            KeyCode::Tab => {
+                self.focus = if self.focus == Focus::List {
+                    Focus::Content
+                } else {
+                    Focus::List
+                }
+            }
+            KeyCode::Char('f') => self.switch_view(),
+            KeyCode::Char('t') => self.toggle_theme(),
+            KeyCode::Char('b') => self.set_base(self.base_idx + 1),
+            KeyCode::Char('B') => self.set_base(self.base_idx + Base::ALL.len() - 1),
+            KeyCode::Char('s') if self.view == View::Diff => {
+                self.split = !self.split;
+                self.build_rows();
+                self.scroll = 0;
+                self.msg = if self.split {
+                    "side-by-side".into()
+                } else {
+                    "unified".into()
+                };
+            }
+            KeyCode::Char('r') => {
+                self.cfg = AppConfig::load(&self.root);
+                self.chat.cfg = self.cfg.ai.clone();
+                self.reload(true);
+                self.msg = "refreshed".into();
+            }
+            KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
+            KeyCode::Char(']') | KeyCode::Char('J') => self.select_delta(1),
+            KeyCode::Char('[') | KeyCode::Char('K') => self.select_delta(-1),
+            KeyCode::Char('n') => self.jump_change(true),
+            KeyCode::Char('p') | KeyCode::Char('N') => self.jump_change(false),
+            KeyCode::Enter => {
+                if self.view == View::Diff && self.focus == Focus::Content {
+                    self.open_at_cursor(false);
+                } else {
+                    self.focus = Focus::Content;
+                }
+            }
+            KeyCode::Char('d') if ctrl => self.scroll_by(page / 2),
+            KeyCode::Char('u') if ctrl => self.scroll_by(-page / 2),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_by(page - 2),
+            KeyCode::PageUp => self.scroll_by(-(page - 2)),
+            KeyCode::Char('h') | KeyCode::Left => self.hscroll = self.hscroll.saturating_sub(8),
+            KeyCode::Char('l') | KeyCode::Right => self.hscroll += 8,
+            KeyCode::Char('0') => self.hscroll = 0,
+            KeyCode::Char('g') | KeyCode::Home => {
+                if self.focus == Focus::List {
+                    self.select(0)
+                } else {
+                    self.scroll = 0
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                if self.focus == Focus::List {
+                    self.select(usize::MAX)
+                } else {
+                    self.scroll = self.content_len().saturating_sub(1)
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self.focus == Focus::List {
+                    self.select_delta(1)
+                } else {
+                    self.scroll_by(1)
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.focus == Focus::List {
+                    self.select_delta(-1)
+                } else {
+                    self.scroll_by(-1)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn mouse(&mut self, m: MouseEvent) {
+        let c = self.chat.rect;
+        let in_chat = self.chat.open
+            && m.column >= c.x
+            && m.column < c.x + c.width
+            && m.row >= c.y
+            && m.row < c.y + c.height;
+        match m.kind {
+            MouseEventKind::ScrollDown if in_chat => {
+                self.chat.scroll = self.chat.scroll.saturating_sub(3)
+            }
+            MouseEventKind::ScrollUp if in_chat => self.chat.scroll += 3,
+            MouseEventKind::ScrollDown => self.scroll_by(3),
+            MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::Down(_) => {
+                let r = self.list_rect;
+                if m.column >= r.x
+                    && m.column < r.x + r.width
+                    && m.row > r.y
+                    && m.row < r.y + r.height
+                {
+                    let i = self.list_state.offset() + (m.row - r.y - 1) as usize;
+                    if i < self.list_len() {
+                        self.select(i);
+                        self.focus = Focus::List;
+                    }
+                } else if self.view == View::Files {
+                    let cr = self.content_rect;
+                    if m.column >= cr.x
+                        && m.column < cr.x + cr.width
+                        && m.row >= cr.y
+                        && m.row < cr.y + cr.height
+                    {
+                        let target_row = self.scroll + (m.row - cr.y) as usize;
+                        let vis_col = (m.column - cr.x).saturating_sub(8) as usize + self.hscroll;
+                        if let Some(o) = &mut self.open
+                            && !o.binary
+                        {
+                            o.buf.row = target_row.min(o.buf.lines.len().saturating_sub(1));
+                            o.buf.col = o.buf.char_col_from_visual(o.buf.row, vis_col);
+                            self.focus = Focus::Content;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn totals(&self) -> (usize, usize, usize) {
+        let a = self.files.iter().map(|f| f.adds).sum();
+        let d = self.files.iter().map(|f| f.dels).sum();
+        let v = self.files.iter().filter(|f| self.is_viewed(f)).count();
+        (a, d, v)
+    }
+
+    pub fn paste(&mut self, s: &str) {
+        if self.chat.typing {
+            self.chat.input.push_str(&s.replace(['\r', '\n'], " "));
+        } else if self.editing {
+            if let Some(o) = &mut self.open {
+                o.buf.insert_str(s);
+            }
+            self.rehighlight_open();
+            self.ensure_cursor_visible();
+        }
+    }
+
+    fn chat_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => self.chat.typing = false,
+            KeyCode::Char('c') if ctrl => {
+                if self.chat.busy {
+                    self.chat.cancel.store(true, Ordering::Relaxed);
+                } else {
+                    self.chat.typing = false;
+                }
+            }
+            KeyCode::Char('u') if ctrl => self.chat.input.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let t = self.chat.input.trim_end().len();
+                let cut = self.chat.input[..t].rfind(' ').map_or(0, |i| i + 1);
+                self.chat.input.truncate(cut);
+            }
+            KeyCode::Backspace => {
+                self.chat.input.pop();
+            }
+            KeyCode::PageUp => self.chat.scroll += 8,
+            KeyCode::PageDown => self.chat.scroll = self.chat.scroll.saturating_sub(8),
+            KeyCode::Enter => {
+                if self.chat.busy {
+                    self.msg = "AI is working — Ctrl-C cancels".into();
+                } else if !self.chat.input.trim().is_empty() {
+                    let t = std::mem::take(&mut self.chat.input);
+                    self.chat_send(t);
+                }
+            }
+            KeyCode::Char(c) if !ctrl => self.chat.input.push(c),
+            _ => {}
+        }
+    }
+
+    fn cursor_line(&self) -> Option<u32> {
+        let f = self.cur_diff()?;
+        self.rows.get(self.scroll..)?.iter().find_map(|r| match r {
+            Row::Line(h, l) => f.hunks[*h].lines[*l].new,
+            Row::Pair(_, Some((h, l))) | Row::Pair(Some((h, l)), _) => f.hunks[*h].lines[*l].new,
+            _ => None,
+        })
+    }
+
+    /// Describe what the user is looking at, attached to each question.
+    fn chat_context(&self) -> String {
+        let mut s = String::from("\n\n[IDE context]\n");
+        let list: Vec<String> = self
+            .files
+            .iter()
+            .take(40)
+            .map(|f| format!("{} {} (+{} -{})", f.status.letter(), f.path, f.adds, f.dels))
+            .collect();
+        s.push_str(&format!(
+            "Diff base: {}. Changed files ({}): {}\n",
+            self.base().label(),
+            self.files.len(),
+            list.join(", ")
+        ));
+        match self.view {
+            View::Diff => {
+                let Some(f) = self.cur_diff() else { return s };
+                s.push_str(&format!("User is viewing the diff of {}", f.path));
+                if let Some(n) = self.cursor_line() {
+                    s.push_str(&format!(", cursor near new line {n}"));
+                }
+                s.push_str(":\n");
+                let mut d = String::new();
+                for h in &f.hunks {
+                    d.push_str(&format!("{}\n", h.header));
+                    for l in &h.lines {
+                        let sign = match l.kind {
+                            Kind::Add => '+',
+                            Kind::Del => '-',
+                            Kind::Ctx => ' ',
+                        };
+                        d.push_str(&format!("{sign}{}\n", l.text));
+                    }
+                    if d.len() > 10_000 {
+                        d.push_str("…[truncated; use git_diff for the rest]\n");
+                        break;
+                    }
+                }
+                s.push_str(&d);
+            }
+            View::Files => {
+                if let Some(o) = &self.open {
+                    let end = (self.scroll + self.view_h).min(o.lines.len());
+                    s.push_str(&format!(
+                        "User is reading {} lines {}-{}:\n",
+                        o.path,
+                        self.scroll + 1,
+                        end
+                    ));
+                    for (i, segs) in o.lines.iter().enumerate().take(end).skip(self.scroll) {
+                        let text: String = segs.iter().map(|(_, t)| t.as_str()).collect();
+                        s.push_str(&format!("{:>5}| {text}\n", i + 1));
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    pub fn chat_send(&mut self, text: String) {
+        self.chat.open = true;
+        let text = text.trim().to_string();
+        let prompt = match text.as_str() {
+            "/clear" => {
+                self.chat.items.clear();
+                self.chat.msgs.clear();
+                self.chat.refs.clear();
+                return;
+            }
+            "/review" => "Review the current changes. Use git_diff and read surrounding code where needed. Report real bugs, regressions, missed edge cases and risky changes, most severe first, each with a path:line reference. Say so plainly if it looks fine.".to_string(),
+            "/explain" => "Explain what the change I'm looking at does and why it likely was made, then point out anything suspicious. Keep it short.".to_string(),
+            "/summary" => "Summarize all current changes in plain words: what was done, grouped by intent, and which files matter most.".to_string(),
+            _ => text.clone(),
+        };
+        let Some(cfg) = self.chat.cfg.clone() else {
+            self.chat.items.push(Item::Info(llm::setup_help()));
+            return;
+        };
+        if self.chat.busy {
+            self.msg = "AI is working — Ctrl-C cancels".into();
+            return;
+        }
+        let mut msgs = self.chat.msgs.clone();
+        if msgs.is_empty() {
+            let repo = self
+                .root
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            msgs.push(
+                json!({"role": "system", "content": llm::system_prompt(&repo, &self.branch)}),
+            );
+        }
+        msgs.push(json!({"role": "user", "content": format!("{prompt}{}", self.chat_context())}));
+        self.chat.items.push(Item::User(text));
+        self.chat.refs.clear();
+        self.chat.scroll = 0;
+        self.chat.busy = true;
+        self.chat.started = Instant::now();
+        self.chat.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.chat.rx = Some(rx);
+        llm::spawn(
+            cfg,
+            self.root.clone(),
+            self.base(),
+            msgs,
+            tx,
+            self.chat.cancel.clone(),
+        );
+    }
+
+    pub fn chat_poll(&mut self) {
+        let Some(rx) = &self.chat.rx else { return };
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        for ev in evs {
+            match ev {
+                Ev::Text(t) => {
+                    self.chat.refs = chat::extract_refs(&t, &self.all);
+                    self.chat.items.push(Item::Assistant(t));
+                }
+                Ev::Tool(l) => self.chat.items.push(Item::Tool(l)),
+                Ev::Done(m) => {
+                    self.chat.msgs = m;
+                    self.chat.busy = false;
+                    self.chat.rx = None;
+                }
+                Ev::Err(e) => {
+                    self.chat.items.push(Item::Error(e));
+                    self.chat.busy = false;
+                    self.chat.rx = None;
+                }
+            }
+        }
+    }
+
+    fn open_ref(&mut self, n: usize) {
+        let Some((path, line)) = self.chat.refs.get(n).cloned() else {
+            return;
+        };
+        self.filter.clear();
+        self.view = View::Files;
+        let Some(i) = self.visible_all().iter().position(|&i| self.all[i] == path) else {
+            self.view = View::Diff;
+            return;
+        };
+        self.select(i);
+        self.scroll = (line as usize).saturating_sub(4);
+        self.focus = Focus::Content;
+        self.clamp();
+    }
+}

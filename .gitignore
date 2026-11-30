@@ -1,0 +1,7 @@
+/target
+.ezcode
+.ezcode.conf
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
