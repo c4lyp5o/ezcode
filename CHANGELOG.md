@@ -4,11 +4,16 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Security
+- A renamed secret file (such as `server.pem` renamed to `notes.txt`) is now hidden from the AI too: diffs are checked against both the old and the new path.
+
 ### Added
 - `Enter` on an empty input while the AI works makes it answer now with what it has.
 - `ai_max_steps` (default 40) sets how many rounds of tool calls the AI may use.
 
 ### Fixed
+- AI search says when it stopped at 120 matches instead of looking complete.
+- An answer round where the model only asked for tools no longer leaves an empty message that some servers reject.
 - The AI no longer stops after 16 tool rounds with no answer. It gets 40 rounds, shows `· 12/40` on each tool line, and always ends with an answer round that has tools switched off.
 - Halfway through a long run (round 10, or half a smaller budget) the AI is reminded to wrap up.
 - Long AI runs stay fast: within a run, only the latest 8 tool results are re-sent whole, and the model is told to explore efficiently.

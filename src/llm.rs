@@ -162,7 +162,13 @@ pub fn spawn(
                 msg["tool_calls"].as_array().cloned().unwrap_or_default()
             };
             // keep only the fields every OpenAI-compatible server accepts back
-            let mut keep = json!({"role": "assistant", "content": msg["content"]});
+            // an assistant message needs text or tool calls; on the answer round the calls
+            // are dropped, so give it text, or servers may reject the history later
+            let content = match (text, calls.is_empty()) {
+                (None, true) => json!("(no answer)"),
+                _ => msg["content"].clone(),
+            };
+            let mut keep = json!({"role": "assistant", "content": content});
             if !calls.is_empty() {
                 keep["tool_calls"] = Value::Array(calls.clone());
             }

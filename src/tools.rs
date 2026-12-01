@@ -163,8 +163,10 @@ fn redact_diff(raw: &str) -> String {
     let mut hide = false;
     for line in raw.split_inclusive('\n') {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let path = rest.trim_end().rsplit_once(" b/").map_or(rest, |x| x.1);
-            hide = looks_secret(path);
+            // check both sides: a rename such as `a/key.pem b/notes.txt` must stay hidden
+            let both = rest.trim_end();
+            let (old, new) = both.rsplit_once(" b/").unwrap_or((both, both));
+            hide = looks_secret(old.trim_start_matches("a/")) || looks_secret(new);
             if hide {
                 out.push_str(&format!("diff --git {}: {HIDDEN}\n", rest.trim_end()));
             }
@@ -253,12 +255,20 @@ pub fn run_with(
                 let keep = |l: &&str| {
                     allow_secrets || l.split_once(':').is_none_or(|(p, _)| !looks_secret(p))
                 };
-                Ok(out
-                    .lines()
-                    .filter(keep)
+                let hits: Vec<&str> = out.lines().filter(keep).collect();
+                let mut shown = hits
+                    .iter()
                     .take(120)
+                    .copied()
                     .collect::<Vec<_>>()
-                    .join("\n"))
+                    .join("\n");
+                if hits.len() > 120 {
+                    shown.push_str(&format!(
+                        "\n…{} more matches, narrow the pattern or add a path",
+                        hits.len() - 120
+                    ));
+                }
+                Ok(shown)
             }
             "git_diff" => {
                 let base = match s("base").as_deref() {
@@ -478,6 +488,45 @@ mod tests {
         assert!(
             show.contains("a.rs") && !show.contains("SECRET123"),
             "{show}"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn renamed_secrets_stay_hidden_and_search_says_when_cut() {
+        let raw = "diff --git a/certs/server.pem b/notes.txt\nsimilarity index 90%\nrename from certs/server.pem\nrename to notes.txt\n@@ -1 +1 @@\n-KEY1\n+KEY2\ndiff --git a/a.rs b/a.rs\n+ok\n";
+        let out = redact_diff(raw);
+        assert!(!out.contains("KEY") && out.contains("+ok"), "{out}");
+
+        let d = std::env::temp_dir().join(format!("ezcode-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&d)
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        let many: String = (0..20).map(|i| format!("hit {i}\n")).collect();
+        for f in 0..7 {
+            std::fs::write(d.join(format!("f{f}.txt")), &many).unwrap();
+        }
+        Command::new("git")
+            .arg("-C")
+            .arg(&d)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        let found = run_with(
+            &d,
+            "search",
+            &json!({"pattern": "hit"}),
+            &Base::Worktree,
+            false,
+        );
+        assert_eq!(found.lines().filter(|l| l.starts_with('f')).count(), 120);
+        assert!(
+            found.ends_with("…20 more matches, narrow the pattern or add a path"),
+            "{found}"
         );
         std::fs::remove_dir_all(&d).ok();
     }
