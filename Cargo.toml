@@ -1,6 +1,6 @@
 [package]
 name = "ezcode"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Diff-first terminal IDE in Rust for reviewing agent changes, editing code, and chatting with AI."
 license = "MIT"

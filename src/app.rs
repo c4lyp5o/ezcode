@@ -25,6 +25,75 @@ mod review;
 mod search;
 mod trust;
 
+/// A mouse text selection inside one pane, from where the drag began to where it is now.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Drag {
+    pub area: Rect,
+    pub from: (u16, u16),
+    pub to: (u16, u16),
+    /// cells of line-number gutter to leave out on code rows (0 for none)
+    pub gutter: u16,
+}
+
+impl Drag {
+    /// (row, first col, last col) for each selected row, in reading order
+    pub fn rows(&self) -> Vec<(u16, u16, u16)> {
+        let (a, b) = if (self.from.1, self.from.0) <= (self.to.1, self.to.0) {
+            (self.from, self.to)
+        } else {
+            (self.to, self.from)
+        };
+        let right = self.area.x + self.area.width.saturating_sub(1);
+        (a.1..=b.1)
+            .map(|r| {
+                let c0 = if r == a.1 { a.0 } else { self.area.x };
+                let c1 = if r == b.1 { b.0 } else { right };
+                (r, c0, c1)
+            })
+            .collect()
+    }
+
+    /// the selected text, without trailing spaces or the gutter of code rows
+    pub fn text(&self, buf: &ratatui::buffer::Buffer) -> String {
+        let cell = |c: u16, r: u16| buf.cell((c, r)).map_or(" ", |x| x.symbol()).to_string();
+        let right = self.area.x + self.area.width;
+        let mut out: Vec<String> = vec![];
+        for (r, c0, c1) in self.rows() {
+            let whole: String = (self.area.x..right).map(|c| cell(c, r)).collect();
+            let start = if self.gutter > 0 && is_gutter(&whole, self.gutter) {
+                c0.max(self.area.x + self.gutter)
+            } else {
+                c0
+            };
+            let line: String = (start..=c1.max(start))
+                .filter(|&c| c <= c1)
+                .map(|c| cell(c, r))
+                .collect();
+            out.push(line.trim_end().to_string());
+        }
+        out.join("\n")
+    }
+}
+
+/// a row that starts with line numbers: `▎  12    13 + ` (diff, 14 wide, the first cell may
+/// hold the hunk mark) or `   12 ▎ ` (file, 8 wide)
+fn is_gutter(row: &str, gutter: u16) -> bool {
+    let c: Vec<char> = row.chars().collect();
+    let nums = |r: std::ops::Range<usize>| {
+        r.clone()
+            .all(|i| c.get(i).is_some_and(|x| x.is_ascii_digit() || *x == ' '))
+    };
+    match gutter {
+        14 => {
+            nums(1..11)
+                && c.get(12).is_some_and(|x| "+- ".contains(*x))
+                && c[1..11].iter().any(char::is_ascii_digit)
+        }
+        8 => nums(0..6) && c[..6].iter().any(char::is_ascii_digit),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Diff,
@@ -81,6 +150,14 @@ pub struct App {
     pub list_state: ListState,
     pub list_rect: Rect,
     pub content_rect: Rect,
+    /// the notes list or AI edit popup, as last drawn (for clicks)
+    pub popup_rect: Rect,
+    /// a mouse selection being dragged, or the last one, shown until the next key or click
+    pub drag: Option<Drag>,
+    /// the screen as last drawn while a selection is active, to copy text from
+    pub screen: Option<ratatui::buffer::Buffer>,
+    /// the last text copied by a mouse selection
+    pub copied: String,
     pub rows: Vec<Row>,
     pub scroll: usize,
     pub hscroll: usize,
@@ -92,6 +169,7 @@ pub struct App {
     pub open: Option<OpenFile>,
     pub msg: String,
     pub help: bool,
+    pub help_scroll: u16,
     pub view_h: usize,
     pub view_w: usize,
     pub quit: bool,
@@ -174,6 +252,10 @@ impl App {
             list_state: ListState::default(),
             list_rect: Rect::default(),
             content_rect: Rect::default(),
+            popup_rect: Rect::default(),
+            drag: None,
+            screen: None,
+            copied: String::new(),
             rows: vec![],
             scroll: 0,
             hscroll: 0,
@@ -185,6 +267,7 @@ impl App {
             open: None,
             msg: String::new(),
             help: false,
+            help_scroll: 0,
             view_h: 20,
             view_w: 80,
             quit: false,
@@ -905,6 +988,8 @@ impl App {
 
     pub fn key(&mut self, k: KeyEvent) {
         self.msg.clear();
+        self.drag = None;
+        self.screen = None;
         if k.code != KeyCode::Char('x') {
             self.confirm = None;
         }
@@ -913,11 +998,25 @@ impl App {
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.help {
-            self.help = false;
+            // j / k scroll a help window taller than the screen; any other key closes it
+            match k.code {
+                KeyCode::Char('j') | KeyCode::Down => self.help_scroll += 1,
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1)
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => self.help_scroll += 10,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                _ => self.help = false,
+            }
             return;
         }
         if self.trust_ask.is_some() {
             self.trust_key(k);
+            return;
+        }
+        // the y / n edit popup sits on top, so it gets keys before the chat input
+        if !self.proposals.is_empty() {
+            self.proposal_key(k);
             return;
         }
         if self.chat.typing {
@@ -930,10 +1029,6 @@ impl App {
         }
         if self.committing {
             self.commit_key(k);
-            return;
-        }
-        if !self.proposals.is_empty() {
-            self.proposal_key(k);
             return;
         }
         if self.notes_open {
@@ -1003,7 +1098,10 @@ impl App {
                 self.filter.clear();
                 self.select(0);
             }
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => {
+                self.help = true;
+                self.help_scroll = 0;
+            }
             KeyCode::Char('a') => {
                 self.chat.open = true;
                 self.chat.typing = true;
@@ -1133,7 +1231,146 @@ impl App {
         }
     }
 
+    /// Drag to select text in the content or the AI answer; letting go copies it.
+    /// Returns true when the event was part of a drag and needs nothing else.
+    fn mouse_select(&mut self, m: MouseEvent) -> bool {
+        use ratatui::crossterm::event::MouseButton;
+        let inside = |r: Rect| {
+            m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
+        };
+        let c = self.chat.rect;
+        // the answer log: inside the border, above the input separator
+        let log = Rect::new(
+            c.x + 1,
+            c.y + 1,
+            c.width.saturating_sub(2),
+            self.chat.input_row.saturating_sub(c.y + 2),
+        );
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.screen = None;
+                self.drag = None;
+                let gutter = match self.view {
+                    View::Files => 8,
+                    View::Diff if !self.split => 14,
+                    View::Diff => 0,
+                };
+                let area = if self.chat.open && inside(log) {
+                    Some((log, 0))
+                } else if inside(self.content_rect) {
+                    Some((self.content_rect, gutter))
+                } else {
+                    None
+                };
+                if let Some((area, gutter)) = area {
+                    let at = (m.column, m.row);
+                    self.drag = Some(Drag {
+                        area,
+                        from: at,
+                        to: at,
+                        gutter,
+                    });
+                }
+                false
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(d) = &mut self.drag {
+                    let a = d.area;
+                    d.to = (
+                        m.column.clamp(a.x, a.x + a.width.saturating_sub(1)),
+                        m.row.clamp(a.y, a.y + a.height.saturating_sub(1)),
+                    );
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                match (self.drag, &self.screen) {
+                    (Some(d), Some(buf)) if d.from != d.to => {
+                        let text = d.text(buf);
+                        let lines = text.lines().count();
+                        crate::notes::copy(&text);
+                        self.msg = format!(
+                            "copied {lines} line{} to the clipboard",
+                            if lines == 1 { "" } else { "s" }
+                        );
+                        self.copied = text;
+                    }
+                    _ => {
+                        self.drag = None;
+                        self.screen = None;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn mouse(&mut self, m: MouseEvent) {
+        let down = matches!(m.kind, MouseEventKind::Down(_));
+        let wheel = match m.kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            _ => 0,
+        };
+        if self.help {
+            match wheel {
+                1 => self.help_scroll += 3,
+                -1 => self.help_scroll = self.help_scroll.saturating_sub(3),
+                _ if down => self.help = false,
+                _ => {}
+            }
+            return;
+        }
+        // a stray click must never commit or run a formatter
+        if self.committing || self.trust_ask.is_some() {
+            return;
+        }
+        let pr = self.popup_rect;
+        let in_popup = m.column >= pr.x
+            && m.column < pr.x + pr.width
+            && m.row > pr.y
+            && m.row + 1 < pr.y + pr.height;
+        if !self.proposals.is_empty() {
+            // the hint row " y apply · n skip · Esc stop" is the last line inside the border
+            if down && in_popup && m.row + 2 == pr.y + pr.height {
+                let key = match m.column - pr.x {
+                    1..=9 => Some('y'),
+                    10..=18 => Some('n'),
+                    _ => None,
+                };
+                if let Some(c) = key {
+                    self.proposal_key(KeyCode::Char(c).into());
+                }
+            }
+            return;
+        }
+        if self.notes_open {
+            let n = self.notes.len();
+            match wheel {
+                1 => self.notes_key(KeyCode::Down.into()),
+                -1 => self.notes_key(KeyCode::Up.into()),
+                _ if down && in_popup && n > 0 => {
+                    let i = (m.row - pr.y - 1) as usize;
+                    if i < n {
+                        self.notes_sel = i;
+                        // the [ ] box picks; the rest of the row just selects
+                        if (1..5).contains(&(m.column - pr.x)) {
+                            self.notes_key(KeyCode::Char(' ').into());
+                            self.notes_sel = i;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.mouse_select(m) {
+            return;
+        }
+        let r = self.list_rect;
+        let in_list =
+            m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
         let c = self.chat.rect;
         let in_chat = self.chat.open
             && m.column >= c.x
@@ -1145,10 +1382,23 @@ impl App {
                 self.chat.scroll = self.chat.scroll.saturating_sub(3)
             }
             MouseEventKind::ScrollUp if in_chat => self.chat.scroll += 3,
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if in_list => {
+                self.select_delta(wheel)
+            }
             MouseEventKind::ScrollDown => self.scroll_by(3),
             MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::Down(_) if in_chat => {
+                if m.row == self.chat.input_row {
+                    self.chat.typing = true;
+                } else if let Some(&(_, i)) =
+                    self.chat.ref_rows.iter().find(|(row, _)| *row == m.row)
+                {
+                    self.chat.typing = false;
+                    self.open_ref(i);
+                }
+            }
             MouseEventKind::Down(_) => {
-                let r = self.list_rect;
+                self.chat.typing = false;
                 if m.column >= r.x
                     && m.column < r.x + r.width
                     && m.row > r.y

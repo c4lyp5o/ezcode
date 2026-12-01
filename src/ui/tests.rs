@@ -681,7 +681,13 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
     assert!(app.msg.contains("AI proposed 1 edit"), "{}", app.msg);
     assert_eq!(app.proposals.len(), 1, "chat edits open the y / n popup");
     assert!(app.proposals[0].1.is_none());
+    app.chat.typing = true;
     app.key(KeyCode::Char('y').into());
+    assert!(
+        app.chat.input.is_empty(),
+        "y goes to the popup, not the chat input"
+    );
+    app.chat.typing = false;
     assert_eq!(
         std::fs::read_to_string(d.join("a.txt")).unwrap(),
         "ONE\nTWO\n"
@@ -1416,4 +1422,224 @@ fn version_matches_version_md() {
         .expect("VERSION.md must exist");
     let expected = format!("Current: v{}", env!("CARGO_PKG_VERSION"));
     assert!(text.contains(&expected), "VERSION.md missing `{expected}`");
+}
+
+#[test]
+fn help_is_spaced_and_scrolls_when_short() {
+    use ratatui::crossterm::event::KeyCode;
+    let d = std::env::temp_dir().join(format!("ezcode-help-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let mut app = App::new(d.clone());
+    app.key(KeyCode::Char('?').into());
+
+    // wide: two columns, everything fits, a blank line between sections
+    let mut t = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    let row = |needle: &str| s.lines().position(|l| l.contains(needle)).unwrap();
+    assert_eq!(row("Move around"), row("AI"), "two columns: {s}");
+    assert!(s.contains("press any key to close"), "{s}");
+    let gap = s.lines().nth(row("Review the diff") - 1).unwrap();
+    assert!(
+        !gap.contains("filter") && !gap.contains("search"),
+        "blank line: {s}"
+    );
+
+    // short: one column with a scroll hint; j scrolls, another key closes
+    let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert!(
+        s.contains("j / k scroll") && s.contains("Move around"),
+        "{s}"
+    );
+    for _ in 0..200 {
+        app.key(KeyCode::Char('j').into());
+    }
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert!(s.contains("quit") && !s.contains("Move around"), "{s}");
+    assert!(app.help);
+    app.key(KeyCode::Char('x').into());
+    assert!(!app.help);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn mouse_reaches_list_chat_notes_and_popups() {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let at = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let click = |c, r| at(MouseEventKind::Down(MouseButton::Left), c, r);
+    let d = std::env::temp_dir().join(format!("ezcode-mouse-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(d.join("b.txt"), "x\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), "one\nTWO\n").unwrap();
+    std::fs::write(d.join("b.txt"), "y\n").unwrap();
+    let mut app = App::new(d.clone());
+    let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut redraw = |app: &mut App| {
+        t.draw(|f| draw(f, app)).unwrap();
+    };
+
+    // wheel over the file list moves through files
+    redraw(&mut app);
+    let r = app.list_rect;
+    assert_eq!(app.sel(), 0);
+    app.mouse(at(MouseEventKind::ScrollDown, r.x + 2, r.y + 2));
+    assert_eq!(app.sel(), 1);
+
+    // click the chat input to type, a ref to jump, elsewhere to leave
+    app.key(KeyCode::Char('A').into());
+    app.chat.items = vec![crate::chat::Item::Assistant("see a.txt:2".into())];
+    app.chat.refs = vec![("a.txt".into(), 2)];
+    redraw(&mut app);
+    let c = app.chat.rect;
+    app.mouse(click(c.x + 3, app.chat.input_row));
+    assert!(app.chat.typing);
+    let (row, _) = app.chat.ref_rows[0];
+    app.mouse(click(c.x + 3, row));
+    assert!(!app.chat.typing);
+    assert!(app.view == crate::app::View::Files);
+    assert_eq!(app.all[app.visible_all()[app.sel()]], "a.txt");
+    app.key(KeyCode::Char('a').into());
+    app.mouse(click(r.x + 2, r.y + 2));
+    assert!(
+        !app.chat.typing,
+        "a click outside the panel leaves the input"
+    );
+
+    // notes list: clicking the [ ] box picks the note
+    let note = crate::notes::Note {
+        path: "a.txt".into(),
+        line: 2,
+        old: false,
+        code: "TWO".into(),
+        text: "lower it".into(),
+        ai: false,
+        stale: false,
+    };
+    app.notes = vec![note.clone(), note.clone()];
+    app.notes_open = true;
+    redraw(&mut app);
+    let pr = app.popup_rect;
+    app.mouse(click(pr.x + 2, pr.y + 2));
+    assert!(app.notes_picked.contains(&1) && app.notes_sel == 1);
+    app.mouse(at(MouseEventKind::ScrollUp, pr.x + 5, pr.y + 2));
+    assert_eq!(app.notes_sel, 0);
+    app.notes_open = false;
+
+    // AI edit popup: "y apply" is clickable
+    app.proposals = vec![(
+        crate::propose::Proposal {
+            path: "a.txt".into(),
+            note: None,
+            old: "TWO".into(),
+            new: "two".into(),
+        },
+        None,
+    )];
+    redraw(&mut app);
+    let pr = app.popup_rect;
+    app.mouse(click(pr.x + 3, pr.y + pr.height - 2));
+    assert!(app.proposals.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(d.join("a.txt")).unwrap(),
+        "one\ntwo\n"
+    );
+
+    // help: the wheel scrolls, a click closes
+    app.key(KeyCode::Char('?').into());
+    app.mouse(at(MouseEventKind::ScrollDown, 10, 10));
+    assert_eq!(app.help_scroll, 3);
+    app.mouse(click(10, 10));
+    assert!(!app.help);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn drag_selects_and_copies_code_without_the_gutter() {
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let at = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let d = std::env::temp_dir().join(format!("ezcode-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), "alpha\nBETA\ngamma\n").unwrap();
+    let mut app = App::new(d.clone());
+    let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut redraw = |app: &mut App| {
+        t.draw(|f| draw(f, app)).unwrap();
+    };
+    redraw(&mut app);
+    let s = {
+        let mut t2 = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        t2.draw(|f| draw(f, &mut app)).unwrap();
+        screen(&t2)
+    };
+    let row = |needle: &str| s.lines().position(|l| l.contains(needle)).unwrap() as u16;
+    let cr = app.content_rect;
+
+    // drag from the left edge of "alpha" (inside the gutter) to the end of "BETA"
+    let (r0, r1) = (row("alpha"), row("BETA"));
+    app.mouse(at(MouseEventKind::Down(MouseButton::Left), cr.x, r0));
+    redraw(&mut app);
+    app.mouse(at(
+        MouseEventKind::Drag(MouseButton::Left),
+        cr.x + cr.width - 1,
+        r1,
+    ));
+    redraw(&mut app);
+    app.mouse(at(
+        MouseEventKind::Up(MouseButton::Left),
+        cr.x + cr.width - 1,
+        r1,
+    ));
+    assert_eq!(app.copied, "alpha\nbeta\nBETA", "{s}");
+    assert!(app.msg.contains("copied 3 lines"), "{}", app.msg);
+
+    // a plain click copies nothing and clears the selection
+    app.copied.clear();
+    app.mouse(at(MouseEventKind::Down(MouseButton::Left), cr.x + 20, r0));
+    redraw(&mut app);
+    app.mouse(at(MouseEventKind::Up(MouseButton::Left), cr.x + 20, r0));
+    assert!(app.copied.is_empty() && app.drag.is_none());
+
+    // Files view: its 8-cell gutter is left out too
+    app.key(ratatui::crossterm::event::KeyCode::Char('f').into());
+    redraw(&mut app);
+    let cr = app.content_rect;
+    app.mouse(at(MouseEventKind::Down(MouseButton::Left), cr.x, cr.y));
+    redraw(&mut app);
+    app.mouse(at(
+        MouseEventKind::Drag(MouseButton::Left),
+        cr.x + 30,
+        cr.y + 1,
+    ));
+    redraw(&mut app);
+    app.mouse(at(
+        MouseEventKind::Up(MouseButton::Left),
+        cr.x + 30,
+        cr.y + 1,
+    ));
+    assert_eq!(app.copied, "alpha\nBETA");
+    std::fs::remove_dir_all(&d).ok();
 }

@@ -108,6 +108,49 @@ pub fn osc52(text: &str) -> String {
     format!("\x1b]52;c;{b64}\x07")
 }
 
+/// Put `text` on the clipboard: OSC 52 for terminals that support it (and SSH), plus the
+/// desktop's own tool when there is one locally, for terminals that ignore OSC 52.
+pub fn copy(text: &str) {
+    if cfg!(test) {
+        return;
+    }
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(osc52(text).as_bytes());
+    let _ = out.flush();
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return;
+    }
+    let env = |k| std::env::var_os(k).is_some();
+    let tools: &[&[&str]] = if cfg!(target_os = "macos") {
+        &[&["pbcopy"]]
+    } else if cfg!(windows) {
+        &[]
+    } else if env("WAYLAND_DISPLAY") {
+        &[&["wl-copy"]]
+    } else if env("DISPLAY") {
+        &[&["xclip", "-selection", "clipboard"], &["xsel", "-ib"]]
+    } else {
+        &[]
+    };
+    for cmd in tools {
+        let child = std::process::Command::new(cmd[0])
+            .args(&cmd[1..])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(mut c) = child {
+            if let Some(mut i) = c.stdin.take() {
+                let _ = i.write_all(text.as_bytes());
+            }
+            // xclip keeps serving the selection; reap it off the UI thread
+            std::thread::spawn(move || c.wait());
+            return;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

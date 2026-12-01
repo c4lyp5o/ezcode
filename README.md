@@ -386,6 +386,18 @@ Press `?` inside ezcode for this list.
 | `/` | Filter the file list |
 | `q` / `Q` | Quit (`Q` quits without saving) |
 
+### Mouse
+
+- **Wheel**: scrolls what is under it: the file list, the content, the AI panel, the notes list or the `?` help.
+- **Click**: a file to open it, a line to place the cursor in a file, the AI input to type, or a `path:line` under an answer to go there.
+- **In the notes list**: click a note to select it, or its `[ ]` to pick it.
+- **On an AI edit**: click `y apply` or `n skip`.
+- **Drag**: selects text in the content or the AI panel. Letting go copies it, and the footer says `copied 3 lines to the clipboard`. Code is copied without line numbers or `+` / `-` marks.
+
+Clicks never commit or run a formatter.
+
+Copying uses your terminal's clipboard support (OSC 52), which also works over SSH. On a Linux desktop it also uses `wl-copy`, `xclip` or `xsel` if you have one, and `pbcopy` on macOS. For your terminal's own selection instead, hold `Shift` while you drag (`Option` in macOS Terminal).
+
 ## Documentation
 
 | Document | Contents |

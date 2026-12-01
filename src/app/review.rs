@@ -154,12 +154,7 @@ impl App {
             .as_ref()
             .map(|f| std::fs::write(f, &text).is_ok())
             .unwrap_or(false);
-        if !cfg!(test) {
-            use std::io::Write;
-            let mut out = std::io::stdout();
-            let _ = out.write_all(notes::osc52(&text).as_bytes());
-            let _ = out.flush();
-        }
+        notes::copy(&text);
         let n = self.notes.len();
         self.msg = match (saved, file) {
             (true, Some(f)) => format!(
