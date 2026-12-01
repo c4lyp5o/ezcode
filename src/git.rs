@@ -243,6 +243,66 @@ pub fn raw_diff(root: &Path, base: Base) -> String {
     git(root, &args).unwrap_or_default()
 }
 
+/// Build a patch holding only hunk `idx` of `path` from raw `git diff` output.
+/// Line endings are kept exactly. Returns the patch and that hunk's `@@` header.
+pub fn hunk_patch(raw: &str, path: &str, idx: usize) -> Option<(String, String)> {
+    let mut sections: Vec<String> = vec![];
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("diff --git ") || sections.is_empty() {
+            sections.push(String::new());
+        }
+        sections.last_mut()?.push_str(line);
+    }
+    let section = sections
+        .into_iter()
+        .find(|s| parse_diff(s).first().is_some_and(|f| f.path == path))?;
+    let mut header = String::new();
+    let mut hunks: Vec<String> = vec![];
+    for line in section.split_inclusive('\n') {
+        if line.starts_with("@@") {
+            hunks.push(String::new());
+        }
+        match hunks.last_mut() {
+            Some(h) => h.push_str(line),
+            None => header.push_str(line),
+        }
+    }
+    let hunk = hunks.get(idx)?;
+    let head = hunk.lines().next().unwrap_or("").trim_end().to_string();
+    Some((format!("{header}{hunk}"), head))
+}
+
+/// Run `git apply` with `patch` on stdin.
+pub fn apply(root: &Path, patch: &str, args: &[&str]) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["apply", "--whitespace=nowarn"])
+        .args(args)
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git apply failed: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("git apply: no stdin")?
+        .write_all(patch.as_bytes())
+        .map_err(|e| format!("git apply failed: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git apply failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(err.lines().next().unwrap_or("git apply failed").to_string())
+    }
+}
+
 pub fn untracked(root: &Path) -> Vec<String> {
     git(root, &["ls-files", "--others", "--exclude-standard"])
         .map(|s| s.lines().map(String::from).collect())
@@ -509,6 +569,22 @@ diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
         assert_eq!((l[0].old, l[1].new), (Some(5), Some(5)));
         assert_eq!(l[1].text, "    new");
         assert_eq!(l[0].emph, None, "fully rewritten lines get no emphasis");
+    }
+
+    #[test]
+    fn hunk_patch_picks_one_hunk_and_keeps_crlf() {
+        let raw = "diff --git a/x.txt b/x.txt\nindex 1..2 100644\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\r\n+b\r\n@@ -9 +9 @@\n-c\r\n+d\r\n\
+diff --git a/y.txt b/y.txt\n--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-e\n+f\n";
+        let (p, h) = hunk_patch(raw, "x.txt", 1).unwrap();
+        assert_eq!(h, "@@ -9 +9 @@");
+        assert_eq!(
+            p,
+            "diff --git a/x.txt b/x.txt\nindex 1..2 100644\n--- a/x.txt\n+++ b/x.txt\n@@ -9 +9 @@\n-c\r\n+d\r\n"
+        );
+        let (p, _) = hunk_patch(raw, "y.txt", 0).unwrap();
+        assert!(p.starts_with("diff --git a/y.txt") && p.ends_with("+f\n"));
+        assert!(hunk_patch(raw, "x.txt", 2).is_none());
+        assert!(hunk_patch(raw, "z.txt", 0).is_none());
     }
 
     #[test]

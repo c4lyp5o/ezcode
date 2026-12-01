@@ -156,6 +156,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("n/p", "hunk"),
                     ("[/]", "file"),
                     ("v", "reviewed"),
+                    ("y/u/x", "stage/unstage/discard"),
                     ("s", "split"),
                     ("b", "base"),
                     ("Enter", "open"),
@@ -627,6 +628,8 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    b / B        cycle base: all vs HEAD, staged, unstaged, last commit, branch
    s            unified <-> side-by-side
    v            mark file reviewed (resets if the file changes again)
+   y / u        stage / unstage the hunk at the top of the view
+   x            discard that hunk (press twice; cannot be undone)
    Enter        open file at cursor line   i  open & edit at cursor line
  Editing & Formatting (Prettier, Biome, rustfmt, gofmt, ruff, custom)
    i            enter Edit mode (Esc leaves Edit mode)
@@ -1006,6 +1009,73 @@ mod tests {
             !app.is_viewed(app.cur_diff().unwrap()),
             "mark kept after change"
         );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    #[test]
+    fn stages_unstages_and_discards_hunks() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-hk-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        sh(&d, &["config", "core.autocrlf", "false"]);
+        let orig: String = (1..=20).map(|n| format!("l{n}\n")).collect();
+        std::fs::write(d.join("a.txt"), &orig).unwrap();
+        std::fs::write(d.join("crlf.txt"), "a\r\nb\r\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        let changed = orig.replace("l2\n", "L2\n").replace("l18\n", "L18\n");
+        std::fs::write(d.join("a.txt"), &changed).unwrap();
+
+        let mut app = App::new(d.clone());
+        assert_eq!(app.cur_diff().unwrap().hunks.len(), 2);
+        app.key(KeyCode::Char('y').into());
+        let cached = git_out(&d, &["diff", "--cached"]);
+        assert!(
+            cached.contains("+L2") && !cached.contains("L18"),
+            "{cached}"
+        );
+
+        app.key(KeyCode::Char('n').into());
+        app.key(KeyCode::Char('x').into());
+        app.key(KeyCode::Char('j').into());
+        app.key(KeyCode::Char('k').into());
+        app.key(KeyCode::Char('x').into());
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), changed);
+        app.key(KeyCode::Char('x').into());
+        let now = std::fs::read_to_string(d.join("a.txt")).unwrap();
+        assert_eq!(now, orig.replace("l2\n", "L2\n"), "{}", app.msg);
+
+        app.key(KeyCode::Char('b').into());
+        assert_eq!(app.base(), crate::git::Base::Staged);
+        app.key(KeyCode::Char('u').into());
+        assert_eq!(git_out(&d, &["diff", "--cached"]), "", "{}", app.msg);
+
+        std::fs::write(d.join("crlf.txt"), "a\r\nB\r\n").unwrap();
+        std::fs::write(d.join("new.txt"), "hi\n").unwrap();
+        app.key(KeyCode::Char('b').into());
+        assert_eq!(app.base(), crate::git::Base::Unstaged);
+        for name in ["crlf.txt", "new.txt"] {
+            let i = app
+                .visible_diff()
+                .iter()
+                .position(|&i| app.files[i].path == name)
+                .unwrap();
+            app.select(i);
+            app.key(KeyCode::Char('y').into());
+        }
+        assert_eq!(git_out(&d, &["show", ":crlf.txt"]), "a\r\nB\r\n");
+        assert_eq!(git_out(&d, &["show", ":new.txt"]), "hi\n");
         std::fs::remove_dir_all(&d).ok();
     }
 

@@ -36,6 +36,13 @@ pub enum Row {
     Msg(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HunkAct {
+    Stage,
+    Unstage,
+    Discard,
+}
+
 pub struct OpenFile {
     pub path: String,
     pub buf: EditorBuf,
@@ -81,6 +88,8 @@ pub struct App {
     pub hl: Highlighter,
     pub chat: Chat,
     last_check: Instant,
+    /// (path, hunk header) waiting for a second `x` to confirm discard
+    confirm: Option<(String, String)>,
 }
 
 impl App {
@@ -122,6 +131,7 @@ impl App {
             hl: Highlighter::new(),
             chat: Chat::new(ai_cfg),
             last_check: Instant::now(),
+            confirm: None,
         };
         a.reload(true);
         a
@@ -745,6 +755,115 @@ impl App {
         }
     }
 
+    /// Hunk under the top of the diff view (same rule as `open_at_cursor`).
+    fn cur_hunk(&self) -> Option<usize> {
+        let start = self.scroll.min(self.rows.len().saturating_sub(1));
+        self.rows.get(start..)?.iter().find_map(|r| match r {
+            Row::Hunk(h) | Row::Line(h, _) => Some(*h),
+            Row::Pair(Some((h, _)), _) | Row::Pair(_, Some((h, _))) => Some(*h),
+            _ => None,
+        })
+    }
+
+    fn hunk_action(&mut self, act: HunkAct) {
+        let base = self.base();
+        let ok = match act {
+            HunkAct::Stage | HunkAct::Discard => matches!(base, Base::Worktree | Base::Unstaged),
+            HunkAct::Unstage => base == Base::Staged,
+        };
+        if !ok {
+            self.msg = match act {
+                HunkAct::Unstage => "u unstages in the staged base (press b)",
+                _ => "y / x work in the all-changes or unstaged base (press b)",
+            }
+            .into();
+            return;
+        }
+        let Some(f) = self.cur_diff() else { return };
+        if f.binary {
+            self.msg = "binary files are not supported".into();
+            return;
+        }
+        let path = f.path.clone();
+        if f.status == git::Status::Untracked {
+            self.untracked_action(act, path);
+            return;
+        }
+        let Some(hi) = self.cur_hunk() else {
+            self.msg = "no hunk here".into();
+            return;
+        };
+        let header = f.hunks[hi].header.trim_end().to_string();
+        let total = f.hunks.len();
+        if act == HunkAct::Discard && !self.confirmed(&path, &header, "this hunk") {
+            return;
+        }
+        let raw = git::raw_diff(&self.root, base);
+        let Some((patch, head)) = git::hunk_patch(&raw, &path, hi) else {
+            self.msg = "diff changed — try again".into();
+            return;
+        };
+        if head != header {
+            self.msg = "diff changed — try again".into();
+            return;
+        }
+        if patch.contains('\u{FFFD}') {
+            self.msg = "hunk is not valid UTF-8 — use git directly".into();
+            return;
+        }
+        let (args, done): (&[&str], &str) = match act {
+            HunkAct::Stage => (&["--cached"], "staged"),
+            HunkAct::Unstage => (&["--cached", "-R"], "unstaged"),
+            HunkAct::Discard => (&["-R"], "discarded"),
+        };
+        match git::apply(&self.root, &patch, args) {
+            Ok(()) => self.msg = format!("{done} hunk {}/{total} of {path}", hi + 1),
+            Err(e) if act == HunkAct::Stage && base == Base::Worktree => {
+                self.msg = format!("{e} — already staged? try the unstaged base (b)")
+            }
+            Err(e) => self.msg = e,
+        }
+        self.reload_keep_scroll();
+    }
+
+    fn untracked_action(&mut self, act: HunkAct, path: String) {
+        let res = match act {
+            HunkAct::Stage => git::git(&self.root, &["add", "--", &path])
+                .map(|_| format!("staged new file {path}"))
+                .ok_or_else(|| format!("could not stage {path}")),
+            HunkAct::Discard => {
+                if !self.confirmed(&path, "", "untracked file (deletes it)") {
+                    return;
+                }
+                std::fs::remove_file(self.root.join(&path))
+                    .map(|_| format!("deleted {path}"))
+                    .map_err(|e| format!("could not delete {path}: {e}"))
+            }
+            HunkAct::Unstage => return,
+        };
+        self.msg = res.unwrap_or_else(|e| e);
+        self.reload_keep_scroll();
+    }
+
+    /// First call arms the confirm and returns false; a second call on the same target returns true.
+    fn confirmed(&mut self, path: &str, header: &str, what: &str) -> bool {
+        let target = (path.to_string(), header.to_string());
+        if self.confirm.as_ref() == Some(&target) {
+            self.confirm = None;
+            return true;
+        }
+        self.confirm = Some(target);
+        self.msg = format!("press x again to discard {what} — cannot be undone");
+        false
+    }
+
+    fn reload_keep_scroll(&mut self) {
+        let scroll = self.scroll;
+        self.reload(true);
+        self.scroll = scroll;
+        self.clamp();
+    }
+
     fn switch_view(&mut self) {
         self.editing = false;
         self.view = if self.view == View::Diff {
@@ -769,6 +888,9 @@ impl App {
 
     pub fn key(&mut self, k: KeyEvent) {
         self.msg.clear();
+        if k.code != KeyCode::Char('x') {
+            self.confirm = None;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.help {
             self.help = false;
@@ -868,6 +990,15 @@ impl App {
                 self.msg = "refreshed".into();
             }
             KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
+            KeyCode::Char('y') if self.view == View::Diff && !ctrl => {
+                self.hunk_action(HunkAct::Stage)
+            }
+            KeyCode::Char('u') if self.view == View::Diff && !ctrl => {
+                self.hunk_action(HunkAct::Unstage)
+            }
+            KeyCode::Char('x') if self.view == View::Diff && !ctrl => {
+                self.hunk_action(HunkAct::Discard)
+            }
             KeyCode::Char(']') | KeyCode::Char('J') => self.select_delta(1),
             KeyCode::Char('[') | KeyCode::Char('K') => self.select_delta(-1),
             KeyCode::Char('n') => self.jump_change(true),
