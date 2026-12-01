@@ -5,6 +5,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ## [Unreleased]
 
 ### Added
+- Notes follow their code: after a refresh, a note moves to the nearest line with the same text, or is marked `stale` when that text is gone (and the AI is told to find it by the quoted code).
 - Secrets stay away from the AI: it cannot read gitignored files or files such as `.env`, `*.pem`, `*.key` and private SSH keys, and their diffs, search results and on-screen contents are hidden from it. `ai_read_secrets = true` allows them.
 - The hunk that `y`, `u`, `x` and `m` act on is marked with a bar and `▶`, and the title shows `hunk 2/3`. The discard confirm names the hunk.
 - Search with `S`: finds text in the diff or file you are reading. `n` / `N` move between matches (wrapping round) and `Esc` clears; matching lines get an accent line number. Case is ignored unless you type a capital letter.

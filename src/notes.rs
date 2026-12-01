@@ -12,6 +12,8 @@ pub struct Note {
     pub text: String,
     /// written by the AI (from `@@@ NOTE` lines), not by the user
     pub ai: bool,
+    /// its code is no longer in the file, so `line` may be wrong
+    pub stale: bool,
 }
 
 impl Note {
@@ -38,6 +40,7 @@ pub fn load(root: &Path) -> Vec<Note> {
                         code: n["code"].as_str().unwrap_or("").to_string(),
                         text: n["text"].as_str()?.to_string(),
                         ai: n["ai"].as_bool().unwrap_or(false),
+                        stale: n["stale"].as_bool().unwrap_or(false),
                     })
                 })
                 .collect()
@@ -50,7 +53,7 @@ pub fn save(root: &Path, notes: &[Note]) -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::other("no git dir"))?;
     let v: Vec<Value> = notes
         .iter()
-        .map(|n| json!({"path": n.path, "line": n.line, "old": n.old, "code": n.code, "text": n.text, "ai": n.ai}))
+        .map(|n| json!({"path": n.path, "line": n.line, "old": n.old, "code": n.code, "text": n.text, "ai": n.ai, "stale": n.stale}))
         .collect();
     std::fs::write(file, serde_json::to_string_pretty(&v).unwrap_or_default())
 }
@@ -138,6 +141,7 @@ mod tests {
             code: "  let x = 1;".into(),
             text: text.into(),
             ai: false,
+            stale: false,
         };
         let out = export(
             &[

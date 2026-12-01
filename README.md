@@ -105,7 +105,8 @@ the top of the screen is the one keys act on. ezcode marks it with a bar on the 
    because this cannot be undone.
 4. Press `v` when a file is done. ezcode marks it reviewed and moves to the next file you
    have not reviewed.
-5. Press `m` where you want something changed, and type a note.
+5. Press `m` where you want something changed, and type a note. Notes follow their code
+   when lines move. If the code is gone, the note is marked `stale`.
 6. Send your notes. `M` copies them as one prompt for your coding agent. Or press `L`,
    pick notes with `Space`, and press `a` to have ezcode's AI propose fixes.
 

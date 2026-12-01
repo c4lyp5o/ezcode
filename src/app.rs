@@ -302,7 +302,54 @@ impl App {
         if self.view == View::Files && !self.is_dirty() {
             self.load_open(true);
         }
+        self.reanchor_notes();
         self.clamp();
+    }
+
+    /// Keep notes on their code: move each to the nearest line with the same text, or
+    /// mark it stale when that text is gone. Notes on removed lines stay as they are.
+    fn reanchor_notes(&mut self) {
+        let mut files: HashMap<String, Option<Vec<String>>> = HashMap::new();
+        let mut changed = false;
+        for n in self
+            .notes
+            .iter_mut()
+            .filter(|n| !n.old && !n.code.trim().is_empty())
+        {
+            let lines = files.entry(n.path.clone()).or_insert_with(|| {
+                std::fs::read_to_string(self.root.join(&n.path))
+                    .ok()
+                    .map(|t| {
+                        t.lines()
+                            .map(|l| git::clean(l).trim_end().to_string())
+                            .collect()
+                    })
+            });
+            let want = git::clean(&n.code).trim_end().to_string();
+            let at = (n.line as usize).saturating_sub(1);
+            let found = lines.as_ref().and_then(|ls| {
+                ls.iter()
+                    .enumerate()
+                    .filter(|(_, l)| **l == want)
+                    .min_by_key(|(i, _)| i.abs_diff(at))
+                    .map(|(i, _)| i as u32 + 1)
+            });
+            match found {
+                Some(line) if line != n.line || n.stale => {
+                    n.line = line;
+                    n.stale = false;
+                    changed = true;
+                }
+                None if !n.stale => {
+                    n.stale = true;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed && let Err(e) = notes::save(&self.root, &self.notes) {
+            self.msg = format!("could not save notes: {e}");
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -989,7 +1036,7 @@ impl App {
 
     /// True when a note sits on this diff line of `path`.
     pub fn noted(&self, path: &str, d: &git::DLine) -> bool {
-        self.notes.iter().any(|n| match d.new {
+        self.notes.iter().filter(|n| !n.stale).any(|n| match d.new {
             Some(x) => n.same_spot(path, x, false),
             None => d.old.is_some_and(|o| n.same_spot(path, o, true)),
         })
@@ -1016,6 +1063,7 @@ impl App {
             code,
             text: String::new(),
             ai: false,
+            stale: false,
         });
     }
 
@@ -1362,6 +1410,7 @@ then a blank line and a short body only if it helps explain why. Follow the styl
                 code,
                 text: msg,
                 ai: true,
+                stale: false,
             });
             added += 1;
         }
@@ -1380,7 +1429,7 @@ then a blank line and a short body only if it helps explain why. Follow the styl
                 self.msg = match self.apply_proposal(&p) {
                     Ok(()) => {
                         if let Some(n) = note {
-                            self.notes.retain(|x| x != &n);
+                            self.notes.retain(|x| x.path != n.path || x.text != n.text);
                             if let Err(e) = notes::save(&self.root, &self.notes) {
                                 self.msg = format!("could not save notes: {e}");
                             }

@@ -26,7 +26,11 @@ Keep edits small and only change what the note asks. You cannot write files; the
 If a note needs no change or you are unsure, say why in one line instead of an edit block.\n\nNotes:\n",
     );
     for (i, n) in notes.iter().enumerate() {
-        let side = if n.old { " (removed line)" } else { "" };
+        let side = match (n.old, n.stale) {
+            (true, _) => " (removed line)",
+            (_, true) => " (this line changed since; find it by the quoted code)",
+            _ => "",
+        };
         s.push_str(&format!(
             "#{} `{}:{}`{side}: {}\n",
             i + 1,
@@ -142,6 +146,7 @@ mod tests {
             code: "let x;".into(),
             text: "rename".into(),
             ai: false,
+            stale: false,
         };
         let s = prompt(&[n.clone(), n]);
         assert!(s.contains("#1 `a.rs:3`: rename\n   > let x;\n#2 "), "{s}");

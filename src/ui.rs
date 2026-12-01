@@ -795,6 +795,7 @@ fn draw_notes(f: &mut Frame, app: &App, p: &Palette) {
                 if n.ai { "AI " } else { "" },
                 Style::new().fg(p.accent).bold(),
             ),
+            Span::styled(if n.stale { "stale " } else { "" }, Style::new().fg(p.warn)),
             Span::styled(
                 format!("{}:{}{side}  ", n.path, n.line),
                 Style::new().fg(p.mute),
@@ -1686,6 +1687,7 @@ mod tests {
             code: String::new(),
             text: text.into(),
             ai: false,
+            stale: false,
         };
         app.notes = vec![note(1, "fine"), note(2, "why caps?")];
 
@@ -2011,6 +2013,55 @@ mod tests {
             "split view too\n{s}\nscroll={} hunk={:?}",
             app.scroll,
             app.cur_hunk()
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn notes_follow_their_code_or_go_stale() {
+        let d = std::env::temp_dir().join(format!("ezcode-dr-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "a\nb\nc\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.txt"), "a\nb\n\tc\n").unwrap();
+        let mut app = App::new(d.clone());
+        app.notes = vec![crate::notes::Note {
+            path: "a.txt".into(),
+            line: 3,
+            old: false,
+            code: "    c".into(),
+            text: "check c".into(),
+            ai: false,
+            stale: false,
+        }];
+
+        std::fs::write(d.join("a.txt"), "new1\nnew2\na\nb\n\tc\n").unwrap();
+        app.reload(false);
+        assert_eq!(
+            (app.notes[0].line, app.notes[0].stale),
+            (5, false),
+            "moved with its code"
+        );
+        assert_eq!(crate::notes::load(&d)[0].line, 5, "saved");
+
+        std::fs::write(d.join("a.txt"), "new1\nnew2\na\nb\n\tC2\n").unwrap();
+        app.reload(false);
+        assert!(app.notes[0].stale, "its code is gone");
+        app.key(ratatui::crossterm::event::KeyCode::Char('L').into());
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&t).contains("stale a.txt:5"), "{}", screen(&t));
+        let prompt = crate::propose::prompt(&app.notes);
+        assert!(prompt.contains("find it by the quoted code"), "{prompt}");
+
+        std::fs::write(d.join("a.txt"), "\tc\n").unwrap();
+        app.reload(false);
+        assert_eq!(
+            (app.notes[0].line, app.notes[0].stale),
+            (1, false),
+            "back when the code returns"
         );
         std::fs::remove_dir_all(&d).ok();
     }
