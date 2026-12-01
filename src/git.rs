@@ -357,6 +357,66 @@ pub fn refs(root: &Path) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// True when the index differs from HEAD (there is something to commit).
+pub fn has_staged(root: &Path) -> bool {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--cached", "--quiet"])
+        .stdin(std::process::Stdio::null())
+        .status();
+    out.is_ok_and(|s| s.code() == Some(1))
+}
+
+/// One line such as "2 files changed, 5 insertions(+), 1 deletion(-)".
+pub fn staged_stat(root: &Path) -> String {
+    let base = if has_rev(root, "HEAD") {
+        "HEAD"
+    } else {
+        EMPTY_TREE
+    };
+    git(root, &["diff", "--cached", "--shortstat", base])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// `git commit -F -` with `message` on stdin. Hooks run as usual.
+/// Returns "<short hash> <subject>" of the new commit.
+pub fn commit(root: &Path, message: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["commit", "-q", "-F", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git commit failed: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("git commit: no stdin")?
+        .write_all(message.as_bytes())
+        .map_err(|e| format!("git commit failed: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git commit failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let out_s = String::from_utf8_lossy(&out.stdout);
+        let line = err
+            .lines()
+            .chain(out_s.lines())
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("git commit failed");
+        return Err(line.trim().to_string());
+    }
+    Ok(git(root, &["log", "-1", "--format=%h %s"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default())
+}
+
 pub fn untracked(root: &Path) -> Vec<String> {
     git(root, &["ls-files", "--others", "--exclude-standard"])
         .map(|s| s.lines().map(String::from).collect())

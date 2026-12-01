@@ -15,6 +15,8 @@ It is one program with nothing else to install, for Windows, Linux and macOS.
   files too. `s` shows old and new side by side.
 - **Keep or throw away each change.** `y` stages a block of changed lines, `x` throws it
   away. Line endings stay exactly as they were.
+- **Commits without leaving.** `C` commits what you staged. `Tab` asks the AI to draft the
+  message from the staged changes, and you edit it first.
 - **Remembers what you reviewed.** `v` marks a file reviewed. The mark stays after you
   quit, and clears if the file changes again.
 - **Compares branches.** `c` shows what changed since another branch, tag or commit, like
@@ -106,7 +108,9 @@ the top of the screen is the one keys act on.
 6. Send your notes. `M` copies them as one prompt for your coding agent. Or press `L`,
    pick notes with `Space`, and press `a` to have ezcode's AI propose fixes.
 
-Then commit what you staged with git, as usual.
+7. Press `C` to commit what you staged. Type a message, or press `Tab` for an AI draft
+   you can edit. `Enter` starts a new line and `Ctrl+S` commits. Your git hooks run as
+   usual.
 
 ### Choose what to compare
 
@@ -351,6 +355,7 @@ Press `?` inside ezcode for this list.
 | `x` | Throw away the hunk at the top (press twice; cannot be undone) |
 | `m` / `M` | Note on the line at the top / copy all notes |
 | `L` | Notes list: `Space` pick, `a` ask the AI to fix, `Enter` go to, `d` delete |
+| `C` | Commit what you staged (`Tab` AI draft, `Ctrl+S` commit, `Esc` cancel) |
 | `f` | Switch between the changes and all files |
 | `Enter` | Open the file at the line on screen |
 | `i` | Edit at the line on screen (`Esc` stops) |

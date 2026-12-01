@@ -42,7 +42,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_content(f, app, content);
     }
     draw_footer(f, app, foot);
-    if let Some((what, _)) = &app.trust_ask {
+    if app.committing {
+        draw_commit(f, app, p);
+    } else if let Some((what, _)) = &app.trust_ask {
         draw_trust(f, what, p);
     } else if !app.proposals.is_empty() {
         draw_proposal(f, app, p);
@@ -220,6 +222,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("b/c", "view/compare"),
                     ("L", "notes"),
                     ("s", "split"),
+                    ("C", "commit"),
                     ("i", "edit"),
                     ("a", "AI"),
                     ("t", theme_lbl),
@@ -755,6 +758,30 @@ fn draw_notes(f: &mut Frame, app: &App, p: &Palette) {
     popup(f, title, lines, p);
 }
 
+fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
+    let mut lines: Vec<Line<'static>> = vec![];
+    let input: Vec<&str> = app.commit_input.split('\n').collect();
+    for (i, l) in input.iter().enumerate() {
+        let mut v = vec![Span::styled(format!(" {l}"), Style::new().fg(p.ink))];
+        if i == input.len() - 1 {
+            v.push(Span::styled("█", Style::new().fg(p.accent)));
+        }
+        lines.push(Line::from(v));
+    }
+    lines.push(Line::raw(""));
+    if app.drafting {
+        lines.push(Line::styled(
+            " AI is drafting a message…",
+            Style::new().fg(p.accent),
+        ));
+    }
+    lines.push(Line::styled(
+        " Enter new line · Ctrl+S commit · Tab AI draft · Esc cancel",
+        Style::new().fg(p.mute),
+    ));
+    popup(f, format!(" Commit · {} ", app.commit_stat), lines, p);
+}
+
 fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
     let lines = vec![
         Line::styled(
@@ -831,6 +858,7 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    x            discard that hunk (press twice; cannot be undone)
    m / M        note on the line at the top / copy all notes for your agent
    L            notes list: pick notes, a asks the AI for edits you accept with y
+   C            commit what you staged (Tab: AI draft · Ctrl+S: commit)
                 (R review adds AI notes; edits proposed in chat also ask y / n)
    Enter        open file at cursor line   i  open & edit at cursor line
  Editing & Formatting (Prettier, Biome, rustfmt, gofmt, ruff, custom)
@@ -1604,6 +1632,98 @@ mod tests {
             assert!(foot.ends_with("? help  q quit"), "{w}x{h}: {foot:?}");
             assert!(foot.contains("n/p hunk"), "{w}x{h}: {foot:?}");
         }
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn commits_staged_changes_with_typed_or_ai_message() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let d = std::env::temp_dir().join(format!("ezcode-cm-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        sh(&d, &["config", "user.name", "t"]);
+        sh(&d, &["config", "user.email", "t@example.com"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.txt"), "two\n").unwrap();
+
+        let mut app = App::new(d.clone());
+        app.key(KeyCode::Char('C').into());
+        assert!(
+            !app.committing && app.msg.contains("nothing staged"),
+            "{}",
+            app.msg
+        );
+
+        app.key(KeyCode::Char('y').into());
+        app.key(KeyCode::Char('C').into());
+        assert!(app.committing);
+        assert!(
+            app.commit_stat.contains("1 file changed"),
+            "{}",
+            app.commit_stat
+        );
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        app.key(ctrl_s);
+        assert!(
+            app.committing && app.msg.contains("write a message"),
+            "{}",
+            app.msg
+        );
+        for c in "Fix a".chars() {
+            app.key(KeyCode::Char(c).into());
+        }
+        app.key(KeyCode::Enter.into());
+        app.key(KeyCode::Enter.into());
+        for c in "why".chars() {
+            app.key(KeyCode::Char(c).into());
+        }
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(
+            s.contains("Commit · 1 file changed") && s.contains("Fix a"),
+            "{s}"
+        );
+        app.key(ctrl_s);
+        assert!(
+            !app.committing && app.msg.starts_with("committed "),
+            "{}",
+            app.msg
+        );
+        assert_eq!(
+            git_out(&d, &["log", "-1", "--format=%B"]).trim(),
+            "Fix a\n\nwhy"
+        );
+
+        std::fs::write(d.join("a.txt"), "three\n").unwrap();
+        sh(&d, &["add", "."]);
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: fake_llm(
+                "Here you go:\n```commit\nChange a to three\n\nKeeps the count right.\n```\n",
+            ),
+            api_key: String::new(),
+            model: "test".into(),
+        });
+        app.key(KeyCode::Char('C').into());
+        app.key(KeyCode::Tab.into());
+        assert!(app.drafting);
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            app.commit_input,
+            "Change a to three\n\nKeeps the count right."
+        );
+        assert!(app.proposals.is_empty() && app.notes.is_empty());
+        app.key(ctrl_s);
+        assert_eq!(
+            git_out(&d, &["log", "-1", "--format=%s"]).trim(),
+            "Change a to three"
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 
