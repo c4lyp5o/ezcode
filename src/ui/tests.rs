@@ -681,7 +681,13 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
     assert!(app.msg.contains("AI proposed 1 edit"), "{}", app.msg);
     assert_eq!(app.proposals.len(), 1, "chat edits open the y / n popup");
     assert!(app.proposals[0].1.is_none());
+    app.chat.typing = true;
     app.key(KeyCode::Char('y').into());
+    assert!(
+        app.chat.input.is_empty(),
+        "y goes to the popup, not the chat input"
+    );
+    app.chat.typing = false;
     assert_eq!(
         std::fs::read_to_string(d.join("a.txt")).unwrap(),
         "ONE\nTWO\n"

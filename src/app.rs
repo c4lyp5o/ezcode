@@ -920,6 +920,11 @@ impl App {
             self.trust_key(k);
             return;
         }
+        // the y / n edit popup sits on top, so it gets keys before the chat input
+        if !self.proposals.is_empty() {
+            self.proposal_key(k);
+            return;
+        }
         if self.chat.typing {
             self.chat_key(k);
             return;
@@ -930,10 +935,6 @@ impl App {
         }
         if self.committing {
             self.commit_key(k);
-            return;
-        }
-        if !self.proposals.is_empty() {
-            self.proposal_key(k);
             return;
         }
         if self.notes_open {
