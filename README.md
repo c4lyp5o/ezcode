@@ -259,8 +259,8 @@ the global file or an environment variable.
 
 Each message goes to `base_url` + `/chat/completions`, with a short note about what you
 are looking at. The answer appears in the panel as the model writes it. Servers that do
-not stream still work: the answer then appears when it is done. The AI can read files, search and read git history, only inside the
-repository. It cannot write files. It proposes edits as text, and ezcode writes one only
+not stream still work: the answer then appears when it is done. The AI can read files and their outlines, search and read git
+history, only inside the repository. It cannot write files. It proposes edits as text, and ezcode writes one only
 when you press `y`.
 
 ## Edit and format a file
