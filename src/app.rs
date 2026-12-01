@@ -25,6 +25,75 @@ mod review;
 mod search;
 mod trust;
 
+/// A mouse text selection inside one pane, from where the drag began to where it is now.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Drag {
+    pub area: Rect,
+    pub from: (u16, u16),
+    pub to: (u16, u16),
+    /// cells of line-number gutter to leave out on code rows (0 for none)
+    pub gutter: u16,
+}
+
+impl Drag {
+    /// (row, first col, last col) for each selected row, in reading order
+    pub fn rows(&self) -> Vec<(u16, u16, u16)> {
+        let (a, b) = if (self.from.1, self.from.0) <= (self.to.1, self.to.0) {
+            (self.from, self.to)
+        } else {
+            (self.to, self.from)
+        };
+        let right = self.area.x + self.area.width.saturating_sub(1);
+        (a.1..=b.1)
+            .map(|r| {
+                let c0 = if r == a.1 { a.0 } else { self.area.x };
+                let c1 = if r == b.1 { b.0 } else { right };
+                (r, c0, c1)
+            })
+            .collect()
+    }
+
+    /// the selected text, without trailing spaces or the gutter of code rows
+    pub fn text(&self, buf: &ratatui::buffer::Buffer) -> String {
+        let cell = |c: u16, r: u16| buf.cell((c, r)).map_or(" ", |x| x.symbol()).to_string();
+        let right = self.area.x + self.area.width;
+        let mut out: Vec<String> = vec![];
+        for (r, c0, c1) in self.rows() {
+            let whole: String = (self.area.x..right).map(|c| cell(c, r)).collect();
+            let start = if self.gutter > 0 && is_gutter(&whole, self.gutter) {
+                c0.max(self.area.x + self.gutter)
+            } else {
+                c0
+            };
+            let line: String = (start..=c1.max(start))
+                .filter(|&c| c <= c1)
+                .map(|c| cell(c, r))
+                .collect();
+            out.push(line.trim_end().to_string());
+        }
+        out.join("\n")
+    }
+}
+
+/// a row that starts with line numbers: `▎  12    13 + ` (diff, 14 wide, the first cell may
+/// hold the hunk mark) or `   12 ▎ ` (file, 8 wide)
+fn is_gutter(row: &str, gutter: u16) -> bool {
+    let c: Vec<char> = row.chars().collect();
+    let nums = |r: std::ops::Range<usize>| {
+        r.clone()
+            .all(|i| c.get(i).is_some_and(|x| x.is_ascii_digit() || *x == ' '))
+    };
+    match gutter {
+        14 => {
+            nums(1..11)
+                && c.get(12).is_some_and(|x| "+- ".contains(*x))
+                && c[1..11].iter().any(char::is_ascii_digit)
+        }
+        8 => nums(0..6) && c[..6].iter().any(char::is_ascii_digit),
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Diff,
@@ -83,6 +152,12 @@ pub struct App {
     pub content_rect: Rect,
     /// the notes list or AI edit popup, as last drawn (for clicks)
     pub popup_rect: Rect,
+    /// a mouse selection being dragged, or the last one, shown until the next key or click
+    pub drag: Option<Drag>,
+    /// the screen as last drawn while a selection is active, to copy text from
+    pub screen: Option<ratatui::buffer::Buffer>,
+    /// the last text copied by a mouse selection
+    pub copied: String,
     pub rows: Vec<Row>,
     pub scroll: usize,
     pub hscroll: usize,
@@ -178,6 +253,9 @@ impl App {
             list_rect: Rect::default(),
             content_rect: Rect::default(),
             popup_rect: Rect::default(),
+            drag: None,
+            screen: None,
+            copied: String::new(),
             rows: vec![],
             scroll: 0,
             hscroll: 0,
@@ -910,6 +988,8 @@ impl App {
 
     pub fn key(&mut self, k: KeyEvent) {
         self.msg.clear();
+        self.drag = None;
+        self.screen = None;
         if k.code != KeyCode::Char('x') {
             self.confirm = None;
         }
@@ -1151,6 +1231,81 @@ impl App {
         }
     }
 
+    /// Drag to select text in the content or the AI answer; letting go copies it.
+    /// Returns true when the event was part of a drag and needs nothing else.
+    fn mouse_select(&mut self, m: MouseEvent) -> bool {
+        use ratatui::crossterm::event::MouseButton;
+        let inside = |r: Rect| {
+            m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
+        };
+        let c = self.chat.rect;
+        // the answer log: inside the border, above the input separator
+        let log = Rect::new(
+            c.x + 1,
+            c.y + 1,
+            c.width.saturating_sub(2),
+            self.chat.input_row.saturating_sub(c.y + 2),
+        );
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.screen = None;
+                self.drag = None;
+                let gutter = match self.view {
+                    View::Files => 8,
+                    View::Diff if !self.split => 14,
+                    View::Diff => 0,
+                };
+                let area = if self.chat.open && inside(log) {
+                    Some((log, 0))
+                } else if inside(self.content_rect) {
+                    Some((self.content_rect, gutter))
+                } else {
+                    None
+                };
+                if let Some((area, gutter)) = area {
+                    let at = (m.column, m.row);
+                    self.drag = Some(Drag {
+                        area,
+                        from: at,
+                        to: at,
+                        gutter,
+                    });
+                }
+                false
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(d) = &mut self.drag {
+                    let a = d.area;
+                    d.to = (
+                        m.column.clamp(a.x, a.x + a.width.saturating_sub(1)),
+                        m.row.clamp(a.y, a.y + a.height.saturating_sub(1)),
+                    );
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                match (self.drag, &self.screen) {
+                    (Some(d), Some(buf)) if d.from != d.to => {
+                        let text = d.text(buf);
+                        let lines = text.lines().count();
+                        crate::notes::copy(&text);
+                        self.msg = format!(
+                            "copied {lines} line{} to the clipboard",
+                            if lines == 1 { "" } else { "s" }
+                        );
+                        self.copied = text;
+                    }
+                    _ => {
+                        self.drag = None;
+                        self.screen = None;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn mouse(&mut self, m: MouseEvent) {
         let down = matches!(m.kind, MouseEventKind::Down(_));
         let wheel = match m.kind {
@@ -1208,6 +1363,9 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        if self.mouse_select(m) {
             return;
         }
         let r = self.list_rect;

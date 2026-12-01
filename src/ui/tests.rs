@@ -1567,3 +1567,79 @@ fn mouse_reaches_list_chat_notes_and_popups() {
     assert!(!app.help);
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn drag_selects_and_copies_code_without_the_gutter() {
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let at = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let d = std::env::temp_dir().join(format!("ezcode-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), "alpha\nBETA\ngamma\n").unwrap();
+    let mut app = App::new(d.clone());
+    let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut redraw = |app: &mut App| {
+        t.draw(|f| draw(f, app)).unwrap();
+    };
+    redraw(&mut app);
+    let s = {
+        let mut t2 = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        t2.draw(|f| draw(f, &mut app)).unwrap();
+        screen(&t2)
+    };
+    let row = |needle: &str| s.lines().position(|l| l.contains(needle)).unwrap() as u16;
+    let cr = app.content_rect;
+
+    // drag from the left edge of "alpha" (inside the gutter) to the end of "BETA"
+    let (r0, r1) = (row("alpha"), row("BETA"));
+    app.mouse(at(MouseEventKind::Down(MouseButton::Left), cr.x, r0));
+    redraw(&mut app);
+    app.mouse(at(
+        MouseEventKind::Drag(MouseButton::Left),
+        cr.x + cr.width - 1,
+        r1,
+    ));
+    redraw(&mut app);
+    app.mouse(at(
+        MouseEventKind::Up(MouseButton::Left),
+        cr.x + cr.width - 1,
+        r1,
+    ));
+    assert_eq!(app.copied, "alpha\nbeta\nBETA", "{s}");
+    assert!(app.msg.contains("copied 3 lines"), "{}", app.msg);
+
+    // a plain click copies nothing and clears the selection
+    app.copied.clear();
+    app.mouse(at(MouseEventKind::Down(MouseButton::Left), cr.x + 20, r0));
+    redraw(&mut app);
+    app.mouse(at(MouseEventKind::Up(MouseButton::Left), cr.x + 20, r0));
+    assert!(app.copied.is_empty() && app.drag.is_none());
+
+    // Files view: its 8-cell gutter is left out too
+    app.key(ratatui::crossterm::event::KeyCode::Char('f').into());
+    redraw(&mut app);
+    let cr = app.content_rect;
+    app.mouse(at(MouseEventKind::Down(MouseButton::Left), cr.x, cr.y));
+    redraw(&mut app);
+    app.mouse(at(
+        MouseEventKind::Drag(MouseButton::Left),
+        cr.x + 30,
+        cr.y + 1,
+    ));
+    redraw(&mut app);
+    app.mouse(at(
+        MouseEventKind::Up(MouseButton::Left),
+        cr.x + 30,
+        cr.y + 1,
+    ));
+    assert_eq!(app.copied, "alpha\nBETA");
+    std::fs::remove_dir_all(&d).ok();
+}

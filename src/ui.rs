@@ -54,6 +54,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.help {
         draw_help(f, &mut app.help_scroll, p);
     }
+    if let Some(d) = app.drag {
+        // keep the plain screen to copy from, then mark the selection
+        app.screen = Some(f.buffer_mut().clone());
+        if d.from != d.to {
+            let sel = Style::new().bg(p.accent).fg(p.bg);
+            for (r, c0, c1) in d.rows() {
+                for c in c0..=c1 {
+                    if let Some(cell) = f.buffer_mut().cell_mut((c, r)) {
+                        cell.set_style(sel);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
