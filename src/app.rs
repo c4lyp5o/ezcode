@@ -1935,6 +1935,8 @@ then a blank line and a short body only if it helps explain why. Follow the styl
 
     /// Describe what the user is looking at, attached to each question.
     fn chat_context(&self) -> String {
+        let allow = self.chat.cfg.as_ref().is_some_and(|c| c.read_secrets);
+        let hidden = |p: &str| !allow && tools::looks_secret(p);
         let mut s = String::from("\n\n[IDE context]\n");
         let list: Vec<String> = self
             .files
@@ -1951,6 +1953,13 @@ then a blank line and a short body only if it helps explain why. Follow the styl
         match self.view {
             View::Diff => {
                 let Some(f) = self.cur_diff() else { return s };
+                if hidden(&f.path) {
+                    s.push_str(&format!(
+                        "User is viewing {} (contents hidden: looks like a secret)\n",
+                        f.path
+                    ));
+                    return s;
+                }
                 s.push_str(&format!("User is viewing the diff of {}", f.path));
                 if let Some(n) = self.cursor_line() {
                     s.push_str(&format!(", cursor near new line {n}"));
@@ -1976,6 +1985,13 @@ then a blank line and a short body only if it helps explain why. Follow the styl
             }
             View::Files => {
                 if let Some(o) = &self.open {
+                    if hidden(&o.path) {
+                        s.push_str(&format!(
+                            "User is reading {} (contents hidden: looks like a secret)\n",
+                            o.path
+                        ));
+                        return s;
+                    }
                     let end = (self.scroll + self.view_h).min(o.lines.len());
                     s.push_str(&format!(
                         "User is reading {} lines {}-{}:\n",

@@ -162,6 +162,10 @@ Find yours here:
 The AI reads your code with its tools and sends what it reads to this address. For code
 that must stay on your computer, use a local server such as Ollama.
 
+ezcode keeps secrets out of it. The AI cannot read files that git ignores, or files that
+usually hold keys: `.env` (but not `.env.example`), `*.pem`, `*.key`, private SSH keys,
+`.npmrc`, `.netrc` and `credentials.json`. Their diffs and search results are hidden too.
+
 ### 1. Write the config file
 
 Pick your system.
@@ -235,6 +239,7 @@ ezcode reads settings in this order. The first one that is set wins:
 | `base_url` | `EZCODE_BASE_URL` or `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
 | `api_key` | `EZCODE_API_KEY` or `OPENAI_API_KEY` | none: no `Authorization` header is sent |
 | `model` | `EZCODE_MODEL` | none: the AI stays off |
+| `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files |
 
 To try a model once without a file:
 

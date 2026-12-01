@@ -1630,6 +1630,7 @@ mod tests {
             ]),
             api_key: String::new(),
             model: "test".into(),
+            read_secrets: false,
         });
         app.key(ratatui::crossterm::event::KeyCode::Char('R').into());
         let start = std::time::Instant::now();
@@ -1676,6 +1677,7 @@ mod tests {
             base_url: fake_llm(reply),
             api_key: String::new(),
             model: "test".into(),
+            read_secrets: false,
         });
         let note = |line, text: &str| crate::notes::Note {
             path: "a.txt".into(),
@@ -1740,6 +1742,7 @@ mod tests {
             base_url: fake_llm(reply),
             api_key: String::new(),
             model: "test".into(),
+            read_secrets: false,
         });
         app.key(KeyCode::Char('R').into());
         let start = std::time::Instant::now();
@@ -1861,6 +1864,7 @@ mod tests {
             ),
             api_key: String::new(),
             model: "test".into(),
+            read_secrets: false,
         });
         app.key(KeyCode::Char('C').into());
         app.key(KeyCode::Tab.into());

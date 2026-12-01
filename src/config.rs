@@ -7,6 +7,8 @@ pub struct AiConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// let the AI read gitignored and secret-looking files (off by default)
+    pub read_secrets: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +230,11 @@ impl AppConfig {
             )
             .unwrap_or_default(),
             model,
+            read_secrets: pick(
+                &["EZCODE_AI_READ_SECRETS"],
+                &["ai_read_secrets", "ai.read_secrets"],
+            )
+            .is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on")),
         });
 
         let theme = pick(&["EZCODE_THEME"], &["theme", "ui.theme"])

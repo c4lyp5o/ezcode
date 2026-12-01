@@ -21,7 +21,7 @@ One binary with no runtime dependencies, for Windows, Linux and macOS.
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo test`
 - **Keep `Cargo.toml` and `VERSION.md` in sync.** `version_matches_version_md` enforces this.
-- **Keep AI tools strictly read-only** and confined to the repo root (`src/tools.rs`). The AI may only *propose* edits as text (`src/propose.rs`); ezcode writes one only when the user accepts it with `y`.
+- **Keep AI tools strictly read-only** and confined to the repo root (`src/tools.rs`). The AI may only *propose* edits as text (`src/propose.rs`); ezcode writes one only when the user accepts it with `y`. Gitignored and secret-looking files never reach the AI (`tools::looks_secret`) unless the user sets `ai_read_secrets = true`.
 - **Preserve Windows compatibility.** Never assume Unix-only shells, `/` separators on disk, or LF-only line endings.
 - **Follow the ez house style** for UI changes: dark default with light pair (`src/theme.rs`), one sky-blue accent, no violet/magenta, thin borders and underline selection marks.
 - **No roadmaps, plans, or scratch notes** committed to the repo.
