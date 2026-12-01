@@ -51,12 +51,13 @@ cargo build --release
 | `src/config.rs` | Global and repo-local configuration loader |
 | `src/chat.rs` | Chat state, `path:line` reference extraction, word wrap |
 | `src/notes.rs` | Review notes: storage in the git dir, Markdown export, OSC 52 clipboard |
+| `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` block parser, exact-once apply that keeps CRLF |
 | `src/llm.rs` | OpenAI-compatible agentic tool loop (up to 16 rounds) |
 | `src/tools.rs` | Read-only repo-confined tools for the AI loop |
 
 ## Tests
 
-Unit and render tests live alongside each module (`src/git.rs`, `src/editor.rs`, `src/fmt.rs`, `src/config.rs`, `src/chat.rs`, `src/hl.rs`, `src/tools.rs`, `src/notes.rs`, `src/ui.rs`). They use `ratatui::backend::TestBackend` and temporary git repos, so they run offline with no external services required.
+Unit and render tests live alongside each module (`src/git.rs`, `src/editor.rs`, `src/fmt.rs`, `src/config.rs`, `src/chat.rs`, `src/hl.rs`, `src/tools.rs`, `src/notes.rs`, `src/propose.rs`, `src/ui.rs`). They use `ratatui::backend::TestBackend` and temporary git repos, so they run offline with no external services required.
 
 ## Branches and Releases
 

@@ -6,7 +6,9 @@ use crate::git::{self, Base, FileDiff, Kind, Seg};
 use crate::hl::Highlighter;
 use crate::llm::{self, Ev};
 use crate::notes::{self, Note};
+use crate::propose::{self, Proposal};
 use crate::theme::{Palette, ThemeMode};
+use crate::tools;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
@@ -102,6 +104,14 @@ pub struct App {
     pub note_input: String,
     /// set after `M` exports, so a second `M` clears the notes
     export_armed: bool,
+    pub notes_open: bool,
+    pub notes_sel: usize,
+    pub notes_picked: HashSet<usize>,
+    /// notes sent to the AI for a fix, while it works
+    fixing: Option<Vec<Note>>,
+    fix_text: String,
+    /// AI edits waiting for y / n; the first one is shown
+    pub proposals: Vec<(Proposal, Option<Note>)>,
 }
 
 impl App {
@@ -153,6 +163,12 @@ impl App {
             noting: None,
             note_input: String::new(),
             export_armed: false,
+            notes_open: false,
+            notes_sel: 0,
+            notes_picked: HashSet::new(),
+            fixing: None,
+            fix_text: String::new(),
+            proposals: vec![],
         };
         a.notes = saved_notes;
         a.reload(true);
@@ -1009,6 +1025,156 @@ impl App {
         self.export_armed = true;
     }
 
+    fn notes_key(&mut self, k: KeyEvent) {
+        let n = self.notes.len();
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => self.notes_open = false,
+            KeyCode::Char('j') | KeyCode::Down if n > 0 => {
+                self.notes_sel = (self.notes_sel + 1).min(n - 1)
+            }
+            KeyCode::Char('k') | KeyCode::Up => self.notes_sel = self.notes_sel.saturating_sub(1),
+            KeyCode::Char(' ') if n > 0 => {
+                if !self.notes_picked.remove(&self.notes_sel) {
+                    self.notes_picked.insert(self.notes_sel);
+                }
+                self.notes_sel = (self.notes_sel + 1).min(n - 1);
+            }
+            KeyCode::Char('d') if n > 0 => {
+                self.notes.remove(self.notes_sel);
+                self.notes_picked.clear();
+                self.notes_sel = self.notes_sel.min(self.notes.len().saturating_sub(1));
+                if let Err(e) = notes::save(&self.root, &self.notes) {
+                    self.msg = format!("could not save notes: {e}");
+                }
+            }
+            KeyCode::Enter if n > 0 => {
+                let note = self.notes[self.notes_sel].clone();
+                self.notes_open = false;
+                self.jump_to_note(&note);
+            }
+            KeyCode::Char('a') if n > 0 => self.ask_fix(),
+            _ => {}
+        }
+    }
+
+    fn jump_to_note(&mut self, note: &Note) {
+        let Some(i) = self
+            .visible_diff()
+            .iter()
+            .position(|&i| self.files[i].path == note.path)
+        else {
+            self.msg = format!("{} is not in this diff", note.path);
+            return;
+        };
+        self.select(i);
+        let Some(f) = self.cur_diff() else { return };
+        let hit = |p: &Option<Pos>| {
+            p.is_some_and(|(h, l)| {
+                let d = &f.hunks[h].lines[l];
+                if note.old {
+                    d.new.is_none() && d.old == Some(note.line)
+                } else {
+                    d.new == Some(note.line)
+                }
+            })
+        };
+        if let Some(r) = self.rows.iter().position(|r| match r {
+            Row::Line(h, l) => hit(&Some((*h, *l))),
+            Row::Pair(a, b) => hit(a) || hit(b),
+            _ => false,
+        }) {
+            self.scroll = r;
+            self.clamp();
+        }
+    }
+
+    /// Send the picked notes (or the selected one) to the AI and ask for edit blocks.
+    fn ask_fix(&mut self) {
+        if self.chat.busy {
+            self.msg = "AI is working — Ctrl-C cancels".into();
+            return;
+        }
+        let mut idx: Vec<usize> = self.notes_picked.iter().copied().collect();
+        if idx.is_empty() {
+            idx.push(self.notes_sel);
+        }
+        idx.sort_unstable();
+        let sent: Vec<Note> = idx
+            .iter()
+            .filter_map(|&i| self.notes.get(i).cloned())
+            .collect();
+        let shown = format!("fix {} review note(s)", sent.len());
+        self.notes_open = false;
+        self.notes_picked.clear();
+        self.fix_text.clear();
+        self.fixing = Some(sent.clone());
+        self.chat_request(shown, propose::prompt(&sent));
+        if !self.chat.busy {
+            self.fixing = None;
+        } else {
+            self.msg = "AI is reading the code — its edits will show here for y / n".into();
+        }
+    }
+
+    fn finish_fix(&mut self, ok: bool) {
+        let Some(sent) = self.fixing.take() else {
+            return;
+        };
+        let text = std::mem::take(&mut self.fix_text);
+        if !ok {
+            return;
+        }
+        let root = self.root.clone();
+        self.proposals = propose::parse(&text)
+            .into_iter()
+            .filter(|p| tools::safe_path(&root, &p.path).is_ok_and(|f| f.is_file()))
+            .map(|p| {
+                let note = p.note.and_then(|i| sent.get(i).cloned());
+                (p, note)
+            })
+            .collect();
+        if self.proposals.is_empty() {
+            self.msg = "AI proposed no edits — see the AI panel (A)".into();
+        }
+    }
+
+    fn proposal_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('y') => {
+                let (p, note) = self.proposals.remove(0);
+                self.msg = match self.apply_proposal(&p) {
+                    Ok(()) => {
+                        if let Some(n) = note {
+                            self.notes.retain(|x| x != &n);
+                            if let Err(e) = notes::save(&self.root, &self.notes) {
+                                self.msg = format!("could not save notes: {e}");
+                            }
+                        }
+                        self.reload_keep_scroll();
+                        format!("applied edit to {}", p.path)
+                    }
+                    Err(e) => e,
+                };
+            }
+            KeyCode::Char('n') => {
+                self.proposals.remove(0);
+            }
+            KeyCode::Esc => self.proposals.clear(),
+            _ => {}
+        }
+    }
+
+    fn apply_proposal(&self, p: &Proposal) -> Result<(), String> {
+        if self.is_dirty() && self.open.as_ref().is_some_and(|o| o.path == p.path) {
+            return Err(format!("{} has unsaved edits — save first", p.path));
+        }
+        let full = tools::safe_path(&self.root, &p.path)?;
+        let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+        let content = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", p.path))?;
+        let updated = propose::apply_to(&content, p)?;
+        std::fs::write(&full, updated).map_err(|e| format!("could not write {}: {e}", p.path))
+    }
+
     fn compare_key(&mut self, k: KeyEvent) {
         match k.code {
             KeyCode::Esc => self.comparing = false,
@@ -1108,6 +1274,14 @@ impl App {
             self.edit_key(k);
             return;
         }
+        if !self.proposals.is_empty() {
+            self.proposal_key(k);
+            return;
+        }
+        if self.notes_open {
+            self.notes_key(k);
+            return;
+        }
         if self.comparing {
             self.compare_key(k);
             return;
@@ -1204,6 +1378,10 @@ impl App {
             KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
             KeyCode::Char('m') if self.view == View::Diff && !ctrl => self.start_note(),
             KeyCode::Char('M') if self.view == View::Diff => self.export_notes(),
+            KeyCode::Char('L') if self.view == View::Diff => {
+                self.notes_open = true;
+                self.notes_sel = self.notes_sel.min(self.notes.len().saturating_sub(1));
+            }
             KeyCode::Char('c') if self.view == View::Diff && !ctrl => {
                 self.comparing = true;
                 self.compare_input = self.compare.clone().unwrap_or_default();
@@ -1455,6 +1633,11 @@ impl App {
             "/summary" => "Summarize all current changes in plain words: what was done, grouped by intent, and which files matter most.".to_string(),
             _ => text.clone(),
         };
+        self.chat_request(text, prompt);
+    }
+
+    /// Send `prompt` to the AI; the chat shows `text` as the user's message.
+    fn chat_request(&mut self, text: String, prompt: String) {
         let Some(cfg) = self.chat.cfg.clone() else {
             self.chat.items.push(Item::Info(llm::setup_help()));
             return;
@@ -1499,6 +1682,10 @@ impl App {
         for ev in evs {
             match ev {
                 Ev::Text(t) => {
+                    if self.fixing.is_some() {
+                        self.fix_text.push_str(&t);
+                        self.fix_text.push('\n');
+                    }
                     self.chat.refs = chat::extract_refs(&t, &self.all);
                     self.chat.items.push(Item::Assistant(t));
                 }
@@ -1507,11 +1694,13 @@ impl App {
                     self.chat.msgs = m;
                     self.chat.busy = false;
                     self.chat.rx = None;
+                    self.finish_fix(true);
                 }
                 Ev::Err(e) => {
                     self.chat.items.push(Item::Error(e));
                     self.chat.busy = false;
                     self.chat.rx = None;
+                    self.finish_fix(false);
                 }
             }
         }

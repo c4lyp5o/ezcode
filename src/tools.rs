@@ -67,7 +67,7 @@ fn trunc(mut s: String) -> String {
 }
 
 /// Resolve a repo-relative path, refusing anything that escapes the repository.
-fn safe_path(root: &Path, p: &str) -> Result<PathBuf, String> {
+pub fn safe_path(root: &Path, p: &str) -> Result<PathBuf, String> {
     let trimmed = p.trim_start_matches("./").trim_start_matches(".\\");
     let full = root.join(trimmed);
     let canon = full

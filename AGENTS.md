@@ -21,7 +21,7 @@ Runs on Windows, Linux, and macOS as a single binary with zero runtime dependenc
   - `cargo clippy -- -D warnings`
   - `cargo test`
 - **Keep `Cargo.toml` and `VERSION.md` in sync.** `version_matches_version_md` enforces this.
-- **Keep AI tools strictly read-only** and confined to the repo root (`src/tools.rs`).
+- **Keep AI tools strictly read-only** and confined to the repo root (`src/tools.rs`). The AI may only *propose* edits as text (`src/propose.rs`); ezcode writes one only when the user accepts it with `y`.
 - **Preserve Windows compatibility.** Never assume Unix-only shells, `/` separators on disk, or LF-only line endings.
 - **Follow the ez house style** for UI changes: dark default with light pair (`src/theme.rs`), one sky-blue accent, no violet/magenta, thin borders and underline selection marks.
 - **No roadmaps, plans, or scratch notes** committed to the repo.
@@ -41,6 +41,7 @@ Runs on Windows, Linux, and macOS as a single binary with zero runtime dependenc
 | `src/config.rs` | Cross-platform config loader (OS config dir + repo `.ezcode`) |
 | `src/chat.rs` | Chat panel state, `path:line` reference extraction, word wrapping |
 | `src/notes.rs` | Review notes: storage in the git dir, Markdown export, OSC 52 clipboard |
+| `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` block parser, exact-once apply that keeps CRLF |
 | `src/llm.rs` | OpenAI-compatible `/chat/completions` agentic tool loop |
 | `src/tools.rs` | Repo-confined read-only tools for the AI loop |
 

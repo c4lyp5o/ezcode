@@ -42,6 +42,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_content(f, app, content);
     }
     draw_footer(f, app, foot);
+    if !app.proposals.is_empty() {
+        draw_proposal(f, app, p);
+    } else if app.notes_open {
+        draw_notes(f, app, p);
+    }
     if app.help {
         draw_help(f, p);
     }
@@ -193,7 +198,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("[/]", "file"),
                     ("v", "reviewed"),
                     ("y/u/x", "stage/unstage/discard"),
-                    ("m/M", "note/copy"),
+                    ("m/M/L", "notes"),
                     ("s", "split"),
                     ("b", "base"),
                     ("c", "compare"),
@@ -656,6 +661,99 @@ fn file_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
     out
 }
 
+fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) {
+    let area = f.area();
+    let w = 100
+        .min(area.width.saturating_sub(4))
+        .max(20.min(area.width));
+    let h = (lines.len() as u16 + 2)
+        .min(area.height.saturating_sub(2))
+        .max(3.min(area.height));
+    let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(Line::styled(title, Style::new().fg(p.ink).bold()))
+        .border_style(Style::new().fg(p.accent))
+        .style(Style::new().bg(p.raised).fg(p.dim));
+    f.render_widget(Paragraph::new(lines).block(block), r);
+}
+
+fn draw_notes(f: &mut Frame, app: &App, p: &Palette) {
+    let mut lines: Vec<Line<'static>> = vec![];
+    if app.notes.is_empty() {
+        lines.push(Line::styled(
+            " no notes yet — m adds one on the line at the top",
+            Style::new().fg(p.mute),
+        ));
+    }
+    for (i, n) in app.notes.iter().enumerate() {
+        let cur = i == app.notes_sel;
+        let pick = if app.notes_picked.contains(&i) {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let side = if n.old { " (removed)" } else { "" };
+        let mut style = Style::new().fg(if cur { p.ink } else { p.dim });
+        if cur {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {pick} "), Style::new().fg(p.accent)),
+            Span::styled(
+                format!("{}:{}{side}  ", n.path, n.line),
+                Style::new().fg(p.mute),
+            ),
+            Span::styled(n.text.clone(), style),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " j/k move · Space pick · a ask AI to fix (picked, or this one) · Enter jump · d delete · Esc",
+        Style::new().fg(p.mute),
+    ));
+    let picked = app.notes_picked.len();
+    let title = if picked > 0 {
+        format!(" Notes {} · {picked} picked ", app.notes.len())
+    } else {
+        format!(" Notes {} ", app.notes.len())
+    };
+    popup(f, title, lines, p);
+}
+
+fn draw_proposal(f: &mut Frame, app: &App, p: &Palette) {
+    let (prop, note) = &app.proposals[0];
+    let mut lines: Vec<Line<'static>> = vec![];
+    if let Some(n) = note {
+        lines.push(Line::from(vec![
+            Span::styled(" note  ", Style::new().fg(p.mute)),
+            Span::styled(format!("{}:{}  ", n.path, n.line), Style::new().fg(p.mute)),
+            Span::styled(n.text.clone(), Style::new().fg(p.ink)),
+        ]));
+        lines.push(Line::raw(""));
+    }
+    for l in prop.old.lines() {
+        lines.push(Line::styled(
+            format!(" - {}", crate::git::clean(l)),
+            Style::new().fg(p.bad),
+        ));
+    }
+    for l in prop.new.lines() {
+        lines.push(Line::styled(
+            format!(" + {}", crate::git::clean(l)),
+            Style::new().fg(p.ok),
+        ));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " y apply · n skip · Esc stop",
+        Style::new().fg(p.mute),
+    ));
+    let title = format!(" AI edit 1 of {} — {} ", app.proposals.len(), prop.path);
+    popup(f, title, lines, p);
+}
+
 fn draw_help(f: &mut Frame, p: &Palette) {
     let text = "\
  Navigation
@@ -673,6 +771,7 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    y / u        stage / unstage the hunk at the top of the view
    x            discard that hunk (press twice; cannot be undone)
    m / M        note on the line at the top / copy all notes for your agent
+   L            notes list: pick notes, a asks the AI for edits you accept with y
    Enter        open file at cursor line   i  open & edit at cursor line
  Editing & Formatting (Prettier, Biome, rustfmt, gofmt, ruff, custom)
    i            enter Edit mode (Esc leaves Edit mode)
@@ -1223,6 +1322,110 @@ mod tests {
         app.key(KeyCode::Char('M').into());
         assert!(app.notes.is_empty());
         assert!(App::new(d.clone()).notes.is_empty(), "clear is saved");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// Serve one canned `/chat/completions` reply on localhost; returns the base URL.
+    fn fake_llm(content: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let body = serde_json::json!({"choices": [{"message": {"role": "assistant", "content": content}}]})
+            .to_string();
+        std::thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut req = vec![];
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = c.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req);
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            c.write_all(resp.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    #[test]
+    fn ai_proposes_edits_for_picked_notes_and_user_applies() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-fx-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.txt"), "one\nTWO\n").unwrap();
+
+        let reply = "Fixing #1.\n@@@ EDIT a.txt #1\nTWO\n@@@ WITH\ntwo\n@@@ END\n\
+@@@ EDIT ../outside.txt #1\nx\n@@@ WITH\ny\n@@@ END\n";
+        let mut app = App::new(d.clone());
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: fake_llm(reply),
+            api_key: String::new(),
+            model: "test".into(),
+        });
+        let note = |line, text: &str| crate::notes::Note {
+            path: "a.txt".into(),
+            line,
+            old: false,
+            code: String::new(),
+            text: text.into(),
+        };
+        app.notes = vec![note(1, "fine"), note(2, "why caps?")];
+
+        app.key(KeyCode::Char('L').into());
+        assert!(app.notes_open);
+        app.key(KeyCode::Char('j').into());
+        app.key(KeyCode::Char(' ').into());
+        assert_eq!(app.notes_picked.len(), 1);
+        app.key(KeyCode::Char('a').into());
+        assert!(!app.notes_open && app.chat.busy, "{}", app.msg);
+
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(app.proposals.len(), 1, "path outside the repo is dropped");
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(
+            s.contains("AI edit 1 of 1") && s.contains("why caps?") && s.contains("+ two"),
+            "{s}"
+        );
+
+        app.key(KeyCode::Char('y').into());
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "one\ntwo\n",
+            "{}",
+            app.msg
+        );
+        assert!(app.proposals.is_empty());
+        assert_eq!(app.notes.len(), 1, "the fixed note is resolved");
+        assert_eq!(app.notes[0].text, "fine");
         std::fs::remove_dir_all(&d).ok();
     }
 

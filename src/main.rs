@@ -7,6 +7,7 @@ mod git;
 mod hl;
 mod llm;
 mod notes;
+mod propose;
 mod theme;
 mod tools;
 mod ui;

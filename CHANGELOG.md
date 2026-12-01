@@ -6,6 +6,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ### Added
 - Reviewed marks are saved to `.git/ezcode-viewed` and restored on the next launch.
+- Notes list (`L`): pick notes and press `a` to have the AI propose edits; each edit is shown as a diff and applied only on `y`.
 - Review notes: `m` adds a note on a diff line, `M` copies all notes as a Markdown prompt for a coding agent (clipboard via OSC 52 and `.git/ezcode-review.md`). Notes are saved between sessions.
 - Compare against any branch, tag, or commit with `c` (`R` becomes `R...HEAD`; `A..B` and `A...B` are kept), with `Tab` completion of ref names.
 - Stage (`y`), unstage (`u`), and discard (`x`, press twice) the current hunk from the diff view.
