@@ -1473,7 +1473,7 @@ mod tests {
         sh(&d, &["commit", "-qm", "init"]);
         std::fs::write(d.join("a.txt"), "one\nTWO\n").unwrap();
 
-        let reply = "Two findings.\n@@@ NOTE a.txt:2 shouting in a text file\n\
+        let reply = "Two findings.\n@@@ NOTE a.txt:2 shouting in a text file\n@@@ NOTE a.txt:2 also no trailing context\n\
 @@@ NOTE ../etc/passwd:1 outside\nAnd a quick fix:\n@@@ EDIT a.txt\none\n@@@ WITH\nONE\n@@@ END\n";
         let mut app = App::new(d.clone());
         app.chat.cfg = Some(crate::config::AiConfig {
@@ -1491,6 +1491,8 @@ mod tests {
         assert_eq!(app.notes.len(), 1, "note outside the repo is dropped");
         let n = &app.notes[0];
         assert!(n.ai && n.line == 2 && n.code == "TWO", "{n:?}");
+        assert_eq!(n.text, "shouting in a text file · also no trailing context");
+        assert!(app.msg.contains("AI proposed 1 edit"), "{}", app.msg);
         assert_eq!(app.proposals.len(), 1, "chat edits open the y / n popup");
         assert!(app.proposals[0].1.is_none());
         app.key(KeyCode::Char('y').into());

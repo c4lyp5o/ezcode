@@ -1141,9 +1141,12 @@ impl App {
         } else {
             0
         };
-        if added > 0 {
+        let edits = self.proposals.len();
+        if edits > 0 {
+            self.msg = format!("AI proposed {edits} edit(s) — y applies, n skips");
+        } else if added > 0 {
             self.msg = format!("AI added {added} note(s) — L to pick what it should fix");
-        } else if sent.is_some() && self.proposals.is_empty() {
+        } else if sent.is_some() {
             self.msg = "AI proposed no edits — see the AI panel (A)".into();
         }
     }
@@ -1154,7 +1157,16 @@ impl App {
             let Ok(full) = tools::safe_path(&self.root, &path) else {
                 continue;
             };
-            if self.notes.iter().any(|n| n.same_spot(&path, line, false)) {
+            // one note per line: a second finding on the same line joins the first
+            if let Some(n) = self
+                .notes
+                .iter_mut()
+                .find(|n| n.same_spot(&path, line, false))
+            {
+                if !n.text.contains(&msg) {
+                    n.text = format!("{} · {msg}", n.text);
+                    added += 1;
+                }
                 continue;
             }
             let code = std::fs::read_to_string(&full)

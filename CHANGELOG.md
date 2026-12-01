@@ -13,6 +13,8 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Stage (`y`), unstage (`u`), and discard (`x`, press twice) the current hunk from the diff view.
 
 ### Fixed
+- A second AI finding on the same line joins the first note instead of being dropped.
+- When the AI proposes edits, the footer says so instead of keeping "AI is reading the code".
 - An empty setting such as `model =` now counts as not set, so the AI stays off instead of sending requests with no model.
 - The "No changes in this view" message now shows on a clean repository; before, it was drawn into a box with no height.
 - The footer drops key hints that do not fit, and always keeps `? help` and `q quit`.
