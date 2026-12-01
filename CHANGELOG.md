@@ -4,6 +4,8 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
 ### Security
 - A repository's `.ezcode` can no longer set `base_url`, `api_key` or `ai_read_secrets`.
 - Custom formatters receive file paths in environment variables instead of interpolating them into a shell string, with a 10 s timeout so a hung formatter cannot freeze ezcode.
