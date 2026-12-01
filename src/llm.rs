@@ -31,6 +31,52 @@ pub enum Ev {
     Err(String),
 }
 
+/// Old tool output longer than this is cut to a preview when the history is re-sent.
+const OLD_TOOL_KEEP: usize = 1_200;
+/// Drop the oldest turns while the history is larger than this many characters.
+const HISTORY_MAX: usize = 120_000;
+
+/// Make the history cheaper to re-send. Before the newest user message, tool output is
+/// cut to a preview and `[IDE context]` blocks are removed. Then, while it is still too
+/// big, the oldest whole turns (a user message and everything after it, up to the next
+/// one) are dropped, so tool results always stay with the call that asked for them.
+pub fn compact(msgs: &mut Vec<Value>) {
+    let Some(last_user) = msgs.iter().rposition(|m| m["role"] == "user") else {
+        return;
+    };
+    for m in &mut msgs[..last_user] {
+        let Some(text) = m["content"].as_str() else {
+            continue;
+        };
+        let cut = match m["role"].as_str() {
+            Some("tool") if text.chars().count() > OLD_TOOL_KEEP => {
+                let keep: String = text.chars().take(OLD_TOOL_KEEP).collect();
+                Some(format!(
+                    "{keep}\n…[older tool output trimmed; call the tool again if you need it]"
+                ))
+            }
+            Some("user") => text
+                .find("\n\n[IDE context]")
+                .map(|i| format!("{}\n\n[IDE context trimmed]", &text[..i])),
+            _ => None,
+        };
+        if let Some(c) = cut {
+            m["content"] = json!(c);
+        }
+    }
+    let size = |ms: &[Value]| ms.iter().map(|m| m.to_string().len()).sum::<usize>();
+    let first = usize::from(msgs.first().is_some_and(|m| m["role"] == "system"));
+    while size(msgs) > HISTORY_MAX {
+        let users: Vec<usize> = (first..msgs.len())
+            .filter(|&i| msgs[i]["role"] == "user")
+            .collect();
+        let (Some(&a), Some(&b)) = (users.first(), users.get(1)) else {
+            break;
+        };
+        msgs.drain(a..b);
+    }
+}
+
 pub fn system_prompt(repo: &str, branch: &str) -> String {
     format!(
         "You are the AI assistant inside ezcode, a terminal IDE for reading code. The user mostly reviews changes made by coding agents, so the diff matters most. \
@@ -233,5 +279,48 @@ mod tests {
         assert_eq!(calls[0]["function"]["name"], "read_file");
         assert_eq!(calls[0]["function"]["arguments"], "{\"path\":\"a.rs\"}");
         assert_eq!(calls[1]["function"]["name"], "git_log");
+    }
+
+    #[test]
+    fn compact_trims_old_tool_output_and_context_and_keeps_pairs() {
+        let big = "x".repeat(5_000);
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": format!("first\n\n[IDE context]\n{big}")}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big}),
+            json!({"role": "assistant", "content": "done"}),
+            json!({"role": "user", "content": format!("second\n\n[IDE context]\n{big}")}),
+        ];
+        compact(&mut msgs);
+        assert_eq!(msgs[1]["content"], "first\n\n[IDE context trimmed]");
+        let tool = msgs[3]["content"].as_str().unwrap();
+        assert!(tool.len() < 1_400 && tool.ends_with("call the tool again if you need it]"));
+        assert!(
+            msgs[5]["content"].as_str().unwrap().len() > 5_000,
+            "newest message untouched"
+        );
+
+        let mut many = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..40 {
+            many.push(json!({"role": "user", "content": format!("q{i}")}));
+            many.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}")}]}));
+            many.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "y".repeat(1_000)}));
+            many.push(json!({"role": "assistant", "content": "z".repeat(4_000)}));
+        }
+        compact(&mut many);
+        let total: usize = many.iter().map(|m| m.to_string().len()).sum();
+        assert!(total <= HISTORY_MAX, "{total}");
+        assert_eq!(many[0]["role"], "system");
+        assert_eq!(many[1]["role"], "user", "starts on a whole turn");
+        assert_eq!(many.last().unwrap()["content"], "z".repeat(4_000));
+        for (i, m) in many.iter().enumerate() {
+            if m["role"] == "tool" {
+                assert!(
+                    many[i - 1]["tool_calls"].is_array(),
+                    "tool result kept with its call"
+                );
+            }
+        }
     }
 }

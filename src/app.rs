@@ -1364,6 +1364,7 @@ impl App {
             );
         }
         msgs.push(json!({"role": "user", "content": format!("{prompt}{}", self.chat_context())}));
+        llm::compact(&mut msgs);
         self.chat.items.push(Item::User(text));
         self.chat.refs.clear();
         self.chat.scroll = 0;

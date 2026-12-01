@@ -30,6 +30,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - The footer drops key hints that do not fit, and always keeps `? help` and `q quit`.
 
 ### Changed
+- Long chats stay fast and cheap: before each request, older tool output is cut to a preview, older `[IDE context]` blocks are removed, and the oldest whole turns are dropped past about 120,000 characters.
 - README rewritten in the ez docs style: plain words, task sections with numbered steps, "You should see" checks and *you see* / *do this* tables, including a step-by-step **Connect an AI model** section.
 - DEVELOPER.md: Rust 1.88 or newer is required (it said 1.85), and the clippy command matches CI (`--all-targets`).
 
