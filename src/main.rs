@@ -24,9 +24,11 @@ use std::time::Duration;
 fn main() -> std::io::Result<()> {
     let arg = std::env::args().nth(1);
     if matches!(arg.as_deref(), Some("-h") | Some("--help")) {
-        println!(
-            "ezcode [DIR]  — diff-first terminal IDE for reading & editing code (press ? inside for keys)"
-        );
+        println!("Usage: ezcode [DIR]");
+        println!();
+        println!("A code review tool for your terminal. It opens on what changed in the git");
+        println!("repository at DIR, or in the current folder. Press ? inside for every key.");
+        println!();
         println!(
             "Config: {} or repo-local .ezcode",
             config::config_path_hint()
