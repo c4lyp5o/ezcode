@@ -88,6 +88,7 @@ impl App {
         let cfg = AppConfig::load(&root);
         let ai_cfg = cfg.ai.clone();
         let theme = cfg.theme;
+        let viewed = git::load_viewed(&root);
         let mut a = App {
             branch: git::branch_name(&root),
             cfg,
@@ -108,7 +109,7 @@ impl App {
             scroll: 0,
             hscroll: 0,
             split: false,
-            viewed: HashMap::new(),
+            viewed,
             all: vec![],
             filter: String::new(),
             filtering: false,
@@ -738,6 +739,9 @@ impl App {
             if let Some(k) = next {
                 self.select(k);
             }
+        }
+        if let Err(e) = git::save_viewed(&self.root, &self.viewed) {
+            self.msg = format!("could not save reviewed marks: {e}");
         }
     }
 

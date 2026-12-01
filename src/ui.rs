@@ -974,6 +974,42 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_marks_survive_restart_and_reset_on_change() {
+        let d = std::env::temp_dir().join(format!("ezcode-rv-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.rs"), "fn a() {}\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.rs"), "fn a() { 1; }\n").unwrap();
+
+        let mut app = App::new(d.clone());
+        app.key(ratatui::crossterm::event::KeyCode::Char('v').into());
+        assert!(app.is_viewed(app.cur_diff().unwrap()));
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&d)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&status.stdout).trim(), "M a.rs");
+
+        let app = App::new(d.clone());
+        assert!(
+            app.is_viewed(app.cur_diff().unwrap()),
+            "mark lost on restart"
+        );
+
+        std::fs::write(d.join("a.rs"), "fn a() { 2; }\n").unwrap();
+        let app = App::new(d.clone());
+        assert!(
+            !app.is_viewed(app.cur_diff().unwrap()),
+            "mark kept after change"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
     fn version_matches_version_md() {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/VERSION.md"))
             .expect("VERSION.md must exist");

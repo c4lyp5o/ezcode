@@ -153,6 +153,40 @@ pub fn toplevel(dir: &Path) -> Option<std::path::PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(|s| s.trim().into())
 }
 
+/// File inside the git dir that keeps reviewed marks, so they never show up as a change.
+fn viewed_file(root: &Path) -> Option<std::path::PathBuf> {
+    git(root, &["rev-parse", "--absolute-git-dir"])
+        .map(|s| std::path::PathBuf::from(s.trim()).join("ezcode-viewed"))
+}
+
+/// Load reviewed marks saved as `<hash> <path>` lines. Missing or bad lines are skipped.
+pub fn load_viewed(root: &Path) -> std::collections::HashMap<String, u64> {
+    let Some(text) = viewed_file(root).and_then(|f| std::fs::read_to_string(f).ok()) else {
+        return Default::default();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let (h, p) = l.trim_end_matches('\r').split_once(' ')?;
+            Some((p.to_string(), h.parse().ok()?))
+        })
+        .filter(|(p, _): &(String, u64)| !p.is_empty())
+        .collect()
+}
+
+pub fn save_viewed(
+    root: &Path,
+    viewed: &std::collections::HashMap<String, u64>,
+) -> std::io::Result<()> {
+    let file = viewed_file(root).ok_or_else(|| std::io::Error::other("no git dir"))?;
+    let mut lines: Vec<String> = viewed.iter().map(|(p, h)| format!("{h} {p}")).collect();
+    lines.sort();
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    std::fs::write(file, text)
+}
+
 pub fn branch_name(root: &Path) -> String {
     git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())

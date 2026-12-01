@@ -10,7 +10,7 @@ Single binary. Runs on Windows, Linux, and macOS.
 ## What it does
 
 - **Diff-first view** — opens on all changes vs `HEAD` (staged, unstaged, and untracked). Switch between unified and side-by-side (`s`) with syntax highlighting and intra-line emphasis.
-- **Five diff bases** — cycle with `b` / `B` across all vs `HEAD`, staged, unstaged, last commit, and branch vs main. Mark files reviewed with `v`; marks reset automatically if a file changes again.
+- **Five diff bases** — cycle with `b` / `B` across all vs `HEAD`, staged, unstaged, last commit, and branch vs main. Mark files reviewed with `v`; marks are kept between sessions (in `.git/ezcode-viewed`) and reset automatically if a file changes again.
 - **Built-in editor** — press `i` to edit at the cursor line. Preserves `CRLF`/`LF` line endings, supports undo/redo (`Ctrl+Z`/`Ctrl+Y`), auto-indent, paste, and mouse cursor placement.
 - **Formatters** — auto-detects Biome, Prettier, `rustfmt`, `gofmt`, `ruff`, `black`, `clang-format`, and `shfmt`, or runs any custom stdin-to-stdout command. Press `Ctrl+F` (or `F`) to format, or enable `format_on_save`.
 - **AI assistant** — press `a` for an OpenAI-compatible chat panel with a read-only agentic tool loop (`read_file`, `list_files`, `search`, `git_diff`, `git_log`, `git_show`). Jump to `path:line` references with `1`–`9`.

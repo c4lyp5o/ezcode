@@ -4,6 +4,9 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Added
+- Reviewed marks are saved to `.git/ezcode-viewed` and restored on the next launch.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added
