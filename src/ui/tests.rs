@@ -1183,15 +1183,19 @@ fn ai_answers_when_its_tool_rounds_run_out() {
         tools[0].ends_with("· 1/2") && tools[1].ends_with("· 2/2"),
         "{tools:?}"
     );
+    let n = app.chat.items.len();
+    assert!(matches!(&app.chat.items[n - 2], Item::Assistant(t) if t == "Here is what I found."));
     assert!(
-        matches!(app.chat.items.last(), Some(Item::Assistant(t)) if t == "Here is what I found.")
+        matches!(&app.chat.items[n - 1], Item::Info(t) if t.starts_with("2 rounds · ")),
+        "the run ends with what it cost"
     );
 
     // a model that still asks for a tool gets a clear message, and the call is not run
     let (app, bodies) = run(call("c3"));
     assert_eq!(bodies.len(), 3);
+    let n = app.chat.items.len();
     assert!(
-        matches!(app.chat.items.last(), Some(Item::Assistant(t)) if t.contains("used all 2 tool rounds"))
+        matches!(&app.chat.items[n - 2], Item::Assistant(t) if t.contains("used all 2 tool rounds"))
     );
     assert_eq!(
         app.chat

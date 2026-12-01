@@ -1334,16 +1334,22 @@ impl App {
                 self.chat.refs.clear();
                 return;
             }
-            "/review" => "Review the current changes. Start with git_diff; read surrounding code only where a change needs it. Report real bugs, regressions, missed edge cases and risky changes, most severe first, briefly: findings, not a file-by-file tour. Put each finding on its own line as `@@@ NOTE path:line short description` (path:line in the new file) so the user can pick which ones you fix. Say so plainly if it looks fine.".to_string(),
+            "/review" => llm::REVIEW_PROMPT.to_string(),
             "/explain" => "Explain what the change I'm looking at does and why it likely was made, then point out anything suspicious. Keep it short.".to_string(),
             "/summary" => "Summarize all current changes in plain words: what was done, grouped by intent, and which files matter most.".to_string(),
             _ => text.clone(),
         };
-        self.chat_request(text, prompt);
+        // tool-round budgets by task; ai_max_steps is the ceiling
+        let steps = match text.as_str() {
+            "/review" => usize::MAX,
+            "/explain" | "/summary" => 12,
+            _ => 16,
+        };
+        self.chat_request(text, prompt, steps);
     }
 
     /// Send `prompt` to the AI; the chat shows `text` as the user's message.
-    fn chat_request(&mut self, text: String, prompt: String) {
+    fn chat_request(&mut self, text: String, prompt: String, steps: usize) {
         if !self.chat.busy {
             self.run_text.clear();
         }
@@ -1366,7 +1372,14 @@ impl App {
                 json!({"role": "system", "content": llm::system_prompt(&repo, &self.branch, cfg.max_steps)}),
             );
         }
-        msgs.push(json!({"role": "user", "content": format!("{prompt}{}", self.chat_context())}));
+        let budget = steps.min(cfg.max_steps).max(1);
+        let ask = format!(
+            "{prompt}\n\n(Budget for this request: {budget} rounds of tool calls.){}",
+            self.chat_context()
+        );
+        msgs.push(json!({"role": "user", "content": ask}));
+        let mut cfg = cfg;
+        cfg.max_steps = budget;
         llm::compact(&mut msgs);
         self.chat.items.push(Item::User(text));
         self.chat.refs.clear();
@@ -1414,6 +1427,7 @@ impl App {
                     self.chat.live = false;
                     self.chat.items.push(Item::Tool(l));
                 }
+                Ev::Stats(s) => self.chat.items.push(Item::Info(s)),
                 Ev::Done(m) => {
                     self.chat.msgs = m;
                     self.chat.live = false;

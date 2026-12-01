@@ -5,6 +5,9 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ## [Unreleased]
 
 ### Added
+- Each AI run ends with what it cost in the panel, such as `11 rounds · 3m 24s · 48k tokens in, 2k out` (tokens when the server reports them).
+- Tool-round budgets by task, capped by `ai_max_steps`: review 40, chat question 16, explain and summary 12, note fixes 12, commit drafts 4. The model is told its budget.
+- A live eval of the AI review (`cargo test --release -- --ignored eval --nocapture`): five small repositories with planted bugs or a clean change, scored for bugs found, false alarms, rounds and time, appended to `target/eval-history.tsv`.
 - The AI has an `outline` tool (functions, types, classes and headings with line numbers) and `read_file` takes several `ranges` at once, so it finds and reads code in fewer rounds.
 
 ### Fixed

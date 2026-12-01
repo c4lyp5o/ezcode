@@ -37,6 +37,19 @@ The tests need no network and no API key. They make temporary git repositories, 
 screen with `ratatui`'s `TestBackend`, and stand in for the AI with a small local server.
 Unit tests live next to the code they test; the screen tests are in `src/ui/tests.rs`.
 
+## Measure the AI
+
+This runs the AI review on five small repositories with planted bugs, using the model in
+your config. It costs a few requests, so normal `cargo test` and CI skip it.
+
+```bash
+cargo test --release -- --ignored eval --nocapture
+```
+
+You should see a table of cases, then a line such as `found 4/4 planted bugs, 0 false
+alarm(s)`. Each run is added to `target/eval-history.tsv`. Run it before and after you
+change a prompt or a tool, and compare.
+
 ## Code layout
 
 | Path | What it does |
@@ -60,6 +73,7 @@ Unit tests live next to the code they test; the screen tests are in `src/ui/test
 | `src/chat.rs` | Chat state, `path:line` links, word wrap |
 | `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |
 | `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` parser, apply-once that keeps CRLF |
+| `src/eval.rs` | Live eval of the AI review (ignored by default) |
 | `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (40) tool rounds, then an answer round |
 | `src/tools.rs` | The AI's read-only tools, kept inside the repository |
 
