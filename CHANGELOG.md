@@ -5,6 +5,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ## [Unreleased]
 
 ### Added
+- ezcode asks before running a formatter that comes from the repository (a command in its `.ezcode`, or a program in its `node_modules/.bin`). `y` trusts the repository until its `.ezcode` changes; `n` skips formatting for the session. Trust is saved in `trusted-repos` next to the global config.
 - Reviewed marks are saved to `.git/ezcode-viewed` and restored on the next launch.
 - AI review (`R`) adds each finding as an AI note in the notes list; edits proposed in any chat reply open the `y` / `n` popup.
 - Notes list (`L`): pick notes and press `a` to have the AI propose edits; each edit is shown as a diff and applied only on `y`.

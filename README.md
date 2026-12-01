@@ -266,9 +266,15 @@ Your own command gets the file's text on its input and must print the formatted 
 `{file}`, `{rel}` and `{root}` in it become the file's full path, its path inside the
 repository, and the repository's folder.
 
-A repository's `.ezcode` can set its own format commands, and ezcode runs them when you
-format, or save with `format_on_save` on. In a repository you do not trust, read its
-`.ezcode` first.
+A formatter can come from the repository itself: a command in its `.ezcode`, or a program
+in its `node_modules/.bin`. That would run the repository's code as you, so ezcode shows
+what it would run and asks first:
+
+- `y` trusts the repository. ezcode remembers it, and asks again if the repository's
+  `.ezcode` changes.
+- `n` skips formatting until you quit. A save still goes ahead, without formatting.
+
+Formatters on your `PATH`, and commands in your global config, never ask.
 
 ## Settings
 
@@ -323,6 +329,9 @@ change. Delete a file to reset it.
 | `.git/ezcode-viewed` | Which files you marked reviewed |
 | `.git/ezcode-notes.json` | Your notes, and the AI's |
 | `.git/ezcode-review.md` | The notes you last copied with `M` |
+
+The list of repositories you trusted to run a formatter is `trusted-repos`, next to your
+global config file. Delete a line to stop trusting that repository.
 
 ## Keys
 

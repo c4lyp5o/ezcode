@@ -1,5 +1,5 @@
 use crate::chat::{self, Chat, Item};
-use crate::config::AppConfig;
+use crate::config::{self, AppConfig};
 use crate::editor::EditorBuf;
 use crate::fmt;
 use crate::git::{self, Base, FileDiff, Kind, Seg};
@@ -113,6 +113,19 @@ pub struct App {
     run_text: String,
     /// AI edits waiting for y / n; the first one is shown
     pub proposals: Vec<(Proposal, Option<Note>)>,
+    /// repository program waiting for y / n before it runs; true = save after
+    pub trust_ask: Option<(String, bool)>,
+    /// "not now": skip the repository's formatter for this session
+    trust_skip: bool,
+    trust_session: bool,
+    /// where trust is saved (`None` keeps it for this session only)
+    pub trust_path: Option<PathBuf>,
+}
+
+enum Gate {
+    Run,
+    Ask(String),
+    Skip,
 }
 
 impl App {
@@ -170,6 +183,10 @@ impl App {
             fixing: None,
             run_text: String::new(),
             proposals: vec![],
+            trust_ask: None,
+            trust_skip: false,
+            trust_session: false,
+            trust_path: config::trust_file(),
         };
         a.notes = saved_notes;
         a.reload(true);
@@ -600,6 +617,17 @@ impl App {
             }
             None => return false,
         };
+        match self.gate(&path) {
+            Gate::Run => {}
+            Gate::Skip => {
+                self.msg = "skipped the repository's formatter: not trusted this session".into();
+                return false;
+            }
+            Gate::Ask(what) => {
+                self.trust_ask = Some((what, false));
+                return false;
+            }
+        }
         match fmt::format_buffer(&self.root, &path, &content, &self.cfg) {
             Ok((formatted, tool)) => {
                 if let Some(o) = &mut self.open {
@@ -618,8 +646,23 @@ impl App {
     }
 
     pub fn save_open(&mut self) {
-        if self.cfg.format_on_save && self.open.as_ref().is_some_and(|o| !o.binary) {
-            let _ = self.format_open();
+        if self.cfg.format_on_save
+            && let Some(path) = self
+                .open
+                .as_ref()
+                .filter(|o| !o.binary)
+                .map(|o| o.path.clone())
+        {
+            match self.gate(&path) {
+                Gate::Ask(what) => {
+                    self.trust_ask = Some((what, true));
+                    return;
+                }
+                Gate::Skip => {}
+                Gate::Run => {
+                    let _ = self.format_open();
+                }
+            }
         }
         let Some(o) = &mut self.open else { return };
         if o.binary {
@@ -1027,6 +1070,58 @@ impl App {
         self.export_armed = true;
     }
 
+    /// Should the formatter for `path` run, or does the repository need trust first?
+    fn gate(&self, path: &str) -> Gate {
+        let Some(what) = fmt::repo_program(&self.root, path, &self.cfg) else {
+            return Gate::Run;
+        };
+        let saved = self
+            .trust_path
+            .as_ref()
+            .is_some_and(|f| config::is_trusted(f, &self.root, self.cfg.repo_sig));
+        if self.trust_session || saved {
+            Gate::Run
+        } else if self.trust_skip {
+            Gate::Skip
+        } else {
+            Gate::Ask(what)
+        }
+    }
+
+    fn trust_key(&mut self, k: KeyEvent) {
+        let Some((_, then_save)) = self.trust_ask.clone() else {
+            return;
+        };
+        match k.code {
+            KeyCode::Char('y') => {
+                self.trust_ask = None;
+                self.trust_session = true;
+                let saved = self
+                    .trust_path
+                    .as_ref()
+                    .map(|f| config::trust(f, &self.root, self.cfg.repo_sig));
+                if then_save {
+                    self.save_open()
+                } else {
+                    self.format_open();
+                }
+                if let Some(Err(e)) = saved {
+                    self.msg = format!("trusted for this session only: could not save ({e})");
+                }
+            }
+            KeyCode::Char('n') | KeyCode::Esc => {
+                self.trust_ask = None;
+                self.trust_skip = true;
+                if then_save {
+                    self.save_open();
+                } else {
+                    self.msg = "skipped the repository's formatter for this session".into();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn notes_key(&mut self, k: KeyEvent) {
         let n = self.notes.len();
         match k.code {
@@ -1317,6 +1412,10 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.help {
             self.help = false;
+            return;
+        }
+        if self.trust_ask.is_some() {
+            self.trust_key(k);
             return;
         }
         if self.chat.typing {

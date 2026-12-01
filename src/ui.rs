@@ -42,7 +42,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_content(f, app, content);
     }
     draw_footer(f, app, foot);
-    if !app.proposals.is_empty() {
+    if let Some((what, _)) = &app.trust_ask {
+        draw_trust(f, what, p);
+    } else if !app.proposals.is_empty() {
         draw_proposal(f, app, p);
     } else if app.notes_open {
         draw_notes(f, app, p);
@@ -753,6 +755,32 @@ fn draw_notes(f: &mut Frame, app: &App, p: &Palette) {
     popup(f, title, lines, p);
 }
 
+fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
+    let lines = vec![
+        Line::styled(
+            " This repository wants ezcode to run:",
+            Style::new().fg(p.ink),
+        ),
+        Line::raw(""),
+        Line::styled(format!("   {what}"), Style::new().fg(p.accent)),
+        Line::raw(""),
+        Line::styled(
+            " It runs as you, with access to your files. Say yes only if you trust this repository.",
+            Style::new().fg(p.dim),
+        ),
+        Line::styled(
+            " ezcode asks again if the repository's .ezcode changes.",
+            Style::new().fg(p.dim),
+        ),
+        Line::raw(""),
+        Line::styled(
+            " y trust this repository · n not now (format is skipped this session)",
+            Style::new().fg(p.mute),
+        ),
+    ];
+    popup(f, " Run the repository's formatter? ".into(), lines, p);
+}
+
 fn draw_proposal(f: &mut Frame, app: &App, p: &Palette) {
     let (prop, note) = &app.proposals[0];
     let mut lines: Vec<Line<'static>> = vec![];
@@ -1088,7 +1116,9 @@ mod tests {
         sh(&d, &["add", "."]);
         sh(&d, &["commit", "-qm", "init"]);
 
+        let trust = d.with_extension("trusted-repos");
         let mut app = App::new(d.clone());
+        app.trust_path = Some(trust.clone());
         app.key(KeyCode::Char('f').into()); // switch to Files
         // select note.txt
         let idx = app
@@ -1112,11 +1142,28 @@ mod tests {
         );
 
         // Format with custom formatter from .ezcode
+        // The command comes from the repository, so ezcode asks before running it
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        let (what, _) = app
+            .trust_ask
+            .clone()
+            .expect("asks before running repo command");
+        assert!(what.starts_with("tr a-z A-Z"), "{what}");
+        assert_eq!(app.open.as_ref().unwrap().buf.lines[0], "hello!");
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&t).contains("Run the repository's formatter?"));
         #[cfg(not(windows))]
         {
-            app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+            app.key(KeyCode::Char('y').into());
             assert_eq!(app.open.as_ref().unwrap().buf.lines[0], "HELLO!");
+            assert!(crate::config::is_trusted(
+                &trust,
+                &app.root,
+                app.cfg.repo_sig
+            ));
         }
+        #[cfg(windows)]
+        app.key(KeyCode::Char('n').into());
 
         // Save with Ctrl-S
         app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
@@ -1127,7 +1174,36 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(on_disk, "hello!\n");
 
+        // A changed .ezcode asks again; "n" saves without formatting
+        std::fs::write(
+            d.join(".ezcode"),
+            "format.txt = tr a-z A-Z\nformat_on_save = true\n",
+        )
+        .unwrap();
+        let mut app = App::new(d.clone());
+        app.trust_path = Some(trust.clone());
+        app.key(KeyCode::Char('f').into());
+        let idx = app
+            .visible_all()
+            .iter()
+            .position(|&i| app.all[i] == "note.txt")
+            .unwrap();
+        app.select(idx);
+        app.key(KeyCode::Char('i').into());
+        app.key(KeyCode::End.into());
+        app.key(KeyCode::Char('x').into());
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(
+            app.trust_ask.is_some() && app.is_dirty(),
+            "save waits for an answer"
+        );
+        app.key(KeyCode::Char('n').into());
+        assert!(!app.is_dirty(), "{}", app.msg);
+        let on_disk = std::fs::read_to_string(d.join("note.txt")).unwrap();
+        assert!(on_disk.ends_with("x\n"), "saved unformatted: {on_disk:?}");
+
         std::fs::remove_dir_all(&d).ok();
+        std::fs::remove_file(&trust).ok();
     }
 
     #[test]
