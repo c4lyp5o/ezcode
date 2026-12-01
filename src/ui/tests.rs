@@ -2219,7 +2219,12 @@ fn whole_file_stage_unstage_and_discard() {
         "{}",
         app.msg
     );
-    assert_eq!(std::fs::read_to_string(d.join("multi.txt")).unwrap(), orig);
+    assert_eq!(
+        std::fs::read_to_string(d.join("multi.txt"))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        orig
+    );
 
     // `added.txt` was newly staged (`Status::Added`) — `X` twice removes it cleanly too
     assert_eq!(app.cur_diff().unwrap().path, "added.txt");
