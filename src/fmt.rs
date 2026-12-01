@@ -1,7 +1,10 @@
 use crate::config::AppConfig;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Formatter {
@@ -56,35 +59,46 @@ fn has_any(root: &Path, names: &[&str]) -> bool {
     names.iter().any(|n| root.join(n).exists())
 }
 
-/// Find a binary in `node_modules/.bin` (handling `.cmd` / `.exe` on Windows) or in PATH.
-fn find_bin(root: &Path, name: &str) -> Option<PathBuf> {
-    let local_dir = root.join("node_modules").join(".bin");
+fn bin_candidates(name: &str) -> Vec<String> {
     #[cfg(windows)]
-    let candidates = [
-        format!("{name}.cmd"),
-        format!("{name}.exe"),
-        name.to_string(),
-    ];
-    #[cfg(not(windows))]
-    let candidates = [name.to_string()];
-
-    for c in &candidates {
-        let p = local_dir.join(c);
-        if p.is_file() {
-            return Some(p);
-        }
+    {
+        vec![
+            format!("{name}.cmd"),
+            format!("{name}.exe"),
+            name.to_string(),
+        ]
     }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for c in &candidates {
-                let p = dir.join(c);
-                if p.is_file() {
-                    return Some(p);
-                }
+    #[cfg(not(windows))]
+    {
+        vec![name.to_string()]
+    }
+}
+
+fn find_repo_bin(root: &Path, name: &str) -> Option<PathBuf> {
+    let local_dir = root.join("node_modules").join(".bin");
+    bin_candidates(name)
+        .into_iter()
+        .map(|c| local_dir.join(c))
+        .find(|p| p.is_file())
+}
+
+fn find_path_bin(name: &str) -> Option<PathBuf> {
+    let candidates = bin_candidates(name);
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for c in &candidates {
+            let p = dir.join(c);
+            if p.is_file() {
+                return Some(p);
             }
         }
     }
     None
+}
+
+/// Find a binary in `node_modules/.bin` (handling `.cmd` / `.exe` on Windows) or in PATH.
+fn find_bin(root: &Path, name: &str) -> Option<PathBuf> {
+    find_repo_bin(root, name).or_else(|| find_path_bin(name))
 }
 
 fn preset_from_str(s: &str) -> Option<&'static str> {
@@ -140,23 +154,16 @@ pub fn resolve(root: &Path, rel_path: &str, cfg: &AppConfig) -> Formatter {
                 "prettier.config.mjs",
             ],
         );
-        if is_biome_ext(&ext)
-            && (has_biome_cfg
-                || root.join("node_modules/.bin/biome").exists()
-                || root.join("node_modules/.bin/biome.cmd").exists())
-        {
+        if is_biome_ext(&ext) && (has_biome_cfg || find_repo_bin(root, "biome").is_some()) {
             return Formatter::Preset("biome");
         }
-        if has_prettier_cfg
-            || root.join("node_modules/.bin/prettier").exists()
-            || root.join("node_modules/.bin/prettier.cmd").exists()
-        {
+        if has_prettier_cfg || find_repo_bin(root, "prettier").is_some() {
             return Formatter::Preset("prettier");
         }
-        if is_biome_ext(&ext) && find_bin(root, "biome").is_some() {
+        if is_biome_ext(&ext) && find_path_bin("biome").is_some() {
             return Formatter::Preset("biome");
         }
-        if find_bin(root, "prettier").is_some() {
+        if find_path_bin("prettier").is_some() {
             return Formatter::Preset("prettier");
         }
         return Formatter::None;
@@ -194,13 +201,10 @@ pub fn repo_program(root: &Path, rel_path: &str, cfg: &AppConfig) -> Option<Stri
                 .contains(key)
                 .then(|| format!("{cmd}   (from the repository's .ezcode)"))
         }
-        Formatter::Preset(name) => {
-            let bin = find_bin(root, name)?;
-            bin.starts_with(root.join("node_modules")).then(|| {
-                let rel = bin.strip_prefix(root).unwrap_or(&bin);
-                format!("{}   (inside the repository)", rel.display())
-            })
-        }
+        Formatter::Preset(name) => find_repo_bin(root, name).map(|bin| {
+            let rel = bin.strip_prefix(root).unwrap_or(&bin);
+            format!("{}   (inside the repository)", rel.display())
+        }),
         Formatter::None => None,
     }
 }
@@ -244,12 +248,12 @@ pub fn format_buffer(
         }
         Formatter::Custom(template) => {
             let full_path = root.join(rel_path);
-            let cmd_str = template
-                .replace("{file}", &full_path.to_string_lossy())
-                .replace("{rel}", rel_path)
-                .replace("{root}", &root.to_string_lossy());
+            let cmd_str = expand_custom_placeholders(&template);
             let mut cmd = shell_cmd(&cmd_str);
-            cmd.current_dir(root);
+            cmd.current_dir(root)
+                .env("EZCODE_FILE", &full_path)
+                .env("EZCODE_REL", rel_path)
+                .env("EZCODE_ROOT", root);
             let label = template
                 .split_whitespace()
                 .next()
@@ -260,11 +264,36 @@ pub fn format_buffer(
     }
 }
 
+/// Replace `{file}`, `{rel}`, and `{root}` (quoted or unquoted) with safe environment variable
+/// references so paths with spaces or shell metacharacters never split or inject commands.
+fn expand_custom_placeholders(template: &str) -> String {
+    #[cfg(windows)]
+    let pairs = [
+        ("{file}", "\"!EZCODE_FILE!\""),
+        ("{rel}", "\"!EZCODE_REL!\""),
+        ("{root}", "\"!EZCODE_ROOT!\""),
+    ];
+    #[cfg(not(windows))]
+    let pairs = [
+        ("{file}", "\"$EZCODE_FILE\""),
+        ("{rel}", "\"$EZCODE_REL\""),
+        ("{root}", "\"$EZCODE_ROOT\""),
+    ];
+    let mut out = template.to_string();
+    for (tok, var) in pairs {
+        out = out
+            .replace(&format!("\"{tok}\""), var)
+            .replace(&format!("'{tok}'"), var)
+            .replace(tok, var);
+    }
+    out
+}
+
 fn shell_cmd(cmd_str: &str) -> Command {
     #[cfg(windows)]
     {
         let mut c = Command::new("cmd");
-        c.args(["/C", cmd_str]);
+        c.args(["/V:ON", "/C", cmd_str]);
         c
     }
     #[cfg(not(windows))]
@@ -283,23 +312,65 @@ fn run_stdin_stdout(mut cmd: Command, input: &str, name: &str) -> Result<(String
         .spawn()
         .map_err(|e| format!("{name} not found or failed to start: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input.as_bytes());
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{name} failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+
+    let (status, out_bytes, err_bytes) = std::thread::scope(|s| {
+        s.spawn(move || {
+            if let Some(mut w) = stdin {
+                let _ = w.write_all(input.as_bytes());
+            }
+        });
+        let out_h = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(r) = &mut stdout {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_h = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(r) = &mut stderr {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Ok(st),
+                Ok(None) => {
+                    if start.elapsed() >= FORMAT_TIMEOUT {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!(
+                            "{name} timed out after {}s",
+                            FORMAT_TIMEOUT.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => break Err(format!("{name} failed: {e}")),
+            }
+        };
+        let out_bytes = out_h.join().unwrap_or_default();
+        let err_bytes = err_h.join().unwrap_or_default();
+        (status, out_bytes, err_bytes)
+    });
+
+    let status = status?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err_bytes).trim().to_string();
         let msg = if err.is_empty() {
-            format!("{name} exited with {}", out.status)
+            format!("{name} exited with {status}")
         } else {
             let first = err.lines().next().unwrap_or(&err);
             format!("{name}: {first}")
         };
         return Err(msg);
     }
-    let formatted = String::from_utf8_lossy(&out.stdout).into_owned();
+    let formatted = String::from_utf8_lossy(&out_bytes).into_owned();
     Ok((formatted, name.to_string()))
 }
 
@@ -372,5 +443,24 @@ mod tests {
             "{css}"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn custom_formatter_handles_spaces_metachars_and_large_stdin_without_deadlock() {
+        let d = std::env::temp_dir().join(format!("ezcode-fmt-safe {}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let marker = d.join("pwned");
+        let mut cfg = AppConfig::default();
+        // Echo the file path as a comment header and cat stdin; must not execute $(...) in filename
+        cfg.formatters
+            .insert("py".into(), "printf '# %s\\n' {rel} && cat".into());
+        let tricky_rel = format!("sub dir/$(touch '{}').py", marker.display());
+        let big = "x = 1\n".repeat(30_000); // > 180 KB, larger than OS pipe buffer
+        let (out, _) = format_buffer(&d, &tricky_rel, &big, &cfg).unwrap();
+        assert!(!marker.exists(), "filename metacharacters must not execute");
+        assert!(out.starts_with(&format!("# {tricky_rel}\n")));
+        assert_eq!(out.len(), tricky_rel.len() + 3 + big.len());
+        std::fs::remove_dir_all(&d).ok();
     }
 }

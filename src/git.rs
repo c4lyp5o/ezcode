@@ -1,6 +1,4 @@
 use ratatui::style::Color;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::process::Command;
 
@@ -78,9 +76,13 @@ impl FileDiff {
     }
 
     fn finish(&mut self) {
-        let mut h = DefaultHasher::new();
-        self.path.hash(&mut h);
-        self.binary.hash(&mut h);
+        let mut h = crate::config::FNV_OFFSET;
+        h = crate::config::fnv64_step(h, self.path.as_bytes());
+        h = crate::config::fnv64_step(h, &[0xff, self.status as u8, u8::from(self.binary)]);
+        if let Some(old) = &self.old_path {
+            h = crate::config::fnv64_step(h, old.as_bytes());
+            h = crate::config::fnv64_step(h, &[0xfe]);
+        }
         for hunk in &mut self.hunks {
             mark_emph(&mut hunk.lines);
             for l in &hunk.lines {
@@ -89,11 +91,12 @@ impl FileDiff {
                     Kind::Del => self.dels += 1,
                     Kind::Ctx => {}
                 }
-                (l.kind as u8).hash(&mut h);
-                l.text.hash(&mut h);
+                h = crate::config::fnv64_step(h, &[l.kind as u8]);
+                h = crate::config::fnv64_step(h, l.text.as_bytes());
+                h = crate::config::fnv64_step(h, &[0]);
             }
         }
-        self.hash = h.finish();
+        self.hash = h;
     }
 }
 
@@ -130,7 +133,7 @@ impl Base {
         }
     }
 
-    fn has_untracked(&self) -> bool {
+    pub fn has_untracked(&self) -> bool {
         matches!(self, Base::Worktree | Base::Unstaged | Base::Branch)
     }
 }
@@ -223,67 +226,199 @@ fn merge_base(root: &Path) -> Option<String> {
 
 /// Raw diff text for the given base (empty when nothing to show).
 pub fn raw_diff(root: &Path, base: &Base) -> String {
-    let head = has_rev(root, "HEAD");
-    let common = ["diff", "--no-color", "--no-ext-diff", "-M", "-U4"];
-    let mut args: Vec<&str> = common.to_vec();
-    let owned;
-    match base {
-        Base::Worktree => args.push(if head { "HEAD" } else { EMPTY_TREE }),
-        Base::Staged => {
-            args.push("--cached");
-            if !head {
-                args.push(EMPTY_TREE);
-            }
-        }
-        Base::Unstaged => {}
-        Base::LastCommit => {
-            if !head {
-                return String::new();
-            }
-            owned = if has_rev(root, "HEAD~1") {
-                "HEAD~1".to_string()
-            } else {
-                EMPTY_TREE.to_string()
-            };
-            args.push(&owned);
-            args.push("HEAD");
-        }
-        Base::Branch => {
-            owned = merge_base(root).unwrap_or_else(|| "HEAD".into());
-            args.push(&owned);
-        }
-        Base::Compare(spec) => args.push(spec),
+    raw_diff_opts(root, base, false)
+}
+
+/// Raw diff text for `base`, optionally ignoring whitespace changes (`-w`).
+pub fn raw_diff_opts(root: &Path, base: &Base, ignore_ws: bool) -> String {
+    let mut common = vec!["diff", "--no-color", "--no-ext-diff", "-M", "-U4"];
+    if ignore_ws {
+        common.push("-w");
     }
-    git(root, &args).unwrap_or_default()
+    let run_with = |extra: &[&str]| {
+        let mut args = common.clone();
+        args.extend_from_slice(extra);
+        git(root, &args)
+    };
+    match base {
+        Base::Worktree => run_with(&["HEAD"])
+            .or_else(|| {
+                (!has_rev(root, "HEAD")).then(|| run_with(&[EMPTY_TREE]).unwrap_or_default())
+            })
+            .unwrap_or_default(),
+        Base::Staged => run_with(&["--cached"])
+            .or_else(|| {
+                (!has_rev(root, "HEAD"))
+                    .then(|| run_with(&["--cached", EMPTY_TREE]).unwrap_or_default())
+            })
+            .unwrap_or_default(),
+        Base::Unstaged => run_with(&[]).unwrap_or_default(),
+        Base::LastCommit => run_with(&["HEAD~1", "HEAD"])
+            .or_else(|| {
+                has_rev(root, "HEAD").then(|| run_with(&[EMPTY_TREE, "HEAD"]).unwrap_or_default())
+            })
+            .unwrap_or_default(),
+        Base::Branch => {
+            let mb = merge_base(root).unwrap_or_else(|| "HEAD".into());
+            run_with(&[&mb]).unwrap_or_default()
+        }
+        Base::Compare(spec) => run_with(&[spec]).unwrap_or_default(),
+    }
+}
+
+pub struct DiffSection<'a> {
+    pub old_path: &'a str,
+    pub new_path: &'a str,
+    pub raw: &'a str,
+}
+
+/// Extract `(old_path, new_path)` from the part of a `diff --git ` line after `"diff --git "`.
+pub fn parse_diff_git_header(rest: &str) -> (&str, &str) {
+    if let Some(after_a) = rest.strip_prefix("a/") {
+        if after_a.len() >= 5 && (after_a.len() - 3).is_multiple_of(2) {
+            let mid = (after_a.len() - 3) / 2;
+            if after_a.is_char_boundary(mid)
+                && after_a.is_char_boundary(mid + 3)
+                && &after_a[mid..mid + 3] == " b/"
+                && after_a[..mid] == after_a[mid + 3..]
+            {
+                return (&after_a[..mid], &after_a[..mid]);
+            }
+        }
+        return after_a.rsplit_once(" b/").unwrap_or((after_a, after_a));
+    }
+    let (a, b) = rest.rsplit_once(" b/").unwrap_or((rest, rest));
+    (a.strip_prefix("a/").unwrap_or(a), b)
+}
+
+fn section_from_slice(sec: &str) -> DiffSection<'_> {
+    let mut old_path = "";
+    let mut new_path = "";
+    let mut renamed = false;
+    for (i, raw_line) in sec.lines().enumerate() {
+        if i == 0 {
+            if let Some(rest) = raw_line.strip_prefix("diff --git ") {
+                (old_path, new_path) = parse_diff_git_header(rest);
+            }
+            continue;
+        }
+        if raw_line.starts_with("@@") {
+            break;
+        }
+        if let Some(p) = raw_line.strip_prefix("rename from ") {
+            renamed = true;
+            old_path = p;
+        } else if let Some(p) = raw_line.strip_prefix("rename to ") {
+            renamed = true;
+            new_path = p;
+        } else if let Some(p) = raw_line.strip_prefix("--- a/") {
+            old_path = p.trim_end_matches('\t');
+            if !renamed {
+                new_path = old_path;
+            }
+        } else if let Some(p) = raw_line.strip_prefix("+++ b/") {
+            new_path = p.trim_end_matches('\t');
+        }
+    }
+    DiffSection {
+        old_path,
+        new_path,
+        raw: sec,
+    }
+}
+
+/// Split raw `git diff` output into zero-copy per-file sections.
+pub fn diff_sections(raw: &str) -> Vec<DiffSection<'_>> {
+    let mut starts = vec![];
+    let mut off = 0;
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            starts.push(off);
+        }
+        off += line.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            let end = starts.get(i + 1).copied().unwrap_or(raw.len());
+            section_from_slice(&raw[s..end])
+        })
+        .collect()
 }
 
 /// Build a patch holding only hunk `idx` of `path` from raw `git diff` output.
 /// Line endings are kept exactly. Returns the patch and that hunk's `@@` header.
 pub fn hunk_patch(raw: &str, path: &str, idx: usize) -> Option<(String, String)> {
-    let mut sections: Vec<String> = vec![];
-    for line in raw.split_inclusive('\n') {
-        if line.starts_with("diff --git ") || sections.is_empty() {
-            sections.push(String::new());
-        }
-        sections.last_mut()?.push_str(line);
-    }
-    let section = sections
+    let sec = diff_sections(raw)
         .into_iter()
-        .find(|s| parse_diff(s).first().is_some_and(|f| f.path == path))?;
-    let mut header = String::new();
-    let mut hunks: Vec<String> = vec![];
-    for line in section.split_inclusive('\n') {
-        if line.starts_with("@@") {
-            hunks.push(String::new());
+        .find(|s| s.new_path == path)?;
+    let mut hunk_starts = vec![];
+    let mut first_hunk = None;
+    let mut off = 0;
+    for line in sec.raw.split_inclusive('\n') {
+        if line.starts_with("@@ ")
+            || line.starts_with("@@\r")
+            || line.starts_with("@@\n")
+            || line == "@@"
+        {
+            if first_hunk.is_none() {
+                first_hunk = Some(off);
+            }
+            hunk_starts.push(off);
         }
-        match hunks.last_mut() {
-            Some(h) => h.push_str(line),
-            None => header.push_str(line),
-        }
+        off += line.len();
     }
-    let hunk = hunks.get(idx)?;
+    let header_end = first_hunk?;
+    let hs = *hunk_starts.get(idx)?;
+    let he = hunk_starts.get(idx + 1).copied().unwrap_or(sec.raw.len());
+    let header = &sec.raw[..header_end];
+    let hunk = &sec.raw[hs..he];
     let head = hunk.lines().next().unwrap_or("").trim_end().to_string();
     Some((format!("{header}{hunk}"), head))
+}
+
+fn line_ending(s: &str) -> &str {
+    if s.ends_with("\r\n") {
+        "\r\n"
+    } else if s.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    }
+}
+
+/// When a partial hunk on an added/deleted file keeps context lines, the resulting file
+/// is no longer `/dev/null`; rewrite the file header to an in-place modification.
+fn rewrite_partial_header(head: &str, from_added: bool, from_deleted: bool) -> String {
+    if !from_added && !from_deleted {
+        return head.to_string();
+    }
+    let sec = section_from_slice(head);
+    let path = if from_added {
+        sec.new_path
+    } else {
+        sec.old_path
+    };
+    let mut out = String::with_capacity(head.len());
+    for line in head.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if (from_added && trimmed.starts_with("new file mode"))
+            || (from_deleted && trimmed.starts_with("deleted file mode"))
+            || trimmed.starts_with("index ")
+        {
+            continue;
+        }
+        let eol = line_ending(line);
+        if from_added && trimmed == "--- /dev/null" {
+            out.push_str(&format!("--- a/{path}{eol}"));
+        } else if from_deleted && trimmed == "+++ /dev/null" {
+            out.push_str(&format!("+++ b/{path}{eol}"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// Keep only the picked lines of a one-hunk patch from `hunk_patch`. `picked` holds
@@ -297,11 +432,11 @@ pub fn partial_hunk(
     picked: &std::collections::HashSet<usize>,
     reverse: bool,
 ) -> Option<String> {
-    let at = patch.find("\n@@")? + 1;
+    let at = patch.find("\n@@ ").or_else(|| patch.find("\n@@"))? + 1;
     let (head, hunk) = patch.split_at(at);
     let mut lines = hunk.split_inclusive('\n');
     let header = lines.next()?;
-    let (old_start, new_start) = parse_range(header);
+    let (mut old_start, mut new_start) = parse_range(header);
     let tail = header.splitn(3, "@@").nth(2).unwrap_or("\n");
     let (mut body, mut old_n, mut new_n, mut changes) = (String::new(), 0u32, 0u32, 0);
     let (mut idx, mut kept_last) = (0usize, false);
@@ -314,7 +449,8 @@ pub fn partial_hunk(
                 continue;
             }
             Some(c @ ('+' | '-' | ' ')) => (c, &l[1..]),
-            _ => (' ', l),
+            Some('\r' | '\n') => (' ', l),
+            _ => continue,
         };
         let pick = picked.contains(&idx);
         idx += 1;
@@ -341,14 +477,57 @@ pub fn partial_hunk(
             }
         }
     }
-    (changes > 0)
-        .then(|| format!("{head}@@ -{old_start},{old_n} +{new_start},{new_n} @@{tail}{body}"))
+    if changes == 0 {
+        return None;
+    }
+    let from_added = old_start == 0 && old_n > 0;
+    let from_deleted = new_start == 0 && new_n > 0;
+    if from_added {
+        old_start = 1;
+    }
+    if from_deleted {
+        new_start = 1;
+    }
+    let head = rewrite_partial_header(head, from_added, from_deleted);
+    if old_n == 0 && old_start == 1 && !head.contains("--- /dev/null") {
+        old_start = 0;
+    }
+    if new_n == 0 && new_start == 1 && !head.contains("+++ /dev/null") {
+        new_start = 0;
+    }
+    Some(format!(
+        "{head}@@ -{old_start},{old_n} +{new_start},{new_n} @@{tail}{body}"
+    ))
+}
+
+fn wait_with_stdin(
+    mut child: std::process::Child,
+    input: &[u8],
+    err_prefix: &str,
+) -> Result<std::process::Output, String> {
+    use std::io::Write;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("{err_prefix}: no stdin"))?;
+    std::thread::scope(|s| {
+        let writer = s.spawn(move || stdin.write_all(input));
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("{err_prefix}: {e}"))?;
+        let write_res = writer
+            .join()
+            .map_err(|_| format!("{err_prefix}: stdin thread panicked"))?;
+        if out.status.success() {
+            write_res.map_err(|e| format!("{err_prefix}: {e}"))?;
+        }
+        Ok(out)
+    })
 }
 
 /// Run `git apply` with `patch` on stdin.
 pub fn apply(root: &Path, patch: &str, args: &[&str]) -> Result<(), String> {
-    use std::io::Write;
-    let mut child = Command::new("git")
+    let child = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["apply", "--whitespace=nowarn"])
@@ -359,21 +538,20 @@ pub fn apply(root: &Path, patch: &str, args: &[&str]) -> Result<(), String> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("git apply failed: {e}"))?;
-    child
-        .stdin
-        .take()
-        .ok_or("git apply: no stdin")?
-        .write_all(patch.as_bytes())
-        .map_err(|e| format!("git apply failed: {e}"))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("git apply failed: {e}"))?;
+    let out = wait_with_stdin(child, patch.as_bytes(), "git apply failed")?;
     if out.status.success() {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
         Err(err.lines().next().unwrap_or("git apply failed").to_string())
     }
+}
+
+/// True when `patch` would apply cleanly with `args`.
+pub fn check_apply(root: &Path, patch: &str, args: &[&str]) -> bool {
+    let mut full = vec!["--check"];
+    full.extend_from_slice(args);
+    apply(root, patch, &full).is_ok()
 }
 
 /// Turn user input into a diff range. One ref `R` becomes `R...HEAD` (what a pull
@@ -422,6 +600,53 @@ pub fn refs(root: &Path) -> Vec<String> {
     .unwrap_or_default()
 }
 
+#[derive(Clone, Debug)]
+pub struct CommitEntry {
+    pub hash: String,
+    pub short: String,
+    pub date: String,
+    pub author: String,
+    pub subject: String,
+}
+
+/// Recent commits from `HEAD`, newest first, for the `H` commit picker.
+pub fn recent_commits(root: &Path, limit: usize) -> Vec<CommitEntry> {
+    let n = format!("-n{limit}");
+    git(
+        root,
+        &[
+            "log",
+            &n,
+            "--date=short",
+            "--pretty=format:%H\t%h\t%ad\t%an\t%s",
+        ],
+    )
+    .map(|s| {
+        s.lines()
+            .filter_map(|line| {
+                let mut parts = line.splitn(5, '\t');
+                Some(CommitEntry {
+                    hash: parts.next()?.to_string(),
+                    short: parts.next()?.to_string(),
+                    date: parts.next()?.to_string(),
+                    author: parts.next()?.to_string(),
+                    subject: parts.next()?.to_string(),
+                })
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Diff range showing what single commit `hash` changed (handles root commits too).
+pub fn commit_diff_spec(root: &Path, hash: &str, short: &str) -> String {
+    if has_rev(root, &format!("{hash}~1^{{commit}}")) {
+        format!("{short}~1..{short}")
+    } else {
+        format!("{EMPTY_TREE}..{short}")
+    }
+}
+
 /// True when the index differs from HEAD (there is something to commit).
 pub fn has_staged(root: &Path) -> bool {
     let out = Command::new("git")
@@ -448,8 +673,7 @@ pub fn staged_stat(root: &Path) -> String {
 /// `git commit -F -` with `message` on stdin. Hooks run as usual.
 /// Returns "<short hash> <subject>" of the new commit.
 pub fn commit(root: &Path, message: &str) -> Result<String, String> {
-    use std::io::Write;
-    let mut child = Command::new("git")
+    let child = Command::new("git")
         .arg("-C")
         .arg(root)
         .args(["commit", "-q", "-F", "-"])
@@ -458,15 +682,7 @@ pub fn commit(root: &Path, message: &str) -> Result<String, String> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| format!("git commit failed: {e}"))?;
-    child
-        .stdin
-        .take()
-        .ok_or("git commit: no stdin")?
-        .write_all(message.as_bytes())
-        .map_err(|e| format!("git commit failed: {e}"))?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("git commit failed: {e}"))?;
+    let out = wait_with_stdin(child, message.as_bytes(), "git commit failed")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let out_s = String::from_utf8_lossy(&out.stdout);
@@ -482,44 +698,168 @@ pub fn commit(root: &Path, message: &str) -> Result<String, String> {
         .unwrap_or_default())
 }
 
+fn git_run(root: &Path, args: &[&str]) -> Result<(), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("git failed: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    let out_s = String::from_utf8_lossy(&out.stdout);
+    let line = err
+        .lines()
+        .chain(out_s.lines())
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("git command failed");
+    Err(line.trim().to_string())
+}
+
+/// Stage an entire file (including deletions, renames and untracked files).
+pub fn stage_file(root: &Path, path: &str, old_path: Option<&str>) -> Result<(), String> {
+    let mut args = vec!["add", "-A", "--", path];
+    if let Some(old) = old_path.filter(|o| *o != path) {
+        args.push(old);
+    }
+    git_run(root, &args)
+}
+
+/// Unstage an entire file back to `HEAD` (or remove from index if `HEAD` is unborn).
+pub fn unstage_file(root: &Path, path: &str, old_path: Option<&str>) -> Result<(), String> {
+    if has_rev(root, "HEAD") {
+        let mut args = vec!["reset", "-q", "HEAD", "--", path];
+        if let Some(old) = old_path.filter(|o| *o != path) {
+            args.push(old);
+        }
+        git_run(root, &args)
+    } else {
+        let mut args = vec!["rm", "-q", "--cached", "-f", "--", path];
+        if let Some(old) = old_path.filter(|o| *o != path) {
+            args.push(old);
+        }
+        git_run(root, &args)
+    }
+}
+
+/// Discard unstaged working-tree edits for a tracked file (restoring from the index).
+pub fn discard_unstaged_file(
+    root: &Path,
+    path: &str,
+    old_path: Option<&str>,
+) -> Result<(), String> {
+    let mut args = vec!["checkout", "-q", "--", path];
+    if let Some(old) = old_path.filter(|o| *o != path) {
+        args.push(old);
+    }
+    git_run(root, &args)
+}
+
+/// Discard all staged and unstaged changes for a file back to `HEAD`.
+pub fn discard_worktree_file(
+    root: &Path,
+    path: &str,
+    old_path: Option<&str>,
+    status: Status,
+) -> Result<(), String> {
+    if !has_rev(root, "HEAD") || status == Status::Added {
+        git_run(root, &["rm", "-q", "-f", "--", path])
+    } else if status == Status::Renamed {
+        let _ = git_run(root, &["rm", "-q", "-f", "--", path]);
+        if let Some(old) = old_path {
+            git_run(root, &["checkout", "-q", "HEAD", "--", old])
+        } else {
+            Ok(())
+        }
+    } else {
+        git_run(root, &["checkout", "-q", "HEAD", "--", path])
+    }
+}
+
 pub fn untracked(root: &Path) -> Vec<String> {
-    git(root, &["ls-files", "--others", "--exclude-standard"])
-        .map(|s| s.lines().map(String::from).collect())
+    git(root, &["ls-files", "-z", "--others", "--exclude-standard"])
+        .map(|s| {
+            s.split('\0')
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 
 pub fn all_files(root: &Path) -> Vec<String> {
-    let mut v: Vec<String> = git(
-        root,
-        &["ls-files", "--cached", "--others", "--exclude-standard"],
-    )
-    .map(|s| s.lines().map(String::from).collect())
-    .unwrap_or_default();
-    v.sort();
-    v.dedup();
-    v.retain(|p| root.join(p).is_file());
-    v
-}
-
-/// Returns (files, fingerprint). The fingerprint changes whenever visible content changes.
-pub fn load(root: &Path, base: &Base) -> (Vec<FileDiff>, u64) {
-    let raw = raw_diff(root, base);
-    let mut fp = DefaultHasher::new();
-    raw.hash(&mut fp);
-    let mut files = parse_diff(&raw);
-    if base.has_untracked() {
-        for p in untracked(root) {
-            let full = root.join(&p);
-            let meta = std::fs::metadata(&full).ok();
-            let sig = meta.as_ref().map(|m| (m.len(), m.modified().ok()));
-            (&p, sig).hash(&mut fp);
-            if let Some(f) = untracked_diff(&full, p) {
-                files.push(f);
+    let deleted: std::collections::HashSet<String> = git(root, &["ls-files", "-z", "--deleted"])
+        .map(|s| {
+            s.split('\0')
+                .filter(|p| !p.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut v: Vec<String> = vec![];
+    if let Some(staged) = git(root, &["ls-files", "-z", "--stage"]) {
+        for entry in staged.split('\0').filter(|e| !e.is_empty()) {
+            if let Some((meta, path)) = entry.split_once('\t')
+                && !meta.starts_with("160000 ")
+                && !deleted.contains(path)
+            {
+                v.push(path.to_string());
             }
         }
     }
+    if let Some(others) = git(root, &["ls-files", "-z", "--others", "--exclude-standard"]) {
+        for path in others.split('\0').filter(|p| !p.is_empty()) {
+            v.push(path.to_string());
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// Load diffs if the fingerprint differs from `prev_fp` (pass `None` to force loading).
+pub fn load_if_changed(
+    root: &Path,
+    base: &Base,
+    ignore_ws: bool,
+    prev_fp: Option<u64>,
+) -> Option<(Vec<FileDiff>, u64)> {
+    let raw = raw_diff_opts(root, base, ignore_ws);
+    let mut fp = crate::config::fnv64(raw.as_bytes());
+    fp = crate::config::fnv64_step(fp, &[u8::from(ignore_ws)]);
+    let untracked_paths = if base.has_untracked() {
+        untracked(root)
+    } else {
+        vec![]
+    };
+    for p in &untracked_paths {
+        let meta = std::fs::metadata(root.join(p)).ok();
+        let len = meta.as_ref().map_or(u64::MAX, |m| m.len());
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0u128, |d| d.as_nanos());
+        fp = crate::config::fnv64_step(fp, p.as_bytes());
+        fp = crate::config::fnv64_step(fp, &[0xff]);
+        fp = crate::config::fnv64_step(fp, &len.to_le_bytes());
+        fp = crate::config::fnv64_step(fp, &mtime.to_le_bytes());
+    }
+    if prev_fp == Some(fp) {
+        return None;
+    }
+    let mut files = parse_diff(&raw);
+    for p in untracked_paths {
+        let full = root.join(&p);
+        if let Some(f) = untracked_diff(&full, p) {
+            files.push(f);
+        }
+    }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    (files, fp.finish())
+    Some((files, fp))
 }
 
 fn untracked_diff(full: &Path, path: String) -> Option<FileDiff> {
@@ -594,7 +934,7 @@ pub fn parse_diff(text: &str) -> Vec<FileDiff> {
                 f.finish();
                 files.push(f);
             }
-            let path = rest.rsplit_once(" b/").map(|x| x.1).unwrap_or(rest);
+            let (_, path) = parse_diff_git_header(rest);
             cur = Some(FileDiff::new(path.to_string()));
             continue;
         }
@@ -812,5 +1152,47 @@ diff --git a/y.txt b/y.txt\n--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-e\n+f\n";
         let b = parse_diff(&D.replace("let a = 2;", "let a = 3;"));
         assert_ne!(a[0].hash, b[0].hash);
         assert_eq!(a[1].hash, b[1].hash);
+        assert_eq!(
+            a[0].hash,
+            parse_diff(D)[0].hash,
+            "FNV-1a hash is deterministic"
+        );
+    }
+
+    #[test]
+    fn diff_sections_handles_paths_containing_space_b_slash_and_deletions() {
+        let raw = "diff --git a/dir b/sub.rs b/dir b/sub.rs\nBinary files a/dir b/sub.rs and b/dir b/sub.rs differ\n\
+diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n";
+        let secs = diff_sections(raw);
+        assert_eq!(secs.len(), 2);
+        assert_eq!(
+            (secs[0].old_path, secs[0].new_path),
+            ("dir b/sub.rs", "dir b/sub.rs")
+        );
+        assert_eq!(
+            (secs[1].old_path, secs[1].new_path),
+            ("gone.txt", "gone.txt")
+        );
+        let parsed = parse_diff(raw);
+        assert_eq!(parsed[0].path, "dir b/sub.rs");
+    }
+
+    #[test]
+    fn partial_hunk_rewrites_dev_null_for_added_and_deleted_files() {
+        let added = "diff --git a/new.txt b/new.txt\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,3 @@\n+one\n+two\n+three\n";
+        let rev = partial_hunk(added, &[1].into(), true).unwrap();
+        assert!(
+            rev.contains("--- a/new.txt\n+++ b/new.txt\n@@ -1,2 +1,3 @@\n one\n+two\n three\n"),
+            "{rev}"
+        );
+        assert!(!rev.contains("new file mode"), "{rev}");
+
+        let deleted = "diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\nindex 1234567..0000000\n--- a/gone.txt\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-one\n-two\n-three\n";
+        let fwd = partial_hunk(deleted, &[1].into(), false).unwrap();
+        assert!(
+            fwd.contains("--- a/gone.txt\n+++ b/gone.txt\n@@ -1,3 +1,2 @@\n one\n-two\n three\n"),
+            "{fwd}"
+        );
+        assert!(!fwd.contains("deleted file mode"), "{fwd}");
     }
 }

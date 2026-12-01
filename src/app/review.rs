@@ -104,8 +104,15 @@ impl App {
     }
 
     pub(super) fn note_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Esc => self.noting = None,
+            KeyCode::Char('u') if ctrl => self.note_input.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let t = self.note_input.trim_end().len();
+                let cut = self.note_input[..t].rfind(' ').map_or(0, |i| i + 1);
+                self.note_input.truncate(cut);
+            }
             KeyCode::Backspace => {
                 self.note_input.pop();
             }
@@ -127,9 +134,7 @@ impl App {
                     self.msg = format!("could not save notes: {e}");
                 }
             }
-            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.note_input.push(c)
-            }
+            KeyCode::Char(c) if !ctrl => self.note_input.push(c),
             _ => {}
         }
     }
@@ -181,8 +186,17 @@ impl App {
                 self.notes_sel = (self.notes_sel + 1).min(n - 1);
             }
             KeyCode::Char('d') if n > 0 => {
-                self.notes.remove(self.notes_sel);
-                self.notes_picked.clear();
+                let removed = self.notes_sel;
+                self.notes.remove(removed);
+                self.notes_picked = self
+                    .notes_picked
+                    .iter()
+                    .filter_map(|&i| match i.cmp(&removed) {
+                        std::cmp::Ordering::Less => Some(i),
+                        std::cmp::Ordering::Equal => None,
+                        std::cmp::Ordering::Greater => Some(i - 1),
+                    })
+                    .collect();
                 self.notes_sel = self.notes_sel.min(self.notes.len().saturating_sub(1));
                 if let Err(e) = notes::save(&self.root, &self.notes) {
                     self.msg = format!("could not save notes: {e}");
@@ -240,10 +254,19 @@ impl App {
             idx.push(self.notes_sel);
         }
         idx.sort_unstable();
+        let allow = self.chat.cfg.as_ref().is_some_and(|c| c.read_secrets);
         let sent: Vec<Note> = idx
             .iter()
-            .filter_map(|&i| self.notes.get(i).cloned())
+            .filter_map(|&i| self.notes.get(i))
+            .filter(|n| !tools::is_hidden_from_ai(&self.root, &n.path, None, allow))
+            .cloned()
             .collect();
+        if sent.is_empty() {
+            self.msg =
+                "cannot send secret or gitignored files to the AI (ai_read_secrets = true allows it)"
+                    .into();
+            return;
+        }
         let shown = format!("fix {} review note(s)", sent.len());
         self.notes_open = false;
         self.notes_picked.clear();
@@ -276,6 +299,7 @@ impl App {
             return;
         }
         let root = self.root.clone();
+        self.proposal_scroll = 0;
         self.proposals = propose::parse(&text)
             .into_iter()
             .filter(|p| tools::safe_path(&root, &p.path).is_ok_and(|f| f.is_file()))
@@ -302,8 +326,12 @@ impl App {
     }
 
     pub(super) fn add_ai_notes(&mut self, text: &str) -> usize {
+        let allow = self.chat.cfg.as_ref().is_some_and(|c| c.read_secrets);
         let mut added = 0;
         for (path, line, msg) in notes::parse_ai(text) {
+            if tools::is_hidden_from_ai(&self.root, &path, None, allow) {
+                continue;
+            }
             let Ok(full) = tools::safe_path(&self.root, &path) else {
                 continue;
             };
@@ -344,7 +372,20 @@ impl App {
 
     pub(super) fn proposal_key(&mut self, k: KeyEvent) {
         match k.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.proposal_scroll = self.proposal_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.proposal_scroll = self.proposal_scroll.saturating_sub(1);
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                self.proposal_scroll = self.proposal_scroll.saturating_add(10);
+            }
+            KeyCode::PageUp => {
+                self.proposal_scroll = self.proposal_scroll.saturating_sub(10);
+            }
             KeyCode::Char('y') => {
+                self.proposal_scroll = 0;
                 let (p, note) = self.proposals.remove(0);
                 self.msg = match self.apply_proposal(&p) {
                     Ok((before, after)) => {
@@ -354,7 +395,9 @@ impl App {
                         self.ai_undo
                             .push((p.path.clone(), before, after, note.clone()));
                         if let Some(n) = note {
-                            self.notes.retain(|x| x.path != n.path || x.text != n.text);
+                            self.notes.retain(|x| {
+                                !(x.same_spot(&n.path, n.line, n.old) && x.text == n.text)
+                            });
                             if let Err(e) = notes::save(&self.root, &self.notes) {
                                 self.msg = format!("could not save notes: {e}");
                             }
@@ -366,15 +409,26 @@ impl App {
                 };
             }
             KeyCode::Char('n') => {
+                self.proposal_scroll = 0;
                 self.proposals.remove(0);
             }
-            KeyCode::Esc => self.proposals.clear(),
+            KeyCode::Esc => {
+                self.proposal_scroll = 0;
+                self.proposals.clear();
+            }
             _ => {}
         }
     }
 
     /// Undo the last applied AI edit, if the file has not changed since.
     pub(super) fn undo_ai_edit(&mut self) {
+        if let Some((path, _, _, _)) = self.ai_undo.last()
+            && self.is_dirty()
+            && self.open.as_ref().is_some_and(|o| o.path == *path)
+        {
+            self.msg = format!("{path} has unsaved edits — save first");
+            return;
+        }
         let Some((path, before, after, note)) = self.ai_undo.pop() else {
             self.msg = "no AI edit to undo".into();
             return;

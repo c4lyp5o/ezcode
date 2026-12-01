@@ -33,6 +33,8 @@ pub struct Drag {
     pub to: (u16, u16),
     /// cells of line-number gutter to leave out on code rows (0 for none)
     pub gutter: u16,
+    /// true while the left mouse button is still held down
+    pub active: bool,
 }
 
 impl Drag {
@@ -55,20 +57,35 @@ impl Drag {
 
     /// the selected text, without trailing spaces or the gutter of code rows
     pub fn text(&self, buf: &ratatui::buffer::Buffer) -> String {
-        let cell = |c: u16, r: u16| buf.cell((c, r)).map_or(" ", |x| x.symbol()).to_string();
+        let cell = |c: u16, r: u16| buf.cell((c, r)).map_or(" ", |x| x.symbol());
+        let step_of = |sym: &str| {
+            sym.chars()
+                .map(crate::editor::char_display_width)
+                .sum::<usize>()
+                .max(1) as u16
+        };
         let right = self.area.x + self.area.width;
         let mut out: Vec<String> = vec![];
         for (r, c0, c1) in self.rows() {
-            let whole: String = (self.area.x..right).map(|c| cell(c, r)).collect();
+            let mut whole = String::new();
+            let mut wc = self.area.x;
+            while wc < right {
+                let sym = cell(wc, r);
+                whole.push_str(sym);
+                wc += step_of(sym);
+            }
             let start = if self.gutter > 0 && is_gutter(&whole, self.gutter) {
                 c0.max(self.area.x + self.gutter)
             } else {
                 c0
             };
-            let line: String = (start..=c1.max(start))
-                .filter(|&c| c <= c1)
-                .map(|c| cell(c, r))
-                .collect();
+            let mut line = String::new();
+            let mut c = start;
+            while c <= c1 {
+                let sym = cell(c, r);
+                line.push_str(sym);
+                c += step_of(sym);
+            }
             out.push(line.trim_end().to_string());
         }
         out.join("\n")
@@ -128,6 +145,7 @@ pub struct OpenFile {
     pub binary: bool,
     pub formatter: String,
     pub lines: Vec<Vec<Seg>>,
+    hl_states: Vec<crate::hl::LineState>,
     pub changed: HashSet<u32>,
     /// first row of each contiguous changed block
     pub chunks: Vec<usize>,
@@ -191,6 +209,7 @@ pub struct App {
     export_armed: bool,
     pub notes_open: bool,
     pub notes_sel: usize,
+    pub notes_top: usize,
     pub notes_picked: HashSet<usize>,
     /// notes sent to the AI for a fix, while it works
     fixing: Option<Vec<Note>>,
@@ -198,11 +217,13 @@ pub struct App {
     run_text: String,
     /// AI edits waiting for y / n; the first one is shown
     pub proposals: Vec<(Proposal, Option<Note>)>,
+    pub proposal_scroll: u16,
+    pub proposal_scrollable: bool,
     /// repository program waiting for y / n before it runs; true = save after
     pub trust_ask: Option<(String, bool)>,
-    /// "not now": skip the repository's formatter for this session
-    trust_skip: bool,
-    trust_session: bool,
+    /// "not now" or session-only trust, tied to `cfg.repo_sig`
+    trust_skip: Option<u64>,
+    trust_session: Option<u64>,
     /// where trust is saved (`None` keeps it for this session only)
     pub trust_path: Option<PathBuf>,
     /// commit box: open, message being written, staged summary, AI drafting
@@ -221,6 +242,18 @@ pub struct App {
     pub line_hunk: usize,
     pub line_cursor: usize,
     pub line_picked: HashSet<usize>,
+    /// hide whitespace-only changes in Diff view (`git diff -w`)
+    pub ignore_ws: bool,
+    /// folded hunks in Diff view, keyed by `(path, trimmed_hunk_header)`
+    pub folded: HashSet<(String, String)>,
+    /// interactive commit log picker (`H`)
+    pub commits_open: bool,
+    pub commits: Vec<git::CommitEntry>,
+    pub commits_sel: usize,
+    pub commits_top: usize,
+    pub commits_base: Option<usize>,
+    /// last seen `.git/index` mtime so idle ticks skip `git::all_files`
+    index_mtime: Option<SystemTime>,
 }
 
 enum Gate {
@@ -236,6 +269,7 @@ impl App {
         let theme = cfg.theme;
         let viewed = git::load_viewed(&root);
         let saved_notes = notes::load(&root);
+        let saved_chat = Chat::load(&root, ai_cfg);
         let mut a = App {
             branch: git::branch_name(&root),
             cfg,
@@ -272,7 +306,7 @@ impl App {
             view_w: 80,
             quit: false,
             hl: Highlighter::new(),
-            chat: Chat::new(ai_cfg),
+            chat: saved_chat,
             last_check: Instant::now(),
             confirm: None,
             compare: None,
@@ -285,13 +319,16 @@ impl App {
             export_armed: false,
             notes_open: false,
             notes_sel: 0,
+            notes_top: 0,
             notes_picked: HashSet::new(),
             fixing: None,
             run_text: String::new(),
             proposals: vec![],
+            proposal_scroll: 0,
+            proposal_scrollable: false,
             trust_ask: None,
-            trust_skip: false,
-            trust_session: false,
+            trust_skip: None,
+            trust_session: None,
             trust_path: config::trust_file(),
             committing: false,
             commit_input: String::new(),
@@ -305,6 +342,14 @@ impl App {
             line_hunk: 0,
             line_cursor: 0,
             line_picked: HashSet::new(),
+            ignore_ws: false,
+            folded: HashSet::new(),
+            commits_open: false,
+            commits: vec![],
+            commits_sel: 0,
+            commits_top: 0,
+            commits_base: None,
+            index_mtime: None,
         };
         a.notes = saved_notes;
         a.reload(true);
@@ -335,19 +380,17 @@ impl App {
         }
     }
 
-    fn matches(&self, p: &str) -> bool {
-        self.filter.is_empty() || p.to_lowercase().contains(&self.filter.to_lowercase())
-    }
-
     pub fn visible_diff(&self) -> Vec<usize> {
+        let q = search::SearchQuery::new_case_insensitive(&self.filter);
         (0..self.files.len())
-            .filter(|&i| self.matches(&self.files[i].path))
+            .filter(|&i| q.as_ref().is_none_or(|sq| sq.matches(&self.files[i].path)))
             .collect()
     }
 
     pub fn visible_all(&self) -> Vec<usize> {
+        let q = search::SearchQuery::new_case_insensitive(&self.filter);
         (0..self.all.len())
-            .filter(|&i| self.matches(&self.all[i]))
+            .filter(|&i| q.as_ref().is_none_or(|sq| sq.matches(&self.all[i])))
             .collect()
     }
 
@@ -372,16 +415,33 @@ impl App {
 
     /// Re-run git and rebuild state. Without `force`, only when something changed.
     pub fn reload(&mut self, force: bool) {
-        let (mut files, fp) = git::load(&self.root, &self.base());
-        let all = git::all_files(&self.root);
-        if !force && fp == self.fp && all == self.all {
+        let prev = (!force).then_some(self.fp);
+        let base = self.base();
+        let diff_update = git::load_if_changed(&self.root, &base, self.ignore_ws, prev);
+        let idx_mtime = git::git_dir_file(&self.root, "index")
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        let need_all = force
+            || diff_update.is_some()
+            || self.all.is_empty()
+            || idx_mtime != self.index_mtime
+            || (self.view == View::Files && !base.has_untracked());
+        let new_all = need_all.then(|| git::all_files(&self.root));
+        if !force && diff_update.is_none() && new_all.as_ref().is_none_or(|a| *a == self.all) {
+            self.index_mtime = idx_mtime;
             return;
         }
         let keep = self.cur_diff().map(|f| (f.path.clone(), f.hash));
-        self.hl.diff(&mut files, self.theme);
-        self.files = files;
-        self.fp = fp;
-        self.all = all;
+        if let Some((mut files, fp)) = diff_update {
+            let prev_files = std::mem::take(&mut self.files);
+            self.hl.diff_reuse(&mut files, prev_files, self.theme);
+            self.files = files;
+            self.fp = fp;
+        }
+        if let Some(all) = new_all {
+            self.all = all;
+            self.index_mtime = idx_mtime;
+        }
         self.branch = git::branch_name(&self.root);
         if let Some((p, _)) = &keep
             && let Some(i) = self
@@ -448,6 +508,9 @@ impl App {
         }
         for (hi, h) in f.hunks.iter().enumerate() {
             rows.push(Row::Hunk(hi));
+            if self.is_hunk_folded(&f.path, &h.header) {
+                continue;
+            }
             if !self.split {
                 rows.extend((0..h.lines.len()).map(|li| Row::Line(hi, li)));
                 continue;
@@ -482,46 +545,67 @@ impl App {
         self.rows = rows;
     }
 
-    fn highlight_buf(&self, path: &str, buf: &EditorBuf, binary: bool) -> Vec<Vec<Seg>> {
+    fn highlight_buf(
+        &self,
+        path: &str,
+        buf: &EditorBuf,
+        binary: bool,
+    ) -> (Vec<Vec<Seg>>, Vec<crate::hl::LineState>) {
         let p = self.palette();
         if binary {
-            return vec![vec![(p.mute, "<binary file>".into())]];
+            return (vec![vec![(p.mute, "<binary file>".into())]], vec![]);
         }
-        let cleaned: Vec<String> = buf.lines.iter().map(|l| git::clean(l)).collect();
-        if cleaned.len() > 20_000 {
-            cleaned.into_iter().map(|l| vec![(p.dim, l)]).collect()
+        if buf.lines.len() > 20_000 {
+            let plain = buf
+                .lines
+                .iter()
+                .map(|l| vec![(p.dim, git::clean(l))])
+                .collect();
+            (plain, vec![])
         } else {
-            let refs: Vec<&str> = cleaned.iter().map(String::as_str).collect();
-            self.hl.lines(path, &refs, self.theme)
+            self.hl.lines_stateful(path, &buf.lines, self.theme)
         }
     }
 
     fn rehighlight_open(&mut self) {
         let Some(o) = &self.open else { return };
-        let hl = self.highlight_buf(&o.path, &o.buf, o.binary);
+        let (hl, states) = self.highlight_buf(&o.path, &o.buf, o.binary);
         if let Some(o) = &mut self.open {
             o.lines = hl;
+            o.hl_states = states;
         }
     }
 
-    fn load_open(&mut self, keep_scroll: bool) {
-        let Some(path) = self.cur_path() else {
-            self.open = None;
+    fn rehighlight_open_from(&mut self, from_row: usize) {
+        let theme = self.theme;
+        let Some(o) = &mut self.open else { return };
+        if o.binary {
             return;
-        };
-        let full = self.root.join(&path);
-        let mtime = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
-        let bytes = std::fs::read(&full).unwrap_or_default();
-        let binary = bytes.contains(&0);
-        let buf = if binary {
-            EditorBuf::from_bytes(b"")
-        } else {
-            EditorBuf::from_bytes(&bytes)
-        };
-        let lines = self.highlight_buf(&path, &buf, binary);
-        let formatter = fmt::resolve(&self.root, &path, &self.cfg)
-            .name()
-            .to_string();
+        }
+        self.hl.update_from(
+            &o.path,
+            &o.buf.lines,
+            theme,
+            from_row,
+            &mut o.lines,
+            &mut o.hl_states,
+        );
+    }
+
+    /// Block switching away from an unsaved file in `self.open`. Returns `true` when blocked.
+    fn guard_dirty_switch(&mut self, target_path: Option<&str>) -> bool {
+        let Some(o) = &self.open else { return false };
+        if !o.buf.dirty || target_path == Some(o.path.as_str()) {
+            return false;
+        }
+        self.msg = format!(
+            "unsaved changes in {} — Ctrl-S to save, or x twice in Files to discard",
+            o.path
+        );
+        true
+    }
+
+    fn diff_chunks_for(&self, path: &str) -> (HashSet<u32>, Vec<usize>) {
         let changed: HashSet<u32> = self
             .files
             .iter()
@@ -545,12 +629,55 @@ impl App {
             }
             prev = n;
         }
+        (changed, chunks)
+    }
+
+    fn load_open(&mut self, keep_scroll: bool) {
+        let Some(path) = self.cur_path() else {
+            if !self.is_dirty() {
+                self.open = None;
+            }
+            return;
+        };
+        let formatter = fmt::resolve(&self.root, &path, &self.cfg)
+            .name()
+            .to_string();
+        let (changed, chunks) = self.diff_chunks_for(&path);
+        // Never clobber an in-memory dirty buffer for the same path
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|o| o.buf.dirty && o.path == path)
+        {
+            if let Some(o) = &mut self.open {
+                o.formatter = formatter;
+                o.changed = changed;
+                o.chunks = chunks;
+            }
+            if !keep_scroll {
+                self.scroll = 0;
+                self.hscroll = 0;
+            }
+            self.clamp();
+            return;
+        }
+        let full = self.root.join(&path);
+        let mtime = std::fs::metadata(&full).and_then(|m| m.modified()).ok();
+        let bytes = std::fs::read(&full).unwrap_or_default();
+        let binary = bytes.contains(&0);
+        let buf = if binary {
+            EditorBuf::from_bytes(b"")
+        } else {
+            EditorBuf::from_bytes(&bytes)
+        };
+        let (lines, hl_states) = self.highlight_buf(&path, &buf, binary);
         self.open = Some(OpenFile {
             path,
             buf,
             binary,
             formatter,
             lines,
+            hl_states,
             changed,
             chunks,
             mtime,
@@ -593,9 +720,21 @@ impl App {
     }
 
     pub fn select(&mut self, i: usize) {
-        self.editing = false;
         let n = self.list_len();
         let i = i.min(n.saturating_sub(1));
+        if self.view == View::Files {
+            let v = self.visible_all();
+            let target = v.get(i).map(|&idx| self.all[idx].clone());
+            if self.guard_dirty_switch(target.as_deref()) {
+                if let Some(dirty) = self.open.as_ref().map(|o| o.path.clone())
+                    && let Some(pos) = v.iter().position(|&idx| self.all[idx] == dirty)
+                {
+                    self.sel_files = pos;
+                }
+                return;
+            }
+        }
+        self.editing = false;
         match self.view {
             View::Diff => self.sel_diff = i,
             View::Files => self.sel_files = i,
@@ -638,14 +777,53 @@ impl App {
         };
         match target {
             Some(&t) => self.scroll = t,
-            None if forward => self.next_file_hint(),
+            None if forward => self.msg = "last change in file — ] for next file".into(),
             None => self.msg = "first change".into(),
         }
         self.clamp();
     }
 
-    fn next_file_hint(&mut self) {
-        self.msg = "last change in file — ] for next file".into();
+    fn jump_unreviewed(&mut self, forward: bool) {
+        let vis = self.visible_diff();
+        if vis.is_empty() {
+            self.msg = "no changed files".into();
+            return;
+        }
+        let n = vis.len();
+        let rem = vis
+            .iter()
+            .filter(|&&i| !self.is_viewed(&self.files[i]))
+            .count();
+        if rem == 0 {
+            self.msg = format!("all {n} file(s) reviewed");
+            return;
+        }
+        let cur = self.sel_diff.min(n - 1);
+        let mut found = None;
+        for step in 1..=n {
+            let pos = if forward {
+                (cur + step) % n
+            } else {
+                (cur + n - (step % n)) % n
+            };
+            if !self.is_viewed(&self.files[vis[pos]]) {
+                let wrapped = if step == n {
+                    false
+                } else if forward {
+                    pos <= cur
+                } else {
+                    pos >= cur
+                };
+                found = Some((pos, wrapped));
+                break;
+            }
+        }
+        if let Some((pos, wrapped)) = found {
+            self.select(pos);
+            let path = self.files[vis[pos]].path.clone();
+            let wrap_note = if wrapped { " · wrapped" } else { "" };
+            self.msg = format!("unreviewed: {path} ({rem} left{wrap_note})");
+        }
     }
 
     fn set_base(&mut self, i: usize) {
@@ -660,19 +838,32 @@ impl App {
     fn open_at_cursor(&mut self, start_edit: bool) {
         let Some(f) = self.cur_diff() else { return };
         let path = f.path.clone();
-        let line = self.rows[self.scroll.min(self.rows.len().saturating_sub(1))..]
+        let at = self.scroll.min(self.rows.len().saturating_sub(1));
+        let line_new = |r: &Row| match r {
+            Row::Line(h, l) => f.hunks[*h].lines[*l].new,
+            Row::Pair(_, Some((h, l))) | Row::Pair(Some((h, l)), _) => f.hunks[*h].lines[*l].new,
+            _ => None,
+        };
+        let line_old = |r: &Row| match r {
+            Row::Line(h, l) => f.hunks[*h].lines[*l].old,
+            Row::Pair(Some((h, l)), _) | Row::Pair(_, Some((h, l))) => f.hunks[*h].lines[*l].old,
+            _ => None,
+        };
+        let line = self.rows[at..]
             .iter()
-            .find_map(|r| match r {
-                Row::Line(h, l) => f.hunks[*h].lines[*l].new,
-                Row::Pair(_, Some((h, l))) | Row::Pair(Some((h, l)), _) => {
-                    f.hunks[*h].lines[*l].new
-                }
-                _ => None,
-            })
+            .find_map(line_new)
+            .or_else(|| self.rows[..at].iter().rev().find_map(line_new))
+            .or_else(|| self.rows[at..].iter().find_map(line_old))
             .unwrap_or(1);
         if !self.root.join(&path).is_file() {
             self.msg = "file no longer exists (deleted)".into();
             return;
+        }
+        if self.guard_dirty_switch(Some(&path)) {
+            return;
+        }
+        if !self.all.contains(&path) {
+            self.all = git::all_files(&self.root);
         }
         self.filter.clear();
         self.view = View::Files;
@@ -847,6 +1038,20 @@ impl App {
                 }
                 return;
             }
+            KeyCode::Char('w') if ctrl => {
+                if let Some(o) = &mut self.open {
+                    let r = o.buf.row;
+                    o.buf.delete_word_left();
+                    self.rehighlight_open_from(r);
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                if let Some(o) = &mut self.open {
+                    let r = o.buf.row;
+                    o.buf.delete_to_line_start();
+                    self.rehighlight_open_from(r);
+                }
+            }
             KeyCode::Left if ctrl => {
                 if let Some(o) = &mut self.open {
                     o.buf.move_word_left();
@@ -911,33 +1116,39 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(o) = &mut self.open {
+                    let r = o.buf.row;
                     o.buf.newline();
+                    self.rehighlight_open_from(r);
                 }
-                self.rehighlight_open();
             }
             KeyCode::Tab => {
                 if let Some(o) = &mut self.open {
+                    let r = o.buf.row;
                     o.buf.insert_tab(tab_w);
+                    self.rehighlight_open_from(r);
                 }
-                self.rehighlight_open();
             }
             KeyCode::Backspace => {
                 if let Some(o) = &mut self.open {
+                    let r0 = o.buf.row;
                     o.buf.backspace();
+                    let r = r0.min(o.buf.row);
+                    self.rehighlight_open_from(r);
                 }
-                self.rehighlight_open();
             }
             KeyCode::Delete => {
                 if let Some(o) = &mut self.open {
+                    let r = o.buf.row;
                     o.buf.delete();
+                    self.rehighlight_open_from(r);
                 }
-                self.rehighlight_open();
             }
             KeyCode::Char(c) if !ctrl => {
                 if let Some(o) = &mut self.open {
+                    let r = o.buf.row;
                     o.buf.insert_char(c);
+                    self.rehighlight_open_from(r);
                 }
-                self.rehighlight_open();
             }
             _ => {}
         }
@@ -951,10 +1162,11 @@ impl App {
             self.viewed.remove(&p);
         } else {
             self.viewed.insert(p, h);
-            // advance to the next file that is not yet viewed
+            // advance to the next file that is not yet viewed (wrapping if needed)
             let vis = self.visible_diff();
-            let next =
-                (self.sel_diff + 1..vis.len()).find(|&k| !self.is_viewed(&self.files[vis[k]]));
+            let next = (self.sel_diff + 1..vis.len())
+                .chain(0..self.sel_diff)
+                .find(|&k| !self.is_viewed(&self.files[vis[k]]));
             if let Some(k) = next {
                 self.select(k);
             }
@@ -976,7 +1188,13 @@ impl App {
         match self.view {
             View::Diff => self.build_rows(),
             View::Files => {
-                if let Some(p) = self.cur_diff().map(|f| f.path.clone())
+                self.all = git::all_files(&self.root);
+                let target = if self.is_dirty() {
+                    self.open.as_ref().map(|o| o.path.clone())
+                } else {
+                    self.cur_diff().map(|f| f.path.clone())
+                };
+                if let Some(p) = target
                     && let Some(i) = self.visible_all().iter().position(|&i| self.all[i] == p)
                 {
                     self.sel_files = i;
@@ -990,7 +1208,7 @@ impl App {
         self.msg.clear();
         self.drag = None;
         self.screen = None;
-        if k.code != KeyCode::Char('x') {
+        if !matches!(k.code, KeyCode::Char('x' | 'X')) {
             self.confirm = None;
         }
         if k.code != KeyCode::Char('M') {
@@ -1035,6 +1253,10 @@ impl App {
             self.notes_key(k);
             return;
         }
+        if self.commits_open {
+            self.commits_key(k);
+            return;
+        }
         if self.comparing {
             self.compare_key(k);
             return;
@@ -1058,6 +1280,12 @@ impl App {
                     self.filtering = false;
                 }
                 KeyCode::Enter => self.filtering = false,
+                KeyCode::Char('u') if ctrl => self.filter.clear(),
+                KeyCode::Char('w') if ctrl => {
+                    let t = self.filter.trim_end().len();
+                    let cut = self.filter[..t].rfind(' ').map_or(0, |i| i + 1);
+                    self.filter.truncate(cut);
+                }
                 KeyCode::Backspace => {
                     self.filter.pop();
                 }
@@ -1081,6 +1309,22 @@ impl App {
             KeyCode::Char('s') if ctrl && self.view == View::Files => self.save_open(),
             KeyCode::Char('f') if ctrl && self.view == View::Files => {
                 self.format_open();
+            }
+            KeyCode::Char('z') if ctrl && self.view == View::Files => {
+                if let Some(o) = &mut self.open
+                    && o.buf.undo()
+                {
+                    self.rehighlight_open();
+                    self.ensure_cursor_visible();
+                }
+            }
+            KeyCode::Char('y') if ctrl && self.view == View::Files => {
+                if let Some(o) = &mut self.open
+                    && o.buf.redo()
+                {
+                    self.rehighlight_open();
+                    self.ensure_cursor_visible();
+                }
             }
             KeyCode::Char('i') => self.enter_edit(),
             KeyCode::Char('F') if self.view == View::Files => {
@@ -1117,6 +1361,9 @@ impl App {
             }
             KeyCode::Esc if self.chat.busy => self.chat.cancel.store(true, Ordering::Relaxed),
             KeyCode::Char('/') => {
+                if self.view == View::Files && self.guard_dirty_switch(None) {
+                    return;
+                }
                 self.filtering = true;
                 self.focus = Focus::List;
             }
@@ -1150,12 +1397,37 @@ impl App {
                 };
             }
             KeyCode::Char('r') => {
+                let old_theme = self.theme;
+                let prev_cfg_theme = self.cfg.theme;
                 self.cfg = AppConfig::load(&self.root);
+                if self.theme == prev_cfg_theme {
+                    self.theme = self.cfg.theme;
+                }
                 self.chat.cfg = self.cfg.ai.clone();
                 self.reload(true);
+                if self.theme != old_theme {
+                    self.hl.diff(&mut self.files, self.theme);
+                    self.rehighlight_open();
+                }
                 self.msg = "refreshed".into();
             }
             KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
+            KeyCode::Char('w') if self.view == View::Diff && !ctrl => {
+                self.ignore_ws = !self.ignore_ws;
+                if self.ignore_ws {
+                    self.line_mode = false;
+                    self.line_picked.clear();
+                }
+                self.reload(true);
+                self.msg = if self.ignore_ws {
+                    "ignoring whitespace (-w)".into()
+                } else {
+                    "showing whitespace".into()
+                };
+            }
+            KeyCode::Char('z') if self.view == View::Diff && !ctrl => self.toggle_fold_hunk(),
+            KeyCode::Char('Z') if self.view == View::Diff => self.toggle_fold_all(),
+            KeyCode::Char('H') => self.open_commits(),
             KeyCode::Char('C') => self.open_commit(),
             KeyCode::Char('U') => self.undo_ai_edit(),
             KeyCode::Char('V') if self.view == View::Diff => self.start_line_mode(),
@@ -1179,8 +1451,31 @@ impl App {
             KeyCode::Char('x') if self.view == View::Diff && !ctrl => {
                 self.hunk_action(HunkAct::Discard)
             }
+            KeyCode::Char('Y') if self.view == View::Diff => self.file_stage_or_unstage(),
+            KeyCode::Char('X') if self.view == View::Diff => self.file_discard(),
+            KeyCode::Char('x') if self.view == View::Files && !ctrl && self.is_dirty() => {
+                let path = self
+                    .open
+                    .as_ref()
+                    .map(|o| o.path.clone())
+                    .unwrap_or_default();
+                let key = (path.clone(), String::new());
+                if self.confirm.as_ref() == Some(&key) {
+                    self.confirm = None;
+                    if let Some(o) = &mut self.open {
+                        o.buf.dirty = false;
+                    }
+                    self.load_open(true);
+                    self.msg = format!("discarded unsaved edits in {path}");
+                } else {
+                    self.confirm = Some(key);
+                    self.msg = format!("press x again to discard unsaved edits in {path}");
+                }
+            }
             KeyCode::Char(']') | KeyCode::Char('J') => self.select_delta(1),
             KeyCode::Char('[') | KeyCode::Char('K') => self.select_delta(-1),
+            KeyCode::Char('}') if self.view == View::Diff => self.jump_unreviewed(true),
+            KeyCode::Char('{') if self.view == View::Diff => self.jump_unreviewed(false),
             KeyCode::Char('n') if !self.search.is_empty() => self.jump_match(true, false),
             KeyCode::Char('N') if !self.search.is_empty() => self.jump_match(false, false),
             KeyCode::Char('n') => self.jump_change(true),
@@ -1269,12 +1564,16 @@ impl App {
                         from: at,
                         to: at,
                         gutter,
+                        active: true,
                     });
                 }
                 false
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                if let Some(d) = &mut self.drag {
+                if let Some(d) = &mut self.drag
+                    && d.area.width > 0
+                    && d.area.height > 0
+                {
                     let a = d.area;
                     d.to = (
                         m.column.clamp(a.x, a.x + a.width.saturating_sub(1)),
@@ -1285,7 +1584,7 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 match (self.drag, &self.screen) {
-                    (Some(d), Some(buf)) if d.from != d.to => {
+                    (Some(mut d), Some(buf)) if d.from != d.to => {
                         let text = d.text(buf);
                         let lines = text.lines().count();
                         crate::notes::copy(&text);
@@ -1294,6 +1593,9 @@ impl App {
                             if lines == 1 { "" } else { "s" }
                         );
                         self.copied = text;
+                        d.active = false;
+                        self.drag = Some(d);
+                        self.screen = None;
                     }
                     _ => {
                         self.drag = None;
@@ -1307,7 +1609,8 @@ impl App {
     }
 
     pub fn mouse(&mut self, m: MouseEvent) {
-        let down = matches!(m.kind, MouseEventKind::Down(_));
+        use ratatui::crossterm::event::MouseButton;
+        let down = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
         let wheel = match m.kind {
             MouseEventKind::ScrollDown => 1,
             MouseEventKind::ScrollUp => -1,
@@ -1332,16 +1635,30 @@ impl App {
             && m.row > pr.y
             && m.row + 1 < pr.y + pr.height;
         if !self.proposals.is_empty() {
-            // the hint row " y apply · n skip · Esc stop" is the last line inside the border
-            if down && in_popup && m.row + 2 == pr.y + pr.height {
-                let key = match m.column - pr.x {
-                    1..=9 => Some('y'),
-                    10..=18 => Some('n'),
-                    _ => None,
-                };
-                if let Some(c) = key {
-                    self.proposal_key(KeyCode::Char(c).into());
+            match wheel {
+                1 => self.proposal_scroll = self.proposal_scroll.saturating_add(3),
+                -1 => self.proposal_scroll = self.proposal_scroll.saturating_sub(3),
+                // the hint row " y apply · n skip · Esc stop" is the last line inside the border
+                _ if down && in_popup && m.row + 2 == pr.y + pr.height => {
+                    let col = m.column - pr.x;
+                    let key = if self.proposal_scrollable {
+                        match col {
+                            14..=22 => Some('y'),
+                            23..=31 => Some('n'),
+                            _ => None,
+                        }
+                    } else {
+                        match col {
+                            1..=9 => Some('y'),
+                            10..=18 => Some('n'),
+                            _ => None,
+                        }
+                    };
+                    if let Some(c) = key {
+                        self.proposal_key(KeyCode::Char(c).into());
+                    }
                 }
+                _ => {}
             }
             return;
         }
@@ -1351,13 +1668,43 @@ impl App {
                 1 => self.notes_key(KeyCode::Down.into()),
                 -1 => self.notes_key(KeyCode::Up.into()),
                 _ if down && in_popup && n > 0 => {
-                    let i = (m.row - pr.y - 1) as usize;
-                    if i < n {
-                        self.notes_sel = i;
-                        // the [ ] box picks; the rest of the row just selects
-                        if (1..5).contains(&(m.column - pr.x)) {
-                            self.notes_key(KeyCode::Char(' ').into());
+                    let row_in_body = (m.row - pr.y - 1) as usize;
+                    let body_rows = pr.height.saturating_sub(4) as usize;
+                    if row_in_body < body_rows {
+                        let i = self.notes_top + row_in_body;
+                        if i < n {
                             self.notes_sel = i;
+                            // the [ ] box picks; the rest of the row just selects
+                            if (1..5).contains(&(m.column - pr.x)) {
+                                self.notes_key(KeyCode::Char(' ').into());
+                                self.notes_sel = i;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.commits_open {
+            let n = self.commits.len();
+            match wheel {
+                1 => self.commits_key(KeyCode::Down.into()),
+                -1 => self.commits_key(KeyCode::Up.into()),
+                _ if down && in_popup && n > 0 => {
+                    let row_in_body = (m.row - pr.y - 1) as usize;
+                    let body_rows = pr.height.saturating_sub(4) as usize;
+                    if row_in_body < body_rows {
+                        let i = self.commits_top + row_in_body;
+                        if i < n {
+                            if (1..5).contains(&(m.column - pr.x)) {
+                                self.commits_sel = i;
+                                self.commits_key(KeyCode::Char(' ').into());
+                            } else if self.commits_sel == i {
+                                self.commits_key(KeyCode::Enter.into());
+                            } else {
+                                self.commits_sel = i;
+                            }
                         }
                     }
                 }
@@ -1387,7 +1734,7 @@ impl App {
             }
             MouseEventKind::ScrollDown => self.scroll_by(3),
             MouseEventKind::ScrollUp => self.scroll_by(-3),
-            MouseEventKind::Down(_) if in_chat => {
+            MouseEventKind::Down(MouseButton::Left) if in_chat => {
                 if m.row == self.chat.input_row {
                     self.chat.typing = true;
                 } else if let Some(&(_, i)) =
@@ -1397,33 +1744,46 @@ impl App {
                     self.open_ref(i);
                 }
             }
-            MouseEventKind::Down(_) => {
+            MouseEventKind::Down(MouseButton::Left) => {
                 self.chat.typing = false;
-                if m.column >= r.x
-                    && m.column < r.x + r.width
+                if m.column > r.x
+                    && m.column + 1 < r.x + r.width
                     && m.row > r.y
-                    && m.row < r.y + r.height
+                    && m.row + 1 < r.y + r.height
                 {
                     let i = self.list_state.offset() + (m.row - r.y - 1) as usize;
                     if i < self.list_len() {
                         self.select(i);
                         self.focus = Focus::List;
                     }
-                } else if self.view == View::Files {
+                } else {
                     let cr = self.content_rect;
                     if m.column >= cr.x
                         && m.column < cr.x + cr.width
                         && m.row >= cr.y
                         && m.row < cr.y + cr.height
                     {
-                        let target_row = self.scroll + (m.row - cr.y) as usize;
-                        let vis_col = (m.column - cr.x).saturating_sub(8) as usize + self.hscroll;
-                        if let Some(o) = &mut self.open
-                            && !o.binary
-                        {
-                            o.buf.row = target_row.min(o.buf.lines.len().saturating_sub(1));
-                            o.buf.col = o.buf.char_col_from_visual(o.buf.row, vis_col);
-                            self.focus = Focus::Content;
+                        self.focus = Focus::Content;
+                        if self.view == View::Files {
+                            let target_row = self.scroll + (m.row - cr.y) as usize;
+                            let vis_col =
+                                (m.column - cr.x).saturating_sub(8) as usize + self.hscroll;
+                            if let Some(o) = &mut self.open
+                                && !o.binary
+                            {
+                                o.buf.row = target_row.min(o.buf.lines.len().saturating_sub(1));
+                                o.buf.col = o.buf.char_col_from_visual(o.buf.row, vis_col);
+                            }
+                        } else if self.line_mode {
+                            let target_row = self.scroll + (m.row - cr.y) as usize;
+                            if let Some(Row::Line(h, l)) = self.rows.get(target_row)
+                                && *h == self.line_hunk
+                                && self
+                                    .cur_diff()
+                                    .is_some_and(|fd| fd.hunks[*h].lines[*l].kind != Kind::Ctx)
+                            {
+                                self.line_cursor = target_row;
+                            }
                         }
                     }
                 }
@@ -1440,14 +1800,33 @@ impl App {
     }
 
     pub fn paste(&mut self, s: &str) {
+        if self.help || self.trust_ask.is_some() || !self.proposals.is_empty() {
+            return;
+        }
+        let one_line = || s.trim_matches(['\r', '\n']).replace(['\r', '\n'], " ");
         if self.chat.typing {
-            self.chat.input.push_str(&s.replace(['\r', '\n'], " "));
+            self.chat.input.push_str(&one_line());
         } else if self.editing {
             if let Some(o) = &mut self.open {
+                let r = o.buf.row;
                 o.buf.insert_str(s);
+                self.rehighlight_open_from(r);
             }
-            self.rehighlight_open();
             self.ensure_cursor_visible();
+        } else if self.committing {
+            self.commit_input
+                .push_str(&s.replace("\r\n", "\n").replace('\r', "\n"));
+        } else if self.notes_open || self.commits_open {
+            // read-only list popup
+        } else if self.noting.is_some() {
+            self.note_input.push_str(&one_line());
+        } else if self.searching {
+            self.search_input.push_str(&one_line());
+        } else if self.comparing {
+            self.compare_input.push_str(one_line().trim());
+        } else if self.filtering {
+            self.filter.push_str(&one_line());
+            self.select(0);
         }
     }
 
@@ -1501,7 +1880,8 @@ impl App {
     /// Describe what the user is looking at, attached to each question.
     fn chat_context(&self) -> String {
         let allow = self.chat.cfg.as_ref().is_some_and(|c| c.read_secrets);
-        let hidden = |p: &str| !allow && tools::looks_secret(p);
+        let hidden =
+            |p: &str, old: Option<&str>| tools::is_hidden_from_ai(&self.root, p, old, allow);
         let mut s = String::from("\n\n[IDE context]\n");
         let list: Vec<String> = self
             .files
@@ -1518,7 +1898,7 @@ impl App {
         match self.view {
             View::Diff => {
                 let Some(f) = self.cur_diff() else { return s };
-                if hidden(&f.path) {
+                if hidden(&f.path, f.old_path.as_deref()) {
                     s.push_str(&format!(
                         "User is viewing {} (contents hidden: looks like a secret)\n",
                         f.path
@@ -1550,23 +1930,22 @@ impl App {
             }
             View::Files => {
                 if let Some(o) = &self.open {
-                    if hidden(&o.path) {
+                    if hidden(&o.path, None) {
                         s.push_str(&format!(
                             "User is reading {} (contents hidden: looks like a secret)\n",
                             o.path
                         ));
                         return s;
                     }
-                    let end = (self.scroll + self.view_h).min(o.lines.len());
+                    let end = (self.scroll + self.view_h).min(o.buf.lines.len());
                     s.push_str(&format!(
                         "User is reading {} lines {}-{}:\n",
                         o.path,
-                        self.scroll + 1,
+                        (self.scroll + 1).min(end.max(1)),
                         end
                     ));
-                    for (i, segs) in o.lines.iter().enumerate().take(end).skip(self.scroll) {
-                        let text: String = segs.iter().map(|(_, t)| t.as_str()).collect();
-                        s.push_str(&format!("{:>5}| {text}\n", i + 1));
+                    for (i, line) in o.buf.lines.iter().enumerate().take(end).skip(self.scroll) {
+                        s.push_str(&format!("{:>5}| {}\n", i + 1, git::clean(line)));
                     }
                 }
             }
@@ -1582,6 +1961,8 @@ impl App {
                 self.chat.items.clear();
                 self.chat.msgs.clear();
                 self.chat.refs.clear();
+                chat::clear_saved(&self.root);
+                self.msg = "chat cleared".into();
                 return;
             }
             "/review" => llm::REVIEW_PROMPT.to_string(),
@@ -1614,15 +1995,16 @@ impl App {
             return;
         }
         let mut msgs = self.chat.msgs.clone();
+        let repo = self
+            .root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let sys = llm::system_prompt(&repo, &self.branch, cfg.max_steps);
         if msgs.is_empty() {
-            let repo = self
-                .root
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            msgs.push(
-                json!({"role": "system", "content": llm::system_prompt(&repo, &self.branch, cfg.max_steps)}),
-            );
+            msgs.push(json!({"role": "system", "content": sys}));
+        } else if msgs[0].get("role").and_then(|r| r.as_str()) == Some("system") {
+            msgs[0]["content"] = json!(sys);
         }
         let budget = steps.min(cfg.max_steps).max(1);
         let ask = format!(
@@ -1688,6 +2070,7 @@ impl App {
                     self.chat.live = false;
                     self.chat.busy = false;
                     self.chat.rx = None;
+                    chat::save(&self.root, &self.chat);
                     self.finish_fix(true);
                 }
                 Ev::Err(e) => {
@@ -1695,6 +2078,7 @@ impl App {
                     self.chat.items.push(Item::Error(e));
                     self.chat.busy = false;
                     self.chat.rx = None;
+                    chat::save(&self.root, &self.chat);
                     self.finish_fix(false);
                 }
             }
@@ -1705,6 +2089,12 @@ impl App {
         let Some((path, line)) = self.chat.refs.get(n).cloned() else {
             return;
         };
+        if self.guard_dirty_switch(Some(&path)) {
+            return;
+        }
+        if !self.all.contains(&path) {
+            self.all = git::all_files(&self.root);
+        }
         self.filter.clear();
         self.view = View::Files;
         let Some(i) = self.visible_all().iter().position(|&i| self.all[i] == path) else {
@@ -1712,6 +2102,12 @@ impl App {
             return;
         };
         self.select(i);
+        let row = (line as usize).saturating_sub(1);
+        if let Some(o) = &mut self.open {
+            o.buf.row = row;
+            o.buf.col = 0;
+            o.buf.clamp_cursor();
+        }
         self.scroll = (line as usize).saturating_sub(4);
         self.focus = Focus::Content;
         self.clamp();

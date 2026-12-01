@@ -38,7 +38,7 @@ pub fn specs() -> Value {
         ),
         f(
             "git_diff",
-            "Show a unified diff. base: worktree (all changes vs HEAD, default), staged, unstaged, last_commit, branch (vs main/master merge-base). Untracked files are not included; read them with read_file.",
+            "Show a unified diff. base: worktree (all changes vs HEAD, default), staged, unstaged, last_commit, branch (vs main/master merge-base). Untracked files are included in worktree, unstaged and branch.",
             json!({"base":{"type":"string","enum":["worktree","staged","unstaged","last_commit","branch"]},"path":{"type":"string","description":"only this file"}}),
             json!([])
         ),
@@ -308,21 +308,124 @@ fn is_ignored(root: &Path, rel: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Batch `git check-ignore --no-index` in a single process for many repo-relative paths.
+fn ignored_set<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> std::collections::HashSet<String> {
+    use std::io::Write;
+    let mut input = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for p in paths {
+        if !p.is_empty() && seen.insert(p) {
+            input.extend_from_slice(p.as_bytes());
+            input.push(0);
+        }
+    }
+    if input.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    let Ok(mut child) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "--no-index", "-z", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return std::collections::HashSet::new();
+    };
+    let mut stdin = child.stdin.take();
+    let out = std::thread::scope(|s| {
+        s.spawn(move || {
+            if let Some(mut w) = stdin.take() {
+                let _ = w.write_all(&input);
+            }
+        });
+        child.wait_with_output()
+    });
+    let Ok(out) = out else {
+        return std::collections::HashSet::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when `path` (or optional `old_path` on renames) must be withheld from the AI.
+pub fn is_hidden_from_ai(
+    root: &Path,
+    path: &str,
+    old_path: Option<&str>,
+    allow_secrets: bool,
+) -> bool {
+    if allow_secrets {
+        return false;
+    }
+    let norm = norm_rel_path(path);
+    looks_secret(&norm)
+        || old_path.is_some_and(|o| looks_secret(&norm_rel_path(o)))
+        || is_ignored(root, &norm)
+}
+
+fn norm_rel_path(p: &str) -> String {
+    let s = p.replace('\\', "/");
+    s.trim_start_matches("./").to_string()
+}
+
 const HIDDEN: &str = "is ignored by git or looks like a secret, so ezcode does not send it to the AI \
 (the user can allow it with ai_read_secrets = true)";
 
-/// Replace the diff of every secret-looking file with one line saying it is hidden.
-fn redact_diff(raw: &str) -> String {
+/// Replace the diff of every secret-looking or gitignored file with one line saying it is hidden.
+fn redact_diff(root: Option<&Path>, raw: &str) -> String {
+    let ignored = match root {
+        Some(r) => {
+            let mut candidates: Vec<&str> = Vec::new();
+            for line in raw.lines() {
+                if let Some(rest) = line.strip_prefix("diff --git ") {
+                    let (old, new) = git::parse_diff_git_header(rest.trim_end());
+                    candidates.push(old);
+                    candidates.push(new);
+                } else if let Some(rest) = line
+                    .strip_prefix("diff --cc ")
+                    .or_else(|| line.strip_prefix("diff --combined "))
+                {
+                    candidates.push(rest.trim_end());
+                }
+            }
+            ignored_set(r, candidates)
+        }
+        None => std::collections::HashSet::new(),
+    };
+    let bad = |p: &str| looks_secret(p) || ignored.contains(p);
     let mut out = String::new();
     let mut hide = false;
     for line in raw.split_inclusive('\n') {
+        if line.starts_with("commit ") && line[7..].trim().bytes().all(|b| b.is_ascii_hexdigit()) {
+            hide = false;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             // check both sides: a rename such as `a/key.pem b/notes.txt` must stay hidden
-            let both = rest.trim_end();
-            let (old, new) = both.rsplit_once(" b/").unwrap_or((both, both));
-            hide = looks_secret(old.trim_start_matches("a/")) || looks_secret(new);
+            let trimmed = rest.trim_end();
+            let (old, new) = git::parse_diff_git_header(trimmed);
+            hide = bad(old) || bad(new);
             if hide {
-                out.push_str(&format!("diff --git {}: {HIDDEN}\n", rest.trim_end()));
+                out.push_str(&format!("diff --git {trimmed}: {HIDDEN}\n"));
+                continue;
+            }
+        }
+        if let Some(rest) = line
+            .strip_prefix("diff --cc ")
+            .or_else(|| line.strip_prefix("diff --combined "))
+        {
+            let trimmed = rest.trim_end();
+            hide = bad(trimmed);
+            if hide {
+                out.push_str(&format!("diff --cc {trimmed}: {HIDDEN}\n"));
+                continue;
             }
         }
         if !hide {
@@ -330,11 +433,6 @@ fn redact_diff(raw: &str) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-pub fn run(root: &Path, name: &str, args_json: &Value, default_base: &Base) -> String {
-    run_with(root, name, args_json, default_base, false)
 }
 
 /// Run one AI tool. Unless `allow_secrets`, gitignored and secret-looking files are
@@ -426,7 +524,19 @@ pub fn run_with(
             }
             "search" => {
                 let pat = s("pattern").ok_or("missing pattern")?;
-                let mut gargs = vec!["grep", "-n", "-I", "--no-color", "-E", "--max-count", "20"];
+                if pat.is_empty() {
+                    return Err("empty pattern".into());
+                }
+                let mut gargs = vec![
+                    "grep",
+                    "-z",
+                    "-n",
+                    "-I",
+                    "--no-color",
+                    "-E",
+                    "--max-count",
+                    "20",
+                ];
                 if args_get_bool(args_json, "ignore_case") {
                     gargs.push("-i");
                 }
@@ -437,14 +547,29 @@ pub fn run_with(
                     gargs.extend(["--", &p]);
                 }
                 let out = run_git(root, &gargs);
-                let keep = |l: &&str| {
-                    allow_secrets || l.split_once(':').is_none_or(|(p, _)| !looks_secret(p))
+                let parsed: Vec<(&str, &str, &str)> = out
+                    .lines()
+                    .filter_map(|raw_line| {
+                        let mut parts = raw_line.splitn(3, '\0');
+                        Some((parts.next()?, parts.next()?, parts.next()?))
+                    })
+                    .collect();
+                let ignored = if allow_secrets {
+                    std::collections::HashSet::new()
+                } else {
+                    ignored_set(root, parsed.iter().map(|(f, _, _)| *f))
                 };
-                let hits: Vec<&str> = out.lines().filter(keep).collect();
+                let hits: Vec<String> = parsed
+                    .into_iter()
+                    .filter(|(file, _, _)| {
+                        allow_secrets || (!looks_secret(file) && !ignored.contains(*file))
+                    })
+                    .map(|(file, lno, body)| format!("{file}:{lno}:{body}"))
+                    .collect();
                 let mut shown = hits
                     .iter()
                     .take(120)
-                    .copied()
+                    .cloned()
                     .collect::<Vec<_>>()
                     .join("\n");
                 if hits.len() > 120 {
@@ -464,7 +589,18 @@ pub fn run_with(
                     Some("worktree") => Base::Worktree,
                     _ => default_base.clone(),
                 };
-                let raw = git::raw_diff(root, &base);
+                let mut raw = git::raw_diff(root, &base);
+                if base.has_untracked() {
+                    let want = s("path").map(|p| norm_rel_path(&p));
+                    for up in git::untracked(root) {
+                        if want.as_deref().is_some_and(|w| w != up) {
+                            continue;
+                        }
+                        if let Some(sec) = untracked_diff_section(root, &up) {
+                            raw.push_str(&sec);
+                        }
+                    }
+                }
                 let out = match s("path") {
                     Some(p) => filter_diff(&raw, &p),
                     None => raw,
@@ -472,15 +608,19 @@ pub fn run_with(
                 Ok(if allow_secrets {
                     out
                 } else {
-                    redact_diff(&out)
+                    redact_diff(Some(root), &out)
                 })
             }
             "git_log" => {
                 let count = n("n").unwrap_or(15).min(50).to_string();
                 let mut a = vec!["log", "--oneline", "--decorate", "-n", &count];
-                let p = s("path");
-                if let Some(p) = &p {
-                    a.extend(["--", p]);
+                let norm;
+                if let Some(p) = s("path") {
+                    norm = norm_rel_path(&p);
+                    if !allow_secrets && (looks_secret(&norm) || is_ignored(root, &norm)) {
+                        return Err(format!("{norm} {HIDDEN}"));
+                    }
+                    a.extend(["--", &norm]);
                 }
                 Ok(run_git(root, &a))
             }
@@ -490,15 +630,19 @@ pub fn run_with(
                     return Err("invalid rev".into());
                 }
                 let mut a = vec!["show", "--stat", "--patch", &rev];
-                let p = s("path");
-                if let Some(p) = &p {
-                    a.extend(["--", p]);
+                let norm;
+                if let Some(p) = s("path") {
+                    norm = norm_rel_path(&p);
+                    if !allow_secrets && (looks_secret(&norm) || is_ignored(root, &norm)) {
+                        return Err(format!("{norm} {HIDDEN}"));
+                    }
+                    a.extend(["--", &norm]);
                 }
                 let out = run_git(root, &a);
                 Ok(if allow_secrets {
                     out
                 } else {
-                    redact_diff(&out)
+                    redact_diff(Some(root), &out)
                 })
             }
             _ => Err(format!("unknown tool {name}")),
@@ -511,20 +655,46 @@ fn args_get_bool(a: &Value, k: &str) -> bool {
     a.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn filter_diff(raw: &str, path: &str) -> String {
-    let path = path.trim_start_matches("./");
-    let mut out = String::new();
-    let mut keep = false;
-    for line in raw.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            keep = line.trim_end().ends_with(&format!(" b/{path}"));
+fn untracked_diff_section(root: &Path, rel_path: &str) -> Option<String> {
+    let full = root.join(rel_path);
+    let meta = std::fs::metadata(&full).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut s = format!("diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n");
+    if meta.len() > 1_000_000 {
+        s.push_str(&format!("Binary files /dev/null and b/{rel_path} differ\n"));
+        return Some(s);
+    }
+    let bytes = std::fs::read(&full).ok()?;
+    if bytes.contains(&0) {
+        s.push_str(&format!("Binary files /dev/null and b/{rel_path} differ\n"));
+        return Some(s);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    s.push_str(&format!("--- /dev/null\n+++ b/{rel_path}\n"));
+    if !lines.is_empty() {
+        s.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+        for l in lines {
+            s.push('+');
+            s.push_str(l.trim_end_matches('\r'));
+            s.push('\n');
         }
-        if keep {
-            out.push_str(line);
+    }
+    Some(s)
+}
+
+fn filter_diff(raw: &str, path: &str) -> String {
+    let want = norm_rel_path(path);
+    let mut out = String::new();
+    for sec in git::diff_sections(raw) {
+        if sec.new_path == want || sec.old_path == want {
+            out.push_str(sec.raw);
         }
     }
     if out.is_empty() {
-        format!("no diff for {path} in this base")
+        format!("no diff for {want} in this base")
     } else {
         out
     }
@@ -537,25 +707,28 @@ mod tests {
     #[test]
     fn read_file_is_confined_to_repo() {
         let root = std::env::current_dir().unwrap();
-        let ok = run(
+        let ok = run_with(
             &root,
             "read_file",
             &json!({"path": "Cargo.toml", "end": 2}),
             &Base::Worktree,
+            false,
         );
         assert!(ok.contains("[package]"), "{ok}");
-        let bad = run(
+        let bad = run_with(
             &root,
             "read_file",
             &json!({"path": "../../etc/passwd"}),
             &Base::Worktree,
+            false,
         );
         assert!(bad.starts_with("error"), "{bad}");
-        let bad = run(
+        let bad = run_with(
             &root,
             "git_show",
             &json!({"rev": "--output=x"}),
             &Base::Worktree,
+            false,
         );
         assert!(bad.starts_with("error"), "{bad}");
     }
@@ -570,16 +743,17 @@ mod tests {
     #[test]
     fn search_path_is_confined_and_unknown_tools_error() {
         let root = std::env::current_dir().unwrap();
-        let bad = run(
+        let bad = run_with(
             &root,
             "search",
             &json!({"pattern": "x", "path": ".."}),
             &Base::Worktree,
+            false,
         );
         assert!(bad.starts_with("error"), "{bad}");
-        let bad = run(&root, "rm_rf", &json!({}), &Base::Worktree);
+        let bad = run_with(&root, "rm_rf", &json!({}), &Base::Worktree, false);
         assert!(bad.starts_with("error: unknown tool"), "{bad}");
-        let missing = run(&root, "read_file", &json!({}), &Base::Worktree);
+        let missing = run_with(&root, "read_file", &json!({}), &Base::Worktree, false);
         assert_eq!(missing, "error: missing path");
     }
 
@@ -680,8 +854,16 @@ mod tests {
     #[test]
     fn renamed_secrets_stay_hidden_and_search_says_when_cut() {
         let raw = "diff --git a/certs/server.pem b/notes.txt\nsimilarity index 90%\nrename from certs/server.pem\nrename to notes.txt\n@@ -1 +1 @@\n-KEY1\n+KEY2\ndiff --git a/a.rs b/a.rs\n+ok\n";
-        let out = redact_diff(raw);
+        let out = redact_diff(None, raw);
         assert!(!out.contains("KEY") && out.contains("+ok"), "{out}");
+
+        // merge commits (`diff --cc`) and multi-commit `git show` reset cleanly across commits
+        let multi = "commit 0123456789abcdef\nAuthor: a\n\ndiff --cc .env\n--- a/.env\n+++ b/.env\n+SECRET_MERGE\ncommit fedcba9876543210\nAuthor: b\n\ndiff --git a/src/lib.rs b/src/lib.rs\n+visible\n";
+        let out = redact_diff(None, multi);
+        assert!(
+            !out.contains("SECRET_MERGE") && out.contains("Author: b") && out.contains("+visible"),
+            "{out}"
+        );
 
         let d = std::env::temp_dir().join(format!("ezcode-cut-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -740,21 +922,23 @@ mod tests {
     #[test]
     fn outline_tool_and_read_ranges() {
         let root = std::env::current_dir().unwrap();
-        let o = run(
+        let o = run_with(
             &root,
             "outline",
             &json!({"path": "src/tools.rs"}),
             &Base::Worktree,
+            false,
         );
         assert!(
             o.contains("pub fn outline(") && o.contains("fn open_text("),
             "{o}"
         );
-        let r = run(
+        let r = run_with(
             &root,
             "read_file",
             &json!({"path": "Cargo.toml", "ranges": [[1, 2], [5, 5]]}),
             &Base::Worktree,
+            false,
         );
         assert!(
             r.contains("--- lines 1-2") && r.contains("--- lines 5-5"),
@@ -764,7 +948,73 @@ mod tests {
             r.contains("    1| [package]") && !r.contains("    3| "),
             "{r}"
         );
-        let bad = run(&root, "outline", &json!({"path": "../x"}), &Base::Worktree);
+        let bad = run_with(
+            &root,
+            "outline",
+            &json!({"path": "../x"}),
+            &Base::Worktree,
+            false,
+        );
         assert!(bad.starts_with("error"), "{bad}");
+    }
+
+    #[test]
+    fn git_diff_includes_untracked_files_and_redacts_untracked_secrets() {
+        let d = std::env::temp_dir().join(format!("ezcode-tools-untracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let git_ok = |args: &[&str]| {
+            let s = Command::new("git")
+                .arg("-C")
+                .arg(&d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(s.status.success(), "{args:?}");
+        };
+        git_ok(&["init", "-q"]);
+        std::fs::write(d.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(d.join("tracked.rs"), "fn a() {}\n").unwrap();
+        git_ok(&["add", ".gitignore", "tracked.rs"]);
+        git_ok(&["commit", "-qm", "init"]);
+
+        std::fs::write(d.join("agent_new.rs"), "pub fn new_api() {\n    42\n}\n").unwrap();
+        std::fs::write(d.join(".env"), "API_SECRET=hunter2\n").unwrap();
+        std::fs::write(d.join("ignored.log"), "noise\n").unwrap();
+
+        let out = run_with(&d, "git_diff", &json!({}), &Base::Worktree, false);
+        assert!(
+            out.contains("diff --git a/agent_new.rs b/agent_new.rs")
+                && out.contains("@@ -0,0 +1,3 @@")
+                && out.contains("+pub fn new_api() {"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("hunter2")
+                && out.contains("a/.env b/.env: is ignored by git or looks like a secret"),
+            "{out}"
+        );
+        assert!(!out.contains("ignored.log"), "{out}");
+
+        let only_new = run_with(
+            &d,
+            "git_diff",
+            &json!({"path": "agent_new.rs"}),
+            &Base::Unstaged,
+            false,
+        );
+        assert!(only_new.contains("+    42"), "{only_new}");
+
+        let staged = run_with(
+            &d,
+            "git_diff",
+            &json!({"base": "staged"}),
+            &Base::Worktree,
+            false,
+        );
+        assert!(!staged.contains("agent_new.rs"), "{staged}");
+
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

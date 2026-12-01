@@ -1,4 +1,5 @@
-use crate::llm::{Config, Ev};
+use crate::config::AiConfig;
+use crate::llm::Ev;
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -31,7 +32,7 @@ pub struct Chat {
     pub scroll: usize,
     /// `path:line` references from the latest answer, jumpable with 1-9
     pub refs: Vec<(String, u32)>,
-    pub cfg: Option<Config>,
+    pub cfg: Option<AiConfig>,
     pub started: Instant,
     pub rect: ratatui::layout::Rect,
     /// screen row of the input line, and of each visible `[n] path:line` ref (for clicks)
@@ -40,7 +41,7 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub fn new(cfg: Option<Config>) -> Self {
+    pub fn new(cfg: Option<AiConfig>) -> Self {
         Chat {
             open: false,
             typing: false,
@@ -61,6 +62,91 @@ impl Chat {
             ref_rows: vec![],
         }
     }
+
+    /// Restore saved chat history from `.git/ezcode-chat.json`, if present.
+    pub fn load(root: &std::path::Path, cfg: Option<AiConfig>) -> Self {
+        let mut c = Self::new(cfg);
+        let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") else {
+            return c;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return c;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            return c;
+        };
+        if let Some(arr) = v.get("items").and_then(Value::as_array) {
+            for entry in arr {
+                let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+                let Some(text) = entry.get("text").and_then(Value::as_str) else {
+                    continue;
+                };
+                match kind {
+                    "user" => c.items.push(Item::User(text.to_string())),
+                    "assistant" => c.items.push(Item::Assistant(text.to_string())),
+                    "error" => c.items.push(Item::Error(text.to_string())),
+                    _ => {}
+                }
+            }
+        }
+        if let Some(arr) = v.get("msgs").and_then(Value::as_array) {
+            c.msgs = arr.clone();
+        }
+        if let Some(arr) = v.get("refs").and_then(Value::as_array) {
+            for entry in arr.iter().take(9) {
+                if let (Some(p), Some(l)) = (
+                    entry.get(0).and_then(Value::as_str),
+                    entry.get(1).and_then(Value::as_u64),
+                ) && let Ok(line) = u32::try_from(l)
+                {
+                    c.refs.push((p.to_string(), line));
+                }
+            }
+        }
+        c
+    }
+}
+
+/// Persist the chat transcript and compacted message context inside `.git/ezcode-chat.json`.
+pub fn save(root: &std::path::Path, chat: &Chat) {
+    let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") else {
+        return;
+    };
+    let saved_items: Vec<Value> = chat
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::User(t) => Some(serde_json::json!({"kind": "user", "text": t})),
+            Item::Assistant(t) => Some(serde_json::json!({"kind": "assistant", "text": t})),
+            Item::Error(t) => Some(serde_json::json!({"kind": "error", "text": t})),
+            Item::Tool(_) | Item::Info(_) => None,
+        })
+        .collect();
+    // keep the latest 80 visible items so the file stays bounded
+    let start = saved_items.len().saturating_sub(80);
+    let items: Vec<Value> = saved_items[start..].to_vec();
+    let mut msgs = chat.msgs.clone();
+    crate::llm::compact(&mut msgs);
+    let refs: Vec<Value> = chat
+        .refs
+        .iter()
+        .map(|(p, l)| serde_json::json!([p, l]))
+        .collect();
+    let doc = serde_json::json!({
+        "items": items,
+        "msgs": msgs,
+        "refs": refs,
+    });
+    if let Ok(text) = serde_json::to_string(&doc) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Remove `.git/ezcode-chat.json` (used by `/clear`).
+pub fn clear_saved(root: &std::path::Path) {
+    if let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Find `path:line` / `path:line-line` tokens that name real repo files.
@@ -73,9 +159,14 @@ pub fn extract_refs(text: &str, files: &[String]) -> Vec<(String, u32)> {
         let Some((p, l)) = tok.rsplit_once(':') else {
             continue;
         };
-        let line = l.split('-').next().and_then(|n| n.parse::<u32>().ok());
+        let line = l
+            .split('-')
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .filter(|&n| n > 0);
         let Some(line) = line else { continue };
-        let p = p.trim_start_matches("./");
+        let norm = p.replace('\\', "/");
+        let p = norm.trim_start_matches("./");
         if files.iter().any(|f| f == p) && !out.iter().any(|(q, n)| q == p && *n == line) {
             out.push((p.to_string(), line));
         }
@@ -86,29 +177,33 @@ pub fn extract_refs(text: &str, files: &[String]) -> Vec<(String, u32)> {
     out
 }
 
-/// Word-wrap to `width` chars; over-long words are hard-split.
+/// Word-wrap to `width` display cells; over-long words are hard-split.
 pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let width = width.max(8);
+    let disp_w = |s: &str| -> usize { s.chars().map(crate::editor::char_display_width).sum() };
     let mut out = vec![];
     for line in text.lines() {
         let mut cur = String::new();
-        let mut n = 0;
+        let mut n = 0usize;
         let indent: String = line.chars().take_while(|c| *c == ' ').collect();
+        let indent_w = indent.len().min(width.saturating_sub(4));
+        let indent = &indent[..indent_w];
         for word in line.split(' ').filter(|w| !w.is_empty()) {
-            let wl = word.chars().count();
+            let wl = disp_w(word);
             if n > 0 && n + 1 + wl > width {
                 out.push(std::mem::take(&mut cur));
-                cur = indent.clone();
-                n = indent.len();
+                cur = indent.to_string();
+                n = indent_w;
             }
             if wl > width {
                 for ch in word.chars() {
-                    if n >= width {
+                    let cw = crate::editor::char_display_width(ch);
+                    if n > 0 && n + cw > width {
                         out.push(std::mem::take(&mut cur));
                         n = 0;
                     }
                     cur.push(ch);
-                    n += 1;
+                    n += cw;
                 }
                 continue;
             }
@@ -116,8 +211,8 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
                 cur.push(' ');
                 n += 1;
             } else if cur.is_empty() {
-                cur.push_str(&indent);
-                n = indent.len();
+                cur.push_str(indent);
+                n = indent_w;
             }
             cur.push_str(word);
             n += wl;
@@ -126,6 +221,31 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     if out.is_empty() {
         out.push(String::new());
+    }
+    out
+}
+
+/// Wrap a fenced code-block line to `width` display cells without collapsing spaces.
+pub fn wrap_code(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let cleaned = crate::git::clean(line);
+    if cleaned.is_empty() {
+        return vec![String::new()];
+    }
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut col = 0usize;
+    for ch in cleaned.chars() {
+        let cw = crate::editor::char_display_width(ch);
+        if col > 0 && col + cw > width {
+            out.push(std::mem::take(&mut cur));
+            col = 0;
+        }
+        cur.push(ch);
+        col += cw;
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur);
     }
     out
 }
@@ -149,6 +269,17 @@ mod tests {
     }
 
     #[test]
+    fn wrap_code_preserves_indentation_and_internal_spaces() {
+        assert_eq!(wrap_code("    let x   = 1;", 40), vec!["    let x   = 1;"]);
+        assert_eq!(wrap_code("\ta  b", 40), vec!["    a  b"]);
+        assert_eq!(wrap_code("", 40), vec![""]);
+        assert_eq!(
+            wrap_code("    abcd    efgh", 8),
+            vec!["    abcd", "    efgh"]
+        );
+    }
+
+    #[test]
     fn refs_dedupe_strip_dot_slash_and_cap_at_nine() {
         let files = vec!["a.rs".to_string()];
         let r = extract_refs("./a.rs:1 a.rs:1 (a.rs:2)", &files);
@@ -165,5 +296,8 @@ mod tests {
         assert!(w.contains(&String::new()));
         assert_eq!(w.last().unwrap(), "z");
         assert_eq!(wrap("", 20), vec![String::new()]);
+        // wide CJK characters wrap by display width (2 cells each), never exceeding width
+        let cjk = wrap("你好世界你好世界", 8);
+        assert_eq!(cjk, vec!["你好世界", "你好世界"]);
     }
 }
