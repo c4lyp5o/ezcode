@@ -7,13 +7,14 @@ impl App {
         let Some(what) = fmt::repo_program(&self.root, path, &self.cfg) else {
             return Gate::Run;
         };
+        let sig = self.cfg.repo_sig;
         let saved = self
             .trust_path
             .as_ref()
-            .is_some_and(|f| config::is_trusted(f, &self.root, self.cfg.repo_sig));
-        if self.trust_session || saved {
+            .is_some_and(|f| config::is_trusted(f, &self.root, sig));
+        if self.trust_session == Some(sig) || saved {
             Gate::Run
-        } else if self.trust_skip {
+        } else if self.trust_skip == Some(sig) {
             Gate::Skip
         } else {
             Gate::Ask(what)
@@ -24,14 +25,16 @@ impl App {
         let Some((_, then_save)) = self.trust_ask.clone() else {
             return;
         };
+        let sig = self.cfg.repo_sig;
         match k.code {
             KeyCode::Char('y') => {
                 self.trust_ask = None;
-                self.trust_session = true;
+                self.trust_session = Some(sig);
+                self.trust_skip = None;
                 let saved = self
                     .trust_path
                     .as_ref()
-                    .map(|f| config::trust(f, &self.root, self.cfg.repo_sig));
+                    .map(|f| config::trust(f, &self.root, sig));
                 if then_save {
                     self.save_open()
                 } else {
@@ -43,7 +46,7 @@ impl App {
             }
             KeyCode::Char('n') | KeyCode::Esc => {
                 self.trust_ask = None;
-                self.trust_skip = true;
+                self.trust_skip = Some(sig);
                 if then_save {
                     self.save_open();
                 } else {

@@ -12,15 +12,17 @@ It is one program with nothing else to install, for Windows, Linux and macOS.
 ## What it does
 
 - **Opens on the changes.** Every change since your last commit, staged or not, and new
-  files too. `s` shows old and new side by side.
+  files too. `s` shows old and new side by side, `w` hides whitespace-only changes, and
+  `z` folds a hunk (`Z` folds all in the file).
 - **Keep or throw away each change.** `y` stages a block of changed lines, `x` throws it
   away. `V` lets you pick single lines. Line endings stay exactly as they were.
 - **Commits without leaving.** `C` commits what you staged. `Tab` asks the AI to draft the
   message from the staged changes, and you edit it first.
 - **Remembers what you reviewed.** `v` marks a file reviewed. The mark stays after you
   quit, and clears if the file changes again.
-- **Compares branches.** `c` shows what changed since another branch, tag or commit, like
-  a pull request. No checkout needed.
+- **Compares branches and commits.** `c` shows what changed since another branch, tag or
+  commit, like a pull request. `H` opens recent commits so you can inspect one or compare
+  two without a checkout.
 - **Notes for your agent.** `m` leaves a note on a line. `M` copies all notes as one
   prompt to paste into your coding agent.
 - **An AI that proposes, not writes.** Connect a model and it can review the changes,
@@ -100,10 +102,14 @@ the top of the screen is the one keys act on. ezcode marks it with a bar on the 
 
 1. Start ezcode in the repository the agent worked in.
 2. Read the changes. `n` and `p` jump to the next and previous hunk. `]` and `[` jump to
-   the next and previous file. `S` searches the file you are reading.
-3. Keep or throw away each hunk. `y` stages it. `x` throws it away: press it twice,
-   because this cannot be undone. To keep only part of a hunk, press `V`, pick lines with
-   `j` / `k` and `Space`, then press `y` or `x`.
+   the next and previous file, and `}` and `{` jump straight to the next and previous
+   unreviewed file. `S` searches across changed files (`n` and `N` step through matches).
+   `z` folds a hunk (`Z` folds all in the file), and `w` hides whitespace-only changes.
+3. Keep or throw away changes. `y` stages the hunk (`Y` stages the whole file, or unstages
+   it in the staged view). `x` throws the hunk away (`X` throws the whole file's changes
+   away): press either twice, because this cannot be undone. To keep only part of a hunk,
+   press `V`, pick lines with `j` / `k` and `Space`, then press `y` or `x`. If `w` is
+   hiding whitespace, press `w` first so you see every change you stage or discard.
 4. Press `v` when a file is done. ezcode marks it reviewed and moves to the next file you
    have not reviewed.
 5. Press `m` where you want something changed, and type a note. Notes follow their code
@@ -128,8 +134,8 @@ cycle through these:
 | last commit | What your last commit changed |
 | branch vs main | Everything since your branch left `origin/main`, `origin/master`, `main` or `master`, the first one found |
 
-`y` and `x` work in the first and the unstaged view. `u` unstages a hunk in the staged
-view.
+`y`, `Y`, `x` and `X` work in the first and the unstaged view. `u` and `Y` unstage in the
+staged view.
 
 To compare against anything else, press `c` and type a branch, tag or commit. `Tab`
 completes the name.
@@ -137,6 +143,10 @@ completes the name.
 - `main` shows `main...HEAD`: what your branch added since it left `main`, as a pull
   request would.
 - `A..B` or `A...B` compares two refs, without a checkout.
+
+Press `H` to pick from recent commits instead of typing a hash. `Enter` inspects one
+commit, `Space` marks a base commit so `Enter` on another compares the two, and `c`
+compares everything since that commit.
 
 `b` brings back the views above. You cannot stage or throw away changes in a compare.
 
@@ -235,7 +245,7 @@ proposes open the same way.
 ezcode reads settings in this order. The first one that is set wins:
 
 1. Environment variables.
-2. `.ezcode` or `.ezcode.conf` in the repository's top folder, for one repository.
+2. `.ezcode` or `.ezcode.conf` in the repository's top folder, for one repository (`model`, `model_fast` and `ai_max_steps` only).
 3. The global config file from step 1.
 
 | Setting | Environment variable | Default |
@@ -253,8 +263,8 @@ To try a model once without a file:
 EZCODE_MODEL=gpt-4o-mini EZCODE_API_KEY=sk-your-key ezcode
 ```
 
-If you commit a repository's `.ezcode`, everyone who clones it can read it. Keep keys in
-the global file or an environment variable.
+A repository's `.ezcode` cannot set `base_url`, `api_key` or `ai_read_secrets`, so cloning a
+repository cannot redirect your key or expose ignored files.
 
 ### How it works
 
@@ -346,6 +356,7 @@ change. Delete a file to reset it.
 |---|---|
 | `.git/ezcode-viewed` | Which files you marked reviewed |
 | `.git/ezcode-notes.json` | Your notes, and the AI's |
+| `.git/ezcode-chat.json` | Your AI chat history for this repository (`/clear` resets it) |
 | `.git/ezcode-review.md` | The notes you last copied with `M` |
 
 The list of repositories you trusted to run a formatter is `trusted-repos`, next to your

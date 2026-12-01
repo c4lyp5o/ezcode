@@ -64,10 +64,17 @@ pub fn parse_ai(text: &str) -> Vec<(String, u32, String)> {
         .filter_map(|l| {
             let rest = l.trim().strip_prefix("@@@ NOTE ")?;
             let (loc, msg) = rest.split_once(char::is_whitespace)?;
-            let (path, line) = loc.trim_matches('`').rsplit_once(':')?;
-            let path = path.trim_start_matches("./");
+            let loc = loc.trim_matches('`').trim_end_matches([':', ',', ';']);
+            let (path, line) = loc.rsplit_once(':')?;
+            let norm = path.replace('\\', "/");
+            let path = norm.trim_start_matches("./");
             let msg = msg.trim().trim_start_matches(['-', '—', ':']).trim();
-            let line = line.parse::<u32>().ok().filter(|n| *n > 0)?;
+            let line = line
+                .split('-')
+                .next()?
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)?;
             (!path.is_empty() && !msg.is_empty()).then(|| (path.to_string(), line, msg.to_string()))
         })
         .collect()
@@ -165,12 +172,13 @@ mod tests {
 
     #[test]
     fn parses_ai_note_lines() {
-        let t = "Found two issues.\n@@@ NOTE `src/a.rs:12` — unwrap can panic\n  @@@ NOTE ./b.rs:3 off by one\n@@@ NOTE c.rs:0 bad line\n@@@ NOTE d.rs:x nope\n@@@ NOTE e.rs:4\n";
+        let t = "Found two issues.\n@@@ NOTE `src/a.rs:12` — unwrap can panic\n  @@@ NOTE ./b.rs:3 off by one\n@@@ NOTE src\\win.rs:7-9: range and backslash\n@@@ NOTE c.rs:0 bad line\n@@@ NOTE d.rs:x nope\n@@@ NOTE e.rs:4\n";
         assert_eq!(
             parse_ai(t),
             vec![
                 ("src/a.rs".into(), 12, "unwrap can panic".into()),
                 ("b.rs".into(), 3, "off by one".into()),
+                ("src/win.rs".into(), 7, "range and backslash".into()),
             ]
         );
     }

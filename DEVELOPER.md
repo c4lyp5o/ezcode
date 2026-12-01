@@ -57,11 +57,11 @@ change a prompt or a tool, and compare.
 |---|---|
 | `src/main.rs` | Command-line flags (`-h`, `-V`), terminal setup, event loop |
 | `src/app.rs` | App state, keys and mouse, auto-refresh, editor, chat |
-| `src/app/hunks.rs` | Hunk and line actions: stage, unstage, discard; the hunk keys act on |
+| `src/app/hunks.rs` | Hunk and line actions: stage, unstage, discard, fold (`z` / `Z`) |
 | `src/app/review.rs` | Notes, the AI fix flow, applied AI edits and `U` undo |
 | `src/app/commit.rs` | Commit box and AI-drafted message |
-| `src/app/search.rs` | Search in the diff or file |
-| `src/app/compare.rs` | Compare against a ref, with completion |
+| `src/app/search.rs` | Search across changed files or in the open file |
+| `src/app/compare.rs` | Compare against a ref (with completion) and `H` commit log picker |
 | `src/app/trust.rs` | Asking before a repository's formatter runs |
 | `src/ui.rs` | Layout and drawing for every pane and popup |
 | `src/ui/tests.rs` | Screen tests on temporary repositories, with a fake AI server |
@@ -71,7 +71,7 @@ change a prompt or a tool, and compare.
 | `src/editor.rs` | Text buffer: CRLF/LF kept, undo/redo, auto-indent |
 | `src/fmt.rs` | Picks a formatter and runs it on the buffer |
 | `src/config.rs` | Reads the global and repository config files and environment variables |
-| `src/chat.rs` | Chat state, `path:line` links, word wrap |
+| `src/chat.rs` | Chat state, `.git/ezcode-chat.json` persistence, `path:line` links, word wrap |
 | `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |
 | `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` parser, apply-once that keeps CRLF |
 | `src/eval.rs` | Live eval of the AI review (ignored by default) |

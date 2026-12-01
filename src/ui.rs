@@ -23,9 +23,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     ])
     .areas(f.area());
     draw_header(f, app, head);
-    let lw = (f.area().width / 4).clamp(26, 48);
+    let total_w = f.area().width;
+    let lw = (total_w / 4)
+        .clamp(18, 48)
+        .min(total_w.saturating_sub(14) / 2);
     if app.chat.open {
-        let cw = (f.area().width * 2 / 5).clamp(36, 80);
+        let cw = (total_w * 2 / 5)
+            .clamp(28, 80)
+            .min(total_w.saturating_sub(lw + 12));
         let [list, content, chat] = Layout::horizontal([
             Constraint::Length(lw),
             Constraint::Min(10),
@@ -50,13 +55,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         app.popup_rect = draw_proposal(f, app, p);
     } else if app.notes_open {
         app.popup_rect = draw_notes(f, app, p);
+    } else if app.commits_open {
+        app.popup_rect = draw_commits(f, app, p);
     }
     if app.help {
         draw_help(f, &mut app.help_scroll, p);
     }
     if let Some(d) = app.drag {
-        // keep the plain screen to copy from, then mark the selection
-        app.screen = Some(f.buffer_mut().clone());
+        if d.active {
+            // keep the plain screen while dragging so mouse-up can copy from it
+            app.screen = Some(f.buffer_mut().clone());
+        }
         if d.from != d.to {
             let sel = Style::new().bg(p.accent).fg(p.bg);
             for (r, c0, c1) in d.rows() {
@@ -116,6 +125,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             Style::new().fg(p.accent),
         ),
         Span::styled(
+            if app.ignore_ws { " [-w]" } else { "" },
+            Style::new().fg(p.warn),
+        ),
+        Span::styled(
             format!("  {} files ", app.files.len()),
             Style::new().fg(p.dim),
         ),
@@ -169,30 +182,51 @@ fn key_hints<'a>(pairs: &[(&'a str, &'a str)], pinned: usize, width: u16, p: &Pa
     Line::from(out)
 }
 
+fn disp_width(s: &str) -> usize {
+    s.chars().map(crate::editor::char_display_width).sum()
+}
+
+/// Keep the trailing suffix of `s` that fits within `max_cols` display cells.
+fn tail_fit(s: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let mut cols = 0usize;
+    let mut start = s.len();
+    for (idx, ch) in s.char_indices().rev() {
+        let cw = crate::editor::char_display_width(ch);
+        if cols + cw > max_cols {
+            break;
+        }
+        cols += cw;
+        start = idx;
+    }
+    s[start..].to_string()
+}
+
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let p = app.palette();
+    let aw = area.width as usize;
     let line = if let Some(n) = &app.noting {
+        let prefix = format!(" note {}:{} ", n.path, n.line);
+        let hint = "   Enter saves · empty removes · Esc";
+        let cap = aw
+            .saturating_sub(disp_width(&prefix) + 1 + disp_width(hint))
+            .max(8);
         Line::from(vec![
-            Span::styled(
-                format!(" note {}:{} ", n.path, n.line),
-                Style::new().fg(p.accent).bold(),
-            ),
-            Span::styled(app.note_input.clone(), Style::new().fg(p.ink)),
+            Span::styled(prefix, Style::new().fg(p.accent).bold()),
+            Span::styled(tail_fit(&app.note_input, cap), Style::new().fg(p.ink)),
             Span::styled("█", Style::new().fg(p.accent)),
-            Span::styled(
-                "   Enter saves · empty removes · Esc",
-                Style::new().fg(p.dim),
-            ),
+            Span::styled(hint, Style::new().fg(p.dim)),
         ])
     } else if app.searching {
+        let hint = "   in this file · Enter finds · Esc";
+        let cap = aw.saturating_sub(8 + 1 + disp_width(hint)).max(8);
         Line::from(vec![
             Span::styled(" search ", Style::new().fg(p.accent).bold()),
-            Span::styled(app.search_input.clone(), Style::new().fg(p.ink)),
+            Span::styled(tail_fit(&app.search_input, cap), Style::new().fg(p.ink)),
             Span::styled("█", Style::new().fg(p.accent)),
-            Span::styled(
-                "   in this file · Enter finds · Esc",
-                Style::new().fg(p.dim),
-            ),
+            Span::styled(hint, Style::new().fg(p.dim)),
         ])
     } else if app.comparing {
         let (hint, color) = if app.msg.is_empty() {
@@ -203,16 +237,18 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         } else {
             (format!("   {}", app.msg), p.warn)
         };
+        let cap = aw.saturating_sub(9 + 1 + disp_width(&hint)).max(8);
         Line::from(vec![
             Span::styled(" compare ", Style::new().fg(p.accent).bold()),
-            Span::styled(app.compare_input.clone(), Style::new().fg(p.ink)),
+            Span::styled(tail_fit(&app.compare_input, cap), Style::new().fg(p.ink)),
             Span::styled("█", Style::new().fg(p.accent)),
             Span::styled(hint, Style::new().fg(color)),
         ])
     } else if app.filtering {
+        let cap = aw.saturating_sub(3).max(4);
         Line::from(vec![
             Span::styled(" /", Style::new().fg(p.accent).bold()),
-            Span::styled(app.filter.clone(), Style::new().fg(p.ink)),
+            Span::styled(tail_fit(&app.filter, cap), Style::new().fg(p.ink)),
             Span::styled("█", Style::new().fg(p.accent)),
         ])
     } else if !app.msg.is_empty() {
@@ -265,10 +301,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("[/]", "file"),
                     ("y/x", "stage/discard"),
                     ("V", "lines"),
+                    ("z", "fold"),
+                    ("w", "-w"),
                     ("v", "reviewed"),
                     ("m", "note"),
                     ("S", "search"),
-                    ("b/c", "view/compare"),
+                    ("b/c/H", "view/compare/log"),
                     ("L", "notes"),
                     ("s", "split"),
                     ("C", "commit"),
@@ -345,9 +383,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
             };
             let stat = format!(" +{} -{}", fd.adds, fd.dels);
             let seen = app.is_viewed(fd);
-            let avail = w.saturating_sub(stat.chars().count() + 4);
+            let avail = w.saturating_sub(stat.len() + 4);
             let path = fit_path(&fd.path, avail);
-            let pad = avail.saturating_sub(path.chars().count());
+            let pad = avail.saturating_sub(disp_width(&path));
             let (dir, base) = match path.rsplit_once('/') {
                 Some((d, b)) => (format!("{d}/"), b.to_string()),
                 None => (String::new(), path.clone()),
@@ -376,9 +414,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 format!(" /{}", app.filter)
             }
         );
+        let changed_set: std::collections::HashSet<&str> =
+            app.files.iter().map(|f| f.path.as_str()).collect();
         for i in app.visible_all() {
             let path_str = &app.all[i];
-            let changed = app.files.iter().any(|f| f.path == *path_str);
+            let changed = changed_set.contains(path_str.as_str());
             let path = fit_path(path_str, w.saturating_sub(2));
             let (dir, base) = match path.rsplit_once('/') {
                 Some((d, b)) => (format!("{d}/"), b.to_string()),
@@ -413,12 +453,10 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn fit_path(p: &str, max: usize) -> String {
-    let n = p.chars().count();
-    if n <= max || max < 4 {
+    if disp_width(p) <= max || max < 4 {
         return p.to_string();
     }
-    let tail: String = p.chars().skip(n - (max - 1)).collect();
-    format!("…{tail}")
+    format!("…{}", tail_fit(p, max - 1))
 }
 
 fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
@@ -468,7 +506,9 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     if app.content_len() == 0 {
-        let m = if app.view == View::Diff {
+        let m = if app.view == View::Diff && app.ignore_ws {
+            "No non-whitespace changes in this view. w shows whitespace, b switches view, f shows all files."
+        } else if app.view == View::Diff {
             "No changes in this view. b switches view, c compares a branch, f shows all files."
         } else {
             "No file"
@@ -524,6 +564,9 @@ fn content_title(app: &App, p: &Palette) -> Line<'static> {
                 if app.split {
                     s.push(Span::styled("split ", Style::new().fg(p.mute)));
                 }
+                if app.ignore_ws {
+                    s.push(Span::styled("-w ", Style::new().fg(p.warn)));
+                }
                 if let Some(h) = app.active_hunk() {
                     s.push(Span::styled(
                         format!("· hunk {}/{} ", h + 1, fd.hunks.len()),
@@ -568,6 +611,7 @@ fn content_title(app: &App, p: &Palette) -> Line<'static> {
 }
 
 /// Horizontal slice of highlighted segments, with intra-line emphasis and padded background.
+/// `skip` and `width` are measured in display cells; `emph` is measured in character indices.
 fn spans(
     segs: &[Seg],
     text: &str,
@@ -583,26 +627,57 @@ fn spans(
     let mut out: Vec<Span> = vec![];
     let mut run = String::new();
     let mut run_key: Option<(Color, bool)> = None;
-    let mut idx = 0usize;
+    let mut char_idx = 0usize;
+    let mut vis_col = 0usize;
     let mut taken = 0usize;
     let style = |fg: Color, em: bool| Style::new().fg(fg).bg(if em { ebg } else { bg });
     'outer: for (fg, t) in segs {
         for ch in t.chars() {
-            if idx >= skip {
+            let cw = crate::editor::char_display_width(ch);
+            if vis_col + cw <= skip {
+                vis_col += cw;
+                char_idx += 1;
+                continue;
+            }
+            let em = emph.is_some_and(|(a, b)| char_idx >= a && char_idx < b);
+            // Wide character straddling the left `skip` boundary: pad its visible tail with spaces
+            if vis_col < skip {
+                let tail_w = (vis_col + cw - skip).min(width.saturating_sub(taken));
+                if tail_w > 0 {
+                    if run_key != Some((*fg, em)) {
+                        if let Some((c, e)) = run_key {
+                            out.push(Span::styled(std::mem::take(&mut run), style(c, e)));
+                        }
+                        run_key = Some((*fg, em));
+                    }
+                    for _ in 0..tail_w {
+                        run.push(' ');
+                    }
+                    taken += tail_w;
+                }
+                vis_col += cw;
+                char_idx += 1;
                 if taken >= width {
                     break 'outer;
                 }
-                let em = emph.is_some_and(|(a, b)| idx >= a && idx < b);
-                if run_key != Some((*fg, em)) {
-                    if let Some((c, e)) = run_key {
-                        out.push(Span::styled(std::mem::take(&mut run), style(c, e)));
-                    }
-                    run_key = Some((*fg, em));
-                }
-                run.push(ch);
-                taken += 1;
+                continue;
             }
-            idx += 1;
+            if cw > 0 && taken + cw > width {
+                break 'outer;
+            }
+            if run_key != Some((*fg, em)) {
+                if let Some((c, e)) = run_key {
+                    out.push(Span::styled(std::mem::take(&mut run), style(c, e)));
+                }
+                run_key = Some((*fg, em));
+            }
+            run.push(ch);
+            taken += cw;
+            vis_col += cw;
+            char_idx += 1;
+            if taken >= width {
+                break 'outer;
+            }
         }
     }
     if let Some((c, e)) = run_key {
@@ -630,11 +705,15 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
     let Some(fd) = app.cur_diff() else {
         return vec![];
     };
-    let hits: std::collections::HashSet<usize> = app.search_rows().into_iter().collect();
+    let sq = app.search_query();
     let active = app.active_hunk();
     let mut out = vec![];
     for (i, row) in app.rows.iter().enumerate().skip(app.scroll).take(h) {
-        let num_fg = if hits.contains(&i) { p.accent } else { p.mute };
+        let num_fg = if sq.as_ref().is_some_and(|q| q.matches_row(app, i)) {
+            p.accent
+        } else {
+            p.mute
+        };
         let row_hunk = match row {
             Row::Hunk(h) | Row::Line(h, _) => Some(*h),
             Row::Pair(a, b) => a.or(*b).map(|(h, _)| h),
@@ -644,9 +723,20 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
         out.push(match row {
             Row::Msg(m) => Line::styled(format!(" {m}"), Style::new().fg(p.mute).bg(p.surface)),
             Row::Hunk(hi) => {
-                let t = &fd.hunks[*hi].header;
-                let mut s = format!("{}{t}", if on { '▶' } else { ' ' });
-                s.push_str(&" ".repeat(w.saturating_sub(s.chars().count())));
+                let hunk = &fd.hunks[*hi];
+                let t = &hunk.header;
+                let folded = app.is_hunk_folded(&fd.path, t);
+                let mut s = if folded {
+                    format!(
+                        "{}{t}  ··· {} lines folded (z unfolds)",
+                        if on { '▶' } else { '▸' },
+                        hunk.lines.len()
+                    )
+                } else {
+                    format!("{}{t}", if on { '▶' } else { ' ' })
+                };
+                let sw = Span::raw(s.as_str()).width();
+                s.push_str(&" ".repeat(w.saturating_sub(sw)));
                 let style = Style::new().fg(p.accent).bg(p.hunk_bg);
                 Line::styled(s, if on { style.bold() } else { style })
             }
@@ -752,12 +842,17 @@ fn side(
         Kind::Del => '-',
         Kind::Ctx => ' ',
     };
+    let marked = if left {
+        l.new.is_none() && app.noted(&fd.path, l)
+    } else {
+        app.noted(&fd.path, l)
+    };
     let mut v = vec![
         Span::styled(
             format!("{} {sign}", num(n, 5)),
             Style::new().fg(num_fg).bg(bg),
         ),
-        note_mark(app.noted(&fd.path, l), bg, p),
+        note_mark(marked, bg, p),
     ];
     v.extend(spans(&l.hl, &l.text, l.emph, hs, code_w, (bg, ebg), p.dim));
     v
@@ -765,10 +860,14 @@ fn side(
 
 fn file_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> {
     let Some(o) = &app.open else { return vec![] };
-    let hits: std::collections::HashSet<usize> = app.search_rows().into_iter().collect();
+    let sq = app.search_query();
     let mut out = vec![];
     for (i, segs) in o.lines.iter().enumerate().skip(app.scroll).take(h) {
-        let num_fg = if hits.contains(&i) { p.accent } else { p.mute };
+        let num_fg = if sq.as_ref().is_some_and(|q| q.matches_row(app, i)) {
+            p.accent
+        } else {
+            p.mute
+        };
         let n = i as u32 + 1;
         let ch = o.changed.contains(&n);
         let bg = if ch { p.ok_dim } else { p.surface };
@@ -813,7 +912,18 @@ fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) -
     r
 }
 
-fn draw_notes(f: &mut Frame, app: &App, p: &Palette) -> Rect {
+fn draw_notes(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
+    let max_inner_h = f.area().height.saturating_sub(4) as usize;
+    let body_cap = max_inner_h.saturating_sub(2).max(1);
+    let total = app.notes.len();
+    let sel = app.notes_sel.min(total.saturating_sub(1));
+    let mut top = app.notes_top.min(sel);
+    if sel >= top + body_cap {
+        top = sel + 1 - body_cap;
+    }
+    top = top.min(total.saturating_sub(body_cap));
+    app.notes_top = top;
+
     let mut lines: Vec<Line<'static>> = vec![];
     if app.notes.is_empty() {
         lines.push(Line::styled(
@@ -821,7 +931,7 @@ fn draw_notes(f: &mut Frame, app: &App, p: &Palette) -> Rect {
             Style::new().fg(p.mute),
         ));
     }
-    for (i, n) in app.notes.iter().enumerate() {
+    for (i, n) in app.notes.iter().enumerate().skip(top).take(body_cap) {
         let cur = i == app.notes_sel;
         let pick = if app.notes_picked.contains(&i) {
             "[x]"
@@ -861,10 +971,58 @@ fn draw_notes(f: &mut Frame, app: &App, p: &Palette) -> Rect {
     popup(f, title, lines, p)
 }
 
+fn draw_commits(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
+    let max_inner_h = f.area().height.saturating_sub(4) as usize;
+    let body_cap = max_inner_h.saturating_sub(2).max(1);
+    let total = app.commits.len();
+    let sel = app.commits_sel.min(total.saturating_sub(1));
+    let mut top = app.commits_top.min(sel);
+    if sel >= top + body_cap {
+        top = sel + 1 - body_cap;
+    }
+    top = top.min(total.saturating_sub(body_cap));
+    app.commits_top = top;
+
+    let mut lines: Vec<Line<'static>> = vec![];
+    for (i, c) in app.commits.iter().enumerate().skip(top).take(body_cap) {
+        let cur = i == app.commits_sel;
+        let pick = if app.commits_base == Some(i) {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let mut style = Style::new().fg(if cur { p.ink } else { p.dim });
+        if cur {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {pick} "), Style::new().fg(p.accent)),
+            Span::styled(format!("{}  ", c.short), Style::new().fg(p.accent).bold()),
+            Span::styled(format!("{}  ", c.date), Style::new().fg(p.mute)),
+            Span::styled(c.subject.clone(), style),
+            Span::styled(format!("  {}", c.author), Style::new().fg(p.mute)),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(
+        " j/k move · Enter inspect commit (or compare marked) · Space mark base · c since commit · Esc",
+        Style::new().fg(p.mute),
+    ));
+    let title = match app.commits_base.and_then(|b| app.commits.get(b)) {
+        Some(base) => format!(" Commits {} · base {} ", total, base.short),
+        None => format!(" Commits {} ", total),
+    };
+    popup(f, title, lines, p)
+}
+
 fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
+    let max_inner_h = f.area().height.saturating_sub(4) as usize;
+    let footer_rows = 2 + usize::from(app.drafting);
+    let input_cap = max_inner_h.saturating_sub(footer_rows).max(1);
     let mut lines: Vec<Line<'static>> = vec![];
     let input: Vec<&str> = app.commit_input.split('\n').collect();
-    for (i, l) in input.iter().enumerate() {
+    let skip = input.len().saturating_sub(input_cap);
+    for (i, l) in input.iter().enumerate().skip(skip) {
         let mut v = vec![Span::styled(format!(" {l}"), Style::new().fg(p.ink))];
         if i == input.len() - 1 {
             v.push(Span::styled("█", Style::new().fg(p.accent)));
@@ -911,32 +1069,47 @@ fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
     popup(f, " Run the repository's formatter? ".into(), lines, p);
 }
 
-fn draw_proposal(f: &mut Frame, app: &App, p: &Palette) -> Rect {
+fn draw_proposal(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
     let (prop, note) = &app.proposals[0];
-    let mut lines: Vec<Line<'static>> = vec![];
+    let mut body: Vec<Line<'static>> = vec![];
     if let Some(n) = note {
-        lines.push(Line::from(vec![
+        body.push(Line::from(vec![
             Span::styled(" note  ", Style::new().fg(p.mute)),
             Span::styled(format!("{}:{}  ", n.path, n.line), Style::new().fg(p.mute)),
             Span::styled(n.text.clone(), Style::new().fg(p.ink)),
         ]));
-        lines.push(Line::raw(""));
+        body.push(Line::raw(""));
     }
     for l in prop.old.lines() {
-        lines.push(Line::styled(
+        body.push(Line::styled(
             format!(" - {}", crate::git::clean(l)),
             Style::new().fg(p.bad),
         ));
     }
     for l in prop.new.lines() {
-        lines.push(Line::styled(
+        body.push(Line::styled(
             format!(" + {}", crate::git::clean(l)),
             Style::new().fg(p.ok),
         ));
     }
+    let max_inner_h = f.area().height.saturating_sub(4) as usize;
+    let body_cap = max_inner_h.saturating_sub(2).max(1);
+    let scrollable = body.len() > body_cap;
+    app.proposal_scrollable = scrollable;
+    let max_scroll = body.len().saturating_sub(body_cap) as u16;
+    app.proposal_scroll = app.proposal_scroll.min(max_scroll);
+    let mut lines: Vec<Line<'static>> = body
+        .into_iter()
+        .skip(app.proposal_scroll as usize)
+        .take(body_cap)
+        .collect();
     lines.push(Line::raw(""));
     lines.push(Line::styled(
-        " y apply · n skip · Esc stop",
+        if scrollable {
+            " j/k scroll · y apply · n skip · Esc stop"
+        } else {
+            " y apply · n skip · Esc stop"
+        },
         Style::new().fg(p.mute),
     ));
     let title = format!(" AI edit 1 of {} — {} ", app.proposals.len(), prop.path);
@@ -955,10 +1128,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("h  l", "scroll sideways"),
             ("n  p", "next / previous hunk or change"),
             ("]  [  J  K", "next / previous file"),
+            ("}  {", "next / previous unreviewed file"),
             ("Tab", "switch focus: list ↔ content"),
             ("f", "switch Diff ↔ Files"),
             ("/", "filter the file list"),
-            ("S", "search this file (n / N, Esc clears)"),
+            ("S", "search changes / file (n / N, Esc clears)"),
         ],
     ),
     (
@@ -966,11 +1140,15 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("b  B", "change base: all, staged, unstaged, …"),
             ("c", "compare to a branch, tag or A..B"),
+            ("H", "pick a commit or range from the log"),
             ("s", "unified ↔ side-by-side"),
+            ("w", "ignore / show whitespace changes (-w)"),
+            ("z  Z", "fold / unfold hunk, or all in file"),
             ("v", "mark the file reviewed"),
             ("y  u", "stage / unstage the hunk at the top"),
+            ("Y", "stage / unstage the whole file"),
             ("V", "line mode: Space picks, y / u / x act"),
-            ("x", "discard the hunk (press twice, no undo)"),
+            ("x  X", "discard hunk / whole file (twice)"),
             ("Enter", "open the file at this line"),
         ],
     ),
@@ -1168,7 +1346,12 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
                         code = !code;
                         continue;
                     }
-                    for l in chat::wrap(raw, w) {
+                    let wrapped = if code {
+                        chat::wrap_code(raw, w.saturating_sub(1))
+                    } else {
+                        chat::wrap(raw, w)
+                    };
+                    for l in wrapped {
                         lines.push(md_line(&l, code, p));
                     }
                 }
@@ -1240,8 +1423,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         sep,
     );
     let cap = line.width.saturating_sub(3) as usize;
-    let n = c.input.chars().count();
-    let tail: String = c.input.chars().skip(n.saturating_sub(cap)).collect();
+    let tail = tail_fit(&c.input, cap);
     let l = if c.typing {
         Line::from(vec![
             Span::styled("› ", Style::new().fg(p.accent).bold()),

@@ -38,6 +38,19 @@ impl App {
                 }
             }
             KeyCode::Tab if !self.drafting => self.draft_commit(),
+            KeyCode::Char('u') if ctrl => self.commit_input.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let t = self.commit_input.trim_end().len();
+                let cut = self.commit_input[..t]
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |i| {
+                        i + self.commit_input[i..]
+                            .chars()
+                            .next()
+                            .map_or(1, char::len_utf8)
+                    });
+                self.commit_input.truncate(cut);
+            }
             KeyCode::Enter => self.commit_input.push('\n'),
             KeyCode::Backspace => {
                 self.commit_input.pop();

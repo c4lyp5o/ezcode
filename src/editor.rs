@@ -1,12 +1,33 @@
+use ratatui::text::Span;
 use std::path::Path;
 
 const MAX_UNDO: usize = 100;
 
+/// Display cell width of a single character in code views (`\t` expands to 4 spaces, matching `git::clean`).
+pub fn char_display_width(c: char) -> usize {
+    if c == '\t' {
+        4
+    } else if c.is_ascii() {
+        usize::from(!c.is_ascii_control())
+    } else {
+        let mut b = [0u8; 4];
+        Span::raw(&*c.encode_utf8(&mut b)).width()
+    }
+}
+
 #[derive(Clone)]
 struct Snapshot {
     lines: Vec<String>,
+    trailing_nl: bool,
     row: usize,
     col: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditGroup {
+    None,
+    Insert { row: usize, col: usize },
+    Delete { row: usize, col: usize },
 }
 
 pub struct EditorBuf {
@@ -16,6 +37,10 @@ pub struct EditorBuf {
     pub row: usize,
     pub col: usize,
     pub dirty: bool,
+    saved_lines: Vec<String>,
+    saved_trailing_nl: bool,
+    preferred_vcol: Option<usize>,
+    last_edit: EditGroup,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 }
@@ -35,6 +60,7 @@ impl EditorBuf {
         if lines.is_empty() {
             lines.push(String::new());
         }
+        let saved_lines = lines.clone();
         Self {
             lines,
             crlf,
@@ -42,6 +68,10 @@ impl EditorBuf {
             row: 0,
             col: 0,
             dirty: false,
+            saved_lines,
+            saved_trailing_nl: trailing_nl,
+            preferred_vcol: None,
+            last_edit: EditGroup::None,
             undo: vec![],
             redo: vec![],
         }
@@ -56,8 +86,15 @@ impl EditorBuf {
         s
     }
 
+    fn sync_dirty(&mut self) {
+        self.dirty = self.trailing_nl != self.saved_trailing_nl || self.lines != self.saved_lines;
+    }
+
     pub fn save(&mut self, path: &Path) -> std::io::Result<()> {
         std::fs::write(path, self.to_text())?;
+        self.saved_lines = self.lines.clone();
+        self.saved_trailing_nl = self.trailing_nl;
+        self.last_edit = EditGroup::None;
         self.dirty = false;
         Ok(())
     }
@@ -68,6 +105,7 @@ impl EditorBuf {
         }
         self.undo.push(Snapshot {
             lines: self.lines.clone(),
+            trailing_nl: self.trailing_nl,
             row: self.row,
             col: self.col,
         });
@@ -80,12 +118,15 @@ impl EditorBuf {
         };
         self.redo.push(Snapshot {
             lines: std::mem::replace(&mut self.lines, prev.lines),
+            trailing_nl: std::mem::replace(&mut self.trailing_nl, prev.trailing_nl),
             row: self.row,
             col: self.col,
         });
         self.row = prev.row;
         self.col = prev.col;
-        self.dirty = true;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
+        self.sync_dirty();
         true
     }
 
@@ -95,12 +136,15 @@ impl EditorBuf {
         };
         self.undo.push(Snapshot {
             lines: std::mem::replace(&mut self.lines, next.lines),
+            trailing_nl: std::mem::replace(&mut self.trailing_nl, next.trailing_nl),
             row: self.row,
             col: self.col,
         });
         self.row = next.row;
         self.col = next.col;
-        self.dirty = true;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
+        self.sync_dirty();
         true
     }
 
@@ -121,12 +165,29 @@ impl EditorBuf {
     }
 
     pub fn insert_char(&mut self, c: char) {
-        self.snapshot();
         self.clamp_cursor();
+        let coalesce = !c.is_whitespace()
+            && self.last_edit
+                == EditGroup::Insert {
+                    row: self.row,
+                    col: self.col,
+                };
+        if !coalesce {
+            self.snapshot();
+        }
         let idx = Self::byte_idx(&self.lines[self.row], self.col);
         self.lines[self.row].insert(idx, c);
         self.col += 1;
-        self.dirty = true;
+        self.preferred_vcol = None;
+        self.last_edit = if c.is_whitespace() {
+            EditGroup::None
+        } else {
+            EditGroup::Insert {
+                row: self.row,
+                col: self.col,
+            }
+        };
+        self.sync_dirty();
     }
 
     pub fn insert_tab(&mut self, tab_width: usize) {
@@ -136,7 +197,9 @@ impl EditorBuf {
         let idx = Self::byte_idx(&self.lines[self.row], self.col);
         self.lines[self.row].insert_str(idx, &spaces);
         self.col += tab_width;
-        self.dirty = true;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
+        self.sync_dirty();
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -164,7 +227,9 @@ impl EditorBuf {
                 self.lines.insert(self.row, line);
             }
         }
-        self.dirty = true;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
+        self.sync_dirty();
     }
 
     pub fn newline(&mut self) {
@@ -172,6 +237,7 @@ impl EditorBuf {
         self.clamp_cursor();
         let indent: String = self.lines[self.row]
             .chars()
+            .take(self.col)
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
         let idx = Self::byte_idx(&self.lines[self.row], self.col);
@@ -180,7 +246,9 @@ impl EditorBuf {
         self.row += 1;
         self.lines.insert(self.row, format!("{indent}{tail}"));
         self.col = indent_len;
-        self.dirty = true;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
+        self.sync_dirty();
     }
 
     pub fn backspace(&mut self) {
@@ -188,19 +256,33 @@ impl EditorBuf {
         if self.col == 0 && self.row == 0 {
             return;
         }
-        self.snapshot();
+        let coalesce = self.col > 0
+            && self.last_edit
+                == EditGroup::Delete {
+                    row: self.row,
+                    col: self.col,
+                };
+        if !coalesce {
+            self.snapshot();
+        }
         if self.col > 0 {
             let start = Self::byte_idx(&self.lines[self.row], self.col - 1);
             let end = Self::byte_idx(&self.lines[self.row], self.col);
             self.lines[self.row].replace_range(start..end, "");
             self.col -= 1;
+            self.last_edit = EditGroup::Delete {
+                row: self.row,
+                col: self.col,
+            };
         } else {
             let cur = self.lines.remove(self.row);
             self.row -= 1;
             self.col = self.line_len(self.row);
             self.lines[self.row].push_str(&cur);
+            self.last_edit = EditGroup::None;
         }
-        self.dirty = true;
+        self.preferred_vcol = None;
+        self.sync_dirty();
     }
 
     pub fn delete(&mut self) {
@@ -209,36 +291,73 @@ impl EditorBuf {
         if self.col == len && self.row + 1 >= self.lines.len() {
             return;
         }
-        self.snapshot();
+        let coalesce = self.col < len
+            && self.last_edit
+                == EditGroup::Delete {
+                    row: self.row,
+                    col: self.col,
+                };
+        if !coalesce {
+            self.snapshot();
+        }
         if self.col < len {
             let start = Self::byte_idx(&self.lines[self.row], self.col);
             let end = Self::byte_idx(&self.lines[self.row], self.col + 1);
             self.lines[self.row].replace_range(start..end, "");
+            self.last_edit = EditGroup::Delete {
+                row: self.row,
+                col: self.col,
+            };
         } else {
             let next = self.lines.remove(self.row + 1);
             self.lines[self.row].push_str(&next);
+            self.last_edit = EditGroup::None;
         }
-        self.dirty = true;
+        self.preferred_vcol = None;
+        self.sync_dirty();
     }
 
     pub fn replace_all(&mut self, text: &str) {
         let new_buf = Self::from_bytes(text.as_bytes());
-        if new_buf.lines == self.lines {
+        if new_buf.lines == self.lines && new_buf.trailing_nl == self.trailing_nl {
             return;
         }
         self.snapshot();
         self.lines = new_buf.lines;
+        self.trailing_nl = new_buf.trailing_nl;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
         self.clamp_cursor();
-        self.dirty = true;
+        self.sync_dirty();
     }
 
     pub fn move_up(&mut self, n: usize) {
+        let vcol = match self.preferred_vcol {
+            Some(v) => v,
+            None => {
+                let v = self.visual_col();
+                self.preferred_vcol = Some(v);
+                v
+            }
+        };
         self.row = self.row.saturating_sub(n);
+        self.col = self.char_col_from_visual(self.row, vcol);
+        self.last_edit = EditGroup::None;
         self.clamp_cursor();
     }
 
     pub fn move_down(&mut self, n: usize) {
+        let vcol = match self.preferred_vcol {
+            Some(v) => v,
+            None => {
+                let v = self.visual_col();
+                self.preferred_vcol = Some(v);
+                v
+            }
+        };
         self.row = (self.row + n).min(self.lines.len().saturating_sub(1));
+        self.col = self.char_col_from_visual(self.row, vcol);
+        self.last_edit = EditGroup::None;
         self.clamp_cursor();
     }
 
@@ -249,6 +368,8 @@ impl EditorBuf {
             self.row -= 1;
             self.col = self.line_len(self.row);
         }
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
     }
 
     pub fn move_right(&mut self) {
@@ -258,14 +379,20 @@ impl EditorBuf {
             self.row += 1;
             self.col = 0;
         }
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
     }
 
     pub fn move_home(&mut self) {
         self.col = 0;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
     }
 
     pub fn move_end(&mut self) {
         self.col = self.line_len(self.row);
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
     }
 
     pub fn move_word_left(&mut self) {
@@ -278,6 +405,8 @@ impl EditorBuf {
             c -= 1;
         }
         self.col = c;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
     }
 
     pub fn move_word_right(&mut self) {
@@ -290,18 +419,53 @@ impl EditorBuf {
             c += 1;
         }
         self.col = c;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
     }
 
-    /// Visual column (expanding `\t` to 4 spaces, matching `git::clean`).
+    pub fn delete_word_left(&mut self) {
+        self.clamp_cursor();
+        if self.col == 0 {
+            return;
+        }
+        let end_col = self.col;
+        let chars: Vec<char> = self.lines[self.row].chars().collect();
+        let mut c = end_col.min(chars.len());
+        while c > 0 && !chars[c - 1].is_alphanumeric() && chars[c - 1] != '_' {
+            c -= 1;
+        }
+        while c > 0 && (chars[c - 1].is_alphanumeric() || chars[c - 1] == '_') {
+            c -= 1;
+        }
+        self.snapshot();
+        let start = Self::byte_idx(&self.lines[self.row], c);
+        let end = Self::byte_idx(&self.lines[self.row], end_col);
+        self.lines[self.row].replace_range(start..end, "");
+        self.col = c;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
+        self.sync_dirty();
+    }
+
+    pub fn delete_to_line_start(&mut self) {
+        self.clamp_cursor();
+        if self.col == 0 {
+            return;
+        }
+        self.snapshot();
+        let end = Self::byte_idx(&self.lines[self.row], self.col);
+        self.lines[self.row].replace_range(0..end, "");
+        self.col = 0;
+        self.preferred_vcol = None;
+        self.last_edit = EditGroup::None;
+        self.sync_dirty();
+    }
+
+    /// Visual column (expanding `\t` to 4 spaces and accounting for wide Unicode characters).
     pub fn visual_col(&self) -> usize {
         self.lines
             .get(self.row)
-            .map(|l| {
-                l.chars()
-                    .take(self.col)
-                    .map(|c| if c == '\t' { 4 } else { 1 })
-                    .sum()
-            })
+            .map(|l| l.chars().take(self.col).map(char_display_width).sum())
             .unwrap_or(0)
     }
 
@@ -312,10 +476,11 @@ impl EditorBuf {
         };
         let mut acc = 0;
         for (i, c) in l.chars().enumerate() {
-            if acc >= vis {
+            let w = char_display_width(c);
+            if acc + w > vis {
                 return i;
             }
-            acc += if c == '\t' { 4 } else { 1 };
+            acc += w;
         }
         l.chars().count()
     }
@@ -418,5 +583,42 @@ mod tests {
         assert_eq!(buf.lines.len(), 2);
         assert!(buf.undo());
         assert_eq!(buf.lines, vec!["x = 1".to_string()]);
+        assert!(!buf.dirty, "undoing back to saved state clears dirty");
+
+        // Adding a missing trailing newline via formatter is detected and undoable
+        let mut no_nl = EditorBuf::from_bytes(b"x = 1");
+        no_nl.replace_all("x = 1\n");
+        assert!(no_nl.dirty && no_nl.trailing_nl);
+        assert_eq!(no_nl.to_text(), "x = 1\n");
+        assert!(no_nl.undo());
+        assert!(!no_nl.dirty && !no_nl.trailing_nl);
+    }
+
+    #[test]
+    fn wide_unicode_columns_newline_at_indent_and_undo_coalescing() {
+        // Wide CJK chars take 2 cells each
+        let mut cjk = EditorBuf::from_bytes("你好x".as_bytes());
+        cjk.col = 2;
+        assert_eq!(cjk.visual_col(), 4);
+        assert_eq!(cjk.char_col_from_visual(0, 0), 0);
+        assert_eq!(cjk.char_col_from_visual(0, 1), 0);
+        assert_eq!(cjk.char_col_from_visual(0, 2), 1);
+        assert_eq!(cjk.char_col_from_visual(0, 4), 2);
+
+        // Pressing Enter at col 0 of an indented line must not double indentation
+        let mut ind = EditorBuf::from_bytes(b"    let x = 1;\n");
+        ind.col = 0;
+        ind.newline();
+        assert_eq!(ind.lines, vec!["", "    let x = 1;"]);
+
+        // Consecutive word chars coalesce into one undo step
+        let mut w = EditorBuf::from_bytes(b"");
+        for c in "hello".chars() {
+            w.insert_char(c);
+        }
+        assert!(w.dirty);
+        assert!(w.undo());
+        assert_eq!(w.lines[0], "");
+        assert!(!w.dirty);
     }
 }

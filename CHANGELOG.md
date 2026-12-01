@@ -4,6 +4,31 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Security
+- A repository's `.ezcode` can no longer set `base_url`, `api_key` or `ai_read_secrets`.
+- Custom formatters receive file paths in environment variables instead of interpolating them into a shell string, with a 10 s timeout so a hung formatter cannot freeze ezcode.
+- Tool outputs escape `<tool_result>` tags, and secret redaction covers merge commits, multi-commit `git log` / `git show` patches, AI review notes and on-screen IDE context.
+
+### Added
+- `Y` stages or unstages the whole file in Diff view, and `X` (pressed twice) discards all changes in the file.
+- `}` and `{` jump to the next and previous unreviewed file in Diff view.
+- AI `git_diff` includes untracked files in the all-changes and unstaged views (while still hiding gitignored and secret-looking files), so `R` (`/review`) reviews brand-new files created by an agent automatically.
+- `w` in Diff view hides or shows whitespace-only changes (`git diff -w`), with a `[-w]` badge in the header. Staging and discarding ask you to show whitespace first so hidden changes are never included by surprise.
+- `z` folds or unfolds the active hunk; `Z` folds or unfolds every hunk in the file.
+- `H` opens recent commits so you can inspect one commit (`Enter`), mark a base commit with `Space` to compare two commits, or compare everything since a commit (`c`).
+- Cross-file diff search: `n` and `N` step across changed files in Diff view and unfold matching hunks automatically.
+- AI chat history is saved per repository in `.git/ezcode-chat.json` and restored when you reopen ezcode (`/clear` removes it).
+- Unsaved-buffer protection when switching files or quitting (`x` twice in Files view discards unsaved edits), plus `Ctrl+Z` / `Ctrl+Y` undo/redo in Files view and word-level undo grouping in the editor.
+
+### Changed
+- Auto-refresh skips highlighting when the git diff fingerprint and untracked file metadata are unchanged, reuses per-file highlights across unchanged files on reload, gates idle `git ls-files` scans on `.git/index` changes, avoids per-file string allocations during `/` filtering, skips idle screen-buffer clones after mouse drag-copy, and re-highlights open files incrementally from the edited line.
+
+### Fixed
+- Fenced code blocks in the AI panel preserve leading indentation and internal column alignment instead of collapsing spaces.
+- Long notes lists, tall AI edit popups and multi-line commit messages scroll cleanly on short terminals without clipping action hints.
+- Wide Unicode (CJK and emoji) aligns and copies cleanly across the editor cursor, file list, chat wrap and mouse drag selection.
+- Discarding a hunk in the all-changes view handles staged and unstaged changes safely, and partial-hunk actions on newly added or deleted files rewrite `/dev/null` headers cleanly.
+
 ## [0.3.1] - 2026-12-01
 
 ### Added

@@ -13,11 +13,102 @@ impl App {
         }
     }
 
+    pub fn is_hunk_folded(&self, path: &str, header: &str) -> bool {
+        self.folded
+            .contains(&(path.to_string(), header.trim_end().to_string()))
+    }
+
+    pub(super) fn toggle_fold_hunk(&mut self) {
+        let Some(hi) = self.active_hunk() else {
+            self.msg = "no hunk here".into();
+            return;
+        };
+        let Some(f) = self.cur_diff() else { return };
+        let key = (f.path.clone(), f.hunks[hi].header.trim_end().to_string());
+        let total = f.hunks.len();
+        let now_folded = if self.folded.remove(&key) {
+            false
+        } else {
+            self.folded.insert(key);
+            true
+        };
+        if now_folded && self.line_mode && self.line_hunk == hi {
+            self.line_mode = false;
+            self.line_picked.clear();
+        }
+        self.build_rows();
+        if let Some(pos) = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Hunk(x) if *x == hi))
+        {
+            self.scroll = pos;
+        }
+        self.clamp();
+        self.msg = if now_folded {
+            format!("folded hunk {}/{total} — z unfolds", hi + 1)
+        } else {
+            format!("unfolded hunk {}/{total}", hi + 1)
+        };
+    }
+
+    pub(super) fn toggle_fold_all(&mut self) {
+        let keep = self.active_hunk();
+        let Some(f) = self.cur_diff() else { return };
+        if f.hunks.is_empty() {
+            self.msg = "no hunks in this file".into();
+            return;
+        }
+        let path = f.path.clone();
+        let headers: Vec<String> = f
+            .hunks
+            .iter()
+            .map(|h| h.header.trim_end().to_string())
+            .collect();
+        let any_open = headers
+            .iter()
+            .any(|hdr| !self.folded.contains(&(path.clone(), hdr.clone())));
+        let n = headers.len();
+        if any_open {
+            for hdr in headers {
+                self.folded.insert((path.clone(), hdr));
+            }
+            self.line_mode = false;
+            self.line_picked.clear();
+            self.msg = format!("folded all {n} hunk(s) — Z unfolds all");
+        } else {
+            for hdr in headers {
+                self.folded.remove(&(path.clone(), hdr));
+            }
+            self.msg = format!("unfolded all {n} hunk(s)");
+        }
+        self.build_rows();
+        if let Some(hi) = keep
+            && let Some(pos) = self
+                .rows
+                .iter()
+                .position(|r| matches!(r, Row::Hunk(x) if *x == hi))
+        {
+            self.scroll = pos;
+        }
+        self.clamp();
+    }
+
     pub(super) fn start_line_mode(&mut self) {
+        if self.ignore_ws {
+            self.msg = "whitespace is hidden — press w first before staging or discarding".into();
+            return;
+        }
         let Some(h) = self.cur_hunk() else {
             self.msg = "no hunk here".into();
             return;
         };
+        if let Some(f) = self.cur_diff() {
+            let key = (f.path.clone(), f.hunks[h].header.trim_end().to_string());
+            if self.folded.remove(&key) {
+                self.build_rows();
+            }
+        }
         if self.split {
             self.split = false;
             self.build_rows();
@@ -138,6 +229,10 @@ impl App {
             self.untracked_action(act, path);
             return;
         }
+        if self.ignore_ws {
+            self.msg = "whitespace is hidden — press w first before staging or discarding".into();
+            return;
+        }
         let Some(hi) = self.active_hunk() else {
             self.msg = "no hunk here".into();
             return;
@@ -184,13 +279,27 @@ impl App {
             self.msg = "hunk is not valid UTF-8 — use git directly".into();
             return;
         }
-        let (args, done): (&[&str], &str) = match act {
-            HunkAct::Stage => (&["--cached"], "staged"),
-            HunkAct::Unstage => (&["--cached", "-R"], "unstaged"),
-            HunkAct::Discard => (&["-R"], "discarded"),
+        let res = match act {
+            HunkAct::Stage => git::apply(&self.root, &patch, &["--cached"]).map(|()| "staged"),
+            HunkAct::Unstage => {
+                git::apply(&self.root, &patch, &["--cached", "-R"]).map(|()| "unstaged")
+            }
+            HunkAct::Discard if base == Base::Worktree => {
+                if git::check_apply(&self.root, &patch, &["--index", "-R"]) {
+                    git::apply(&self.root, &patch, &["--index", "-R"]).map(|()| "discarded")
+                } else if git::check_apply(&self.root, &patch, &["--cached"]) {
+                    git::apply(&self.root, &patch, &["-R"]).map(|()| "discarded")
+                } else {
+                    Err(
+                        "hunk has both staged and unstaged changes — switch base with b first"
+                            .into(),
+                    )
+                }
+            }
+            HunkAct::Discard => git::apply(&self.root, &patch, &["-R"]).map(|()| "discarded"),
         };
-        match git::apply(&self.root, &patch, args) {
-            Ok(()) => {
+        match res {
+            Ok(done) => {
                 self.msg = format!("{done} {what}");
                 self.line_mode = false;
                 self.line_picked.clear();
@@ -222,15 +331,103 @@ impl App {
         self.reload_keep_scroll();
     }
 
+    /// Stage the whole file in `Worktree` / `Unstaged`, or unstage the whole file in `Staged`.
+    pub(super) fn file_stage_or_unstage(&mut self) {
+        let base = self.base();
+        let stage = match base {
+            Base::Worktree | Base::Unstaged => true,
+            Base::Staged => false,
+            _ => {
+                self.msg =
+                    "Y stages in all-changes/unstaged, or unstages in staged (press b)".into();
+                return;
+            }
+        };
+        let Some(f) = self.cur_diff() else { return };
+        if self.ignore_ws && f.status != git::Status::Untracked {
+            self.msg = "whitespace is hidden — press w first before staging or discarding".into();
+            return;
+        }
+        let path = f.path.clone();
+        let old_path = f.old_path.clone();
+        let res = if stage {
+            git::stage_file(&self.root, &path, old_path.as_deref())
+                .map(|()| format!("staged file {path}"))
+        } else {
+            git::unstage_file(&self.root, &path, old_path.as_deref())
+                .map(|()| format!("unstaged file {path}"))
+        };
+        match res {
+            Ok(done) => {
+                self.msg = done;
+                self.line_mode = false;
+                self.line_picked.clear();
+                self.reload(true);
+            }
+            Err(e) => self.msg = e,
+        }
+    }
+
+    /// Discard all changes in the selected file (press `X` twice, no undo).
+    pub(super) fn file_discard(&mut self) {
+        let base = self.base();
+        if !matches!(base, Base::Worktree | Base::Unstaged) {
+            self.msg = "X works in the all-changes or unstaged base (press b)".into();
+            return;
+        }
+        let Some(f) = self.cur_diff() else { return };
+        if self.ignore_ws && f.status != git::Status::Untracked {
+            self.msg = "whitespace is hidden — press w first before staging or discarding".into();
+            return;
+        }
+        let path = f.path.clone();
+        let old_path = f.old_path.clone();
+        let status = f.status;
+        let what = if status == git::Status::Untracked {
+            format!("untracked file {path} (deletes it)")
+        } else if base == Base::Unstaged {
+            format!("unstaged changes in {path}")
+        } else {
+            format!("all changes in {path}")
+        };
+        if !self.confirmed_key(&path, "\0file", &what, 'X') {
+            return;
+        }
+        let res = if status == git::Status::Untracked {
+            std::fs::remove_file(self.root.join(&path))
+                .map(|()| format!("deleted {path}"))
+                .map_err(|e| format!("could not delete {path}: {e}"))
+        } else if base == Base::Unstaged {
+            git::discard_unstaged_file(&self.root, &path, old_path.as_deref())
+                .map(|()| format!("discarded unstaged changes in {path}"))
+        } else {
+            git::discard_worktree_file(&self.root, &path, old_path.as_deref(), status)
+                .map(|()| format!("discarded all changes in {path}"))
+        };
+        match res {
+            Ok(done) => {
+                self.msg = done;
+                self.line_mode = false;
+                self.line_picked.clear();
+                self.reload(true);
+            }
+            Err(e) => self.msg = e,
+        }
+    }
+
     /// First call arms the confirm and returns false; a second call on the same target returns true.
     pub(super) fn confirmed(&mut self, path: &str, header: &str, what: &str) -> bool {
+        self.confirmed_key(path, header, what, 'x')
+    }
+
+    fn confirmed_key(&mut self, path: &str, header: &str, what: &str, key: char) -> bool {
         let target = (path.to_string(), header.to_string());
         if self.confirm.as_ref() == Some(&target) {
             self.confirm = None;
             return true;
         }
         self.confirm = Some(target);
-        self.msg = format!("press x again to discard {what} — cannot be undone");
+        self.msg = format!("press {key} again to discard {what} — cannot be undone");
         false
     }
 

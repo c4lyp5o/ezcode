@@ -53,11 +53,16 @@ pub fn parse(text: &str) -> Vec<Proposal> {
         let Some(head) = line.trim_end().strip_prefix(START) else {
             continue;
         };
+        let head = head.trim().trim_matches('`');
         let (path, note) = match head.rsplit_once(" #") {
-            Some((p, n)) => (p.trim(), n.trim().parse::<usize>().ok()),
-            None => (head.trim(), None),
+            Some((p, n)) => (
+                p.trim(),
+                n.trim().trim_end_matches('`').parse::<usize>().ok(),
+            ),
+            None => (head, None),
         };
-        let path = path.trim_matches('`').trim_start_matches("./");
+        let norm_path = path.trim_matches('`').replace('\\', "/");
+        let path = norm_path.trim_start_matches("./");
         let (mut old, mut new, mut in_new, mut done) = (vec![], vec![], false, false);
         for l in lines.by_ref() {
             match l.trim_end() {
@@ -103,8 +108,15 @@ pub fn apply_to(content: &str, p: &Proposal) -> Result<String, String> {
         .split('\n')
         .map(|l| l.trim_end_matches('\r'))
         .collect();
-    let want: Vec<&str> = p.old.lines().collect();
-    let new_lines: Vec<&str> = p.new.lines().collect();
+    fn split_lines(s: &str) -> Vec<&str> {
+        if s.is_empty() {
+            vec![]
+        } else {
+            s.split('\n').map(|l| l.trim_end_matches('\r')).collect()
+        }
+    }
+    let want = split_lines(&p.old);
+    let new_lines = split_lines(&p.new);
     if want.is_empty() {
         return Err(format!("{}: the lines to replace were not found", p.path));
     }
@@ -128,9 +140,15 @@ pub fn apply_to(content: &str, p: &Proposal) -> Result<String, String> {
                 let had = &want[first][..indent(want[first])];
                 let body: Vec<String> = new_lines
                     .iter()
-                    .map(|l| match (loose, l.strip_prefix(had)) {
-                        (true, Some(rest)) => format!("{have}{rest}"),
-                        _ => l.to_string(),
+                    .map(|l| {
+                        if l.trim().is_empty() {
+                            String::new()
+                        } else {
+                            match (loose, l.strip_prefix(had)) {
+                                (true, Some(rest)) => format!("{have}{rest}"),
+                                _ => (*l).to_string(),
+                            }
+                        }
                     })
                     .collect();
                 let mut out: Vec<String> = lines[..*at].iter().map(|l| l.to_string()).collect();
@@ -228,5 +246,16 @@ mod tests {
                 .unwrap_err()
                 .contains("not found")
         );
+        // loose re-indent preserves clean blank lines without trailing indent spaces,
+        // and parses Windows-style paths
+        let spaced = "fn f() {\n    let a = 1;\n    let b = 2;\n}\n";
+        let out = apply_to(
+            spaced,
+            &p("let a = 1;\nlet b = 2;", "let a = 10;\n\nlet b = 20;"),
+        )
+        .unwrap();
+        assert_eq!(out, "fn f() {\n    let a = 10;\n\n    let b = 20;\n}\n");
+        let win = parse("@@@ EDIT `src\\sub\\a.rs` #1\nx\n@@@ WITH\ny\n@@@ END\n");
+        assert_eq!(win[0].path, "src/sub/a.rs");
     }
 }

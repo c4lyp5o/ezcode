@@ -4,7 +4,39 @@
 use super::*;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let p = std::env::temp_dir().join(format!("ezcode-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn sh(dir: &std::path::Path, args: &[&str]) {
     let s = Command::new("git")
@@ -190,6 +222,50 @@ fn edits_formats_and_saves_file() {
     let on_disk = std::fs::read_to_string(d.join("note.txt")).unwrap();
     assert!(on_disk.ends_with("x\n"), "saved unformatted: {on_disk:?}");
 
+    // Changing .ezcode in-session and pressing `r` invalidates session trust/skip and asks again
+    app.trust_path = None; // session-only mode
+    std::fs::write(d.join(".ezcode"), "format.txt = tr a-z A-Z\n").unwrap();
+    app.key(KeyCode::Esc.into());
+    app.key(KeyCode::Char('r').into());
+    app.key(KeyCode::Char('F').into());
+    assert!(app.trust_ask.is_some(), "new sig prompts in session mode");
+    app.key(KeyCode::Char('n').into()); // skip this sig for session
+    app.key(KeyCode::Char('F').into());
+    assert!(app.trust_ask.is_none(), "same sig stays skipped");
+    std::fs::write(d.join(".ezcode"), "format.txt = tr A-Z a-z\n").unwrap();
+    app.key(KeyCode::Char('r').into());
+    app.key(KeyCode::Char('F').into());
+    assert!(
+        app.trust_ask.is_some(),
+        "in-session .ezcode edit must re-prompt after refresh"
+    );
+    app.key(KeyCode::Char('n').into());
+
+    // Unsaved edits in Files cannot be silently overwritten by switching files or toggling views,
+    // and can be discarded intentionally with `x` twice.
+    app.key(KeyCode::Char('i').into());
+    app.key(KeyCode::Char('!').into());
+    app.key(KeyCode::Esc.into());
+    assert!(app.is_dirty());
+    let ezcode_idx = app
+        .visible_all()
+        .iter()
+        .position(|&i| app.all[i] == ".ezcode")
+        .unwrap();
+    app.select(ezcode_idx);
+    assert_eq!(app.open.as_ref().unwrap().path, "note.txt");
+    assert!(app.msg.contains("unsaved changes"), "{}", app.msg);
+    app.key(KeyCode::Char('f').into()); // to Diff
+    app.key(KeyCode::Char('f').into()); // back to Files
+    assert_eq!(app.open.as_ref().unwrap().path, "note.txt");
+    assert!(app.is_dirty());
+    app.key(KeyCode::Char('x').into());
+    assert!(app.is_dirty() && app.msg.contains("press x again"));
+    app.key(KeyCode::Char('x').into());
+    assert!(!app.is_dirty());
+    app.select(ezcode_idx);
+    assert_eq!(app.open.as_ref().unwrap().path, ".ezcode");
+
     std::fs::remove_dir_all(&d).ok();
     std::fs::remove_file(&trust).ok();
 }
@@ -315,6 +391,25 @@ fn stages_unstages_and_discards_hunks() {
     }
     assert_eq!(git_out(&d, &["show", ":crlf.txt"]), "a\r\nB\r\n");
     assert_eq!(git_out(&d, &["show", ":new.txt"]), "hi\n");
+
+    // Back in Worktree base (`all changes vs HEAD`), discarding an already-staged new file
+    // removes it from BOTH index and working tree instead of leaving it staged.
+    app.key(KeyCode::Char('B').into());
+    app.key(KeyCode::Char('B').into());
+    assert_eq!(app.base(), crate::git::Base::Worktree);
+    let i = app
+        .visible_diff()
+        .iter()
+        .position(|&i| app.files[i].path == "new.txt")
+        .unwrap();
+    app.select(i);
+    app.key(KeyCode::Char('x').into());
+    app.key(KeyCode::Char('x').into());
+    assert!(!d.join("new.txt").exists(), "{}", app.msg);
+    assert!(
+        !git_out(&d, &["diff", "--cached", "--name-only"]).contains("new.txt"),
+        "must also unstage from index"
+    );
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -1130,6 +1225,52 @@ fn stages_unstages_and_discards_single_lines() {
         "{}",
         app.msg
     );
+
+    // Partially unstaging one line of a newly added staged file works via git apply --cached -R
+    std::fs::write(d.join("brand_new.txt"), "one\ntwo\nthree\n").unwrap();
+    sh(&d, &["add", "brand_new.txt"]);
+    app.reload(true);
+    let idx = app
+        .visible_diff()
+        .iter()
+        .position(|&i| app.files[i].path == "brand_new.txt")
+        .unwrap();
+    app.select(idx);
+    key(&mut app, 'V');
+    key(&mut app, 'j');
+    key(&mut app, ' '); // pick "two"
+    key(&mut app, 'u');
+    assert_eq!(
+        git_out(&d, &["show", ":brand_new.txt"]),
+        "one\nthree\n",
+        "{}",
+        app.msg
+    );
+
+    // Bracketed paste routes into compare, filter, search, note, and commit prompts
+    key(&mut app, 'B');
+    assert_eq!(app.base(), crate::git::Base::Worktree);
+    key(&mut app, 'c');
+    app.paste("HEAD\n");
+    assert_eq!(app.compare_input, "HEAD");
+    app.key(KeyCode::Esc.into());
+
+    key(&mut app, '/');
+    app.paste("brand\n");
+    assert_eq!(app.filter, "brand");
+    app.key(KeyCode::Esc.into());
+
+    key(&mut app, 'S');
+    app.paste("two\n");
+    assert_eq!(app.search_input, "two");
+    app.key(KeyCode::Esc.into());
+
+    key(&mut app, 'C');
+    assert!(app.committing);
+    app.paste("Subject\r\n\r\nBody");
+    assert_eq!(app.commit_input, "Subject\n\nBody");
+    app.key(KeyCode::Esc.into());
+
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -1642,4 +1783,540 @@ fn drag_selects_and_copies_code_without_the_gutter() {
     ));
     assert_eq!(app.copied, "alpha\nBETA");
     std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn notes_deletion_keeps_picked_indices_and_renamed_secrets_hide_in_context() {
+    use ratatui::crossterm::event::KeyCode;
+    let d = std::env::temp_dir().join(format!("ezcode-s4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join(".env"), "API_TOKEN=SUPERSECRET\n").unwrap();
+    std::fs::write(d.join("a.rs"), "fn a() {\n    one();\n    two();\n}\n").unwrap();
+    sh(&d, &["add", "-f", ".env", "a.rs"]);
+    sh(&d, &["commit", "-qm", "init"]);
+    // rename `.env` to `config.txt` and modify it so `old_path` carries the secret name
+    sh(&d, &["mv", ".env", "config.txt"]);
+    std::fs::write(d.join("config.txt"), "API_TOKEN=CHANGEDSECRET\n").unwrap();
+
+    let mut app = App::new(d.clone());
+    // select `config.txt` (renamed from `.env`) and ensure `chat_request` hides its diff
+    let (url, seen) = fake_llm_rec(vec![sse(&[serde_json::json!({"content": "ok"})])]);
+    app.chat.cfg = Some(crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: 4,
+        model_fast: None,
+    });
+    app.chat_send("what changed?".into());
+    let start = std::time::Instant::now();
+    while app.chat.busy && start.elapsed().as_secs() < 5 {
+        app.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let body = seen.lock().unwrap()[0].clone();
+    assert!(
+        !body.contains("SUPERSECRET") && !body.contains("CHANGEDSECRET"),
+        "renamed secret leaked in IDE context: {body}"
+    );
+
+    // three notes: pick #0 and #2, delete #1 -> picked becomes {0, 1} instead of clearing!
+    let mk = |line: u32, text: &str| crate::notes::Note {
+        path: "a.rs".into(),
+        line,
+        old: false,
+        code: String::new(),
+        text: text.into(),
+        ai: true,
+        stale: false,
+    };
+    app.notes = vec![mk(1, "same"), mk(2, "middle"), mk(3, "same")];
+    app.notes_open = true;
+    app.notes_picked.extend([0usize, 2usize]);
+    app.notes_sel = 1;
+    app.key(KeyCode::Char('d').into());
+    assert_eq!(app.notes.len(), 2);
+    let mut got: Vec<usize> = app.notes_picked.iter().copied().collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![0, 1]);
+
+    // applying a proposal for line 1 with duplicate text "same" keeps line 3's note intact
+    app.notes_open = false;
+    let target_note = app.notes[0].clone();
+    app.proposals = vec![(
+        crate::propose::Proposal {
+            path: "a.rs".into(),
+            note: Some(0),
+            old: "    one();".into(),
+            new: "    one_fixed();".into(),
+        },
+        Some(target_note),
+    )];
+    app.key(KeyCode::Char('y').into());
+    assert_eq!(
+        app.notes.len(),
+        1,
+        "only the resolved line's note is removed"
+    );
+    assert_eq!(app.notes[0].line, 3);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn tall_popups_scroll_narrow_layout_holds_and_cjk_drag_copies_cleanly() {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let click = |column, row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let d = std::env::temp_dir().join(format!("ezcode-s5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let old_text: String = (1..=30).map(|i| format!("old {i}\n")).collect();
+    std::fs::write(d.join("a.txt"), &old_text).unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), format!("{old_text}你好世界\n")).unwrap();
+
+    let mut app = App::new(d.clone());
+    // narrow split pane with AI panel open never panics or crushes content to 0 width
+    app.chat.open = true;
+    let mut narrow = Terminal::new(TestBackend::new(48, 12)).unwrap();
+    narrow.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(app.content_rect.width >= 8);
+    app.chat.open = false;
+
+    // 25 notes in a 14-row terminal: moving to the last note scrolls `notes_top` and keeps hint
+    app.notes = (1..=25)
+        .map(|i| crate::notes::Note {
+            path: "a.txt".into(),
+            line: i,
+            old: false,
+            code: String::new(),
+            text: format!("note-{i}"),
+            ai: false,
+            stale: false,
+        })
+        .collect();
+    app.notes_open = true;
+    app.notes_sel = 24;
+    let mut short = Terminal::new(TestBackend::new(90, 14)).unwrap();
+    short.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&short);
+    assert!(
+        s.contains("note-25") && s.contains("Space pick"),
+        "selected note and pinned hint both stay visible:\n{s}"
+    );
+    assert!(app.notes_top > 10);
+    app.notes_open = false;
+
+    // 30-line AI proposal on a 14-row terminal scrolls with `j` and still clicks `y apply`
+    let new_text: String = (1..=30).map(|i| format!("new {i}\n")).collect();
+    app.proposals = vec![(
+        crate::propose::Proposal {
+            path: "a.txt".into(),
+            note: None,
+            old: old_text.trim_end().into(),
+            new: new_text.trim_end().into(),
+        },
+        None,
+    )];
+    short.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(app.proposal_scrollable);
+    app.key(KeyCode::Char('j').into());
+    app.key(KeyCode::Char('j').into());
+    assert_eq!(app.proposal_scroll, 2);
+    short.draw(|f| draw(f, &mut app)).unwrap();
+    let pr = app.popup_rect;
+    // click `y apply` in " j/k scroll · y apply · n skip · Esc stop"
+    app.mouse(click(pr.x + 15, pr.y + pr.height - 2));
+    assert!(
+        app.proposals.is_empty(),
+        "clicking pinned `y apply` applied edit"
+    );
+
+    // CJK mouse drag copies `"你好世界"` without continuation-cell spaces
+    let mut wide = Terminal::new(TestBackend::new(100, 35)).unwrap();
+    wide.draw(|f| draw(f, &mut app)).unwrap();
+    app.scroll = app.rows.len().saturating_sub(10);
+    wide.draw(|f| draw(f, &mut app)).unwrap();
+    let ws = screen(&wide);
+    let cjk_row = ws.lines().position(|l| l.contains('你')).unwrap() as u16;
+    let cr = app.content_rect;
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: cr.x,
+        row: cjk_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    wide.draw(|f| draw(f, &mut app)).unwrap();
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Drag(MouseButton::Left),
+        column: cr.x + cr.width - 1,
+        row: cjk_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    wide.draw(|f| draw(f, &mut app)).unwrap();
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: cr.x + cr.width - 1,
+        row: cjk_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.copied, "你好世界");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn qol_whitespace_toggle_hunk_folding_and_cross_file_search() {
+    use ratatui::crossterm::event::KeyCode;
+    let d = std::env::temp_dir().join(format!("ezcode-qol1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let a_orig: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(d.join("a.txt"), &a_orig).unwrap();
+    std::fs::write(d.join("b.txt"), "top\nold\nbottom\n").unwrap();
+    std::fs::write(d.join("ws.txt"), "alpha\nbeta\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+
+    let a_new = a_orig
+        .replace("line 2\n", "needle one\n")
+        .replace("line 19\n", "other change\n");
+    std::fs::write(d.join("a.txt"), &a_new).unwrap();
+    std::fs::write(d.join("b.txt"), "top\nneedle two\nbottom\n").unwrap();
+    std::fs::write(d.join("ws.txt"), "  alpha  \nbeta\n").unwrap();
+
+    let mut app = App::new(d.clone());
+    let mut t = Terminal::new(TestBackend::new(110, 26)).unwrap();
+    assert_eq!(app.files.len(), 3, "a.txt, b.txt, ws.txt");
+
+    // `w` hides whitespace-only changes (`ws.txt` disappears) and guards hunk staging
+    app.key(KeyCode::Char('w').into());
+    assert!(app.ignore_ws);
+    assert_eq!(app.files.len(), 2, "ws.txt hidden under -w");
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&t).lines().next().unwrap().contains("[-w]"));
+    app.key(KeyCode::Char('y').into());
+    assert!(app.msg.contains("press w first"), "{}", app.msg);
+    app.key(KeyCode::Char('w').into());
+    assert!(!app.ignore_ws);
+    assert_eq!(app.files.len(), 3);
+
+    // `z` folds active hunk in a.txt; `Z` folds all, `Z` again unfolds all
+    assert_eq!(app.cur_diff().unwrap().path, "a.txt");
+    let full_rows = app.rows.len();
+    app.key(KeyCode::Char('z').into());
+    assert!(app.rows.len() < full_rows);
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&t).contains("lines folded (z unfolds)"));
+    app.key(KeyCode::Char('Z').into());
+    assert_eq!(
+        app.rows.len(),
+        2,
+        "both hunks in a.txt collapsed to header rows"
+    );
+    app.key(KeyCode::Char('Z').into());
+    assert_eq!(app.rows.len(), full_rows);
+
+    // Fold b.txt's hunk, then search "needle" from a.txt and hop across files with `n` / `N`
+    app.key(KeyCode::Char(']').into());
+    assert_eq!(app.cur_diff().unwrap().path, "b.txt");
+    app.key(KeyCode::Char('z').into());
+    assert_eq!(app.rows.len(), 1, "b.txt hunk is folded");
+    app.key(KeyCode::Char('[').into());
+    assert_eq!(app.cur_diff().unwrap().path, "a.txt");
+
+    app.key(KeyCode::Char('S').into());
+    for ch in "needle".chars() {
+        app.key(KeyCode::Char(ch).into());
+    }
+    app.key(KeyCode::Enter.into());
+    assert_eq!(app.cur_diff().unwrap().path, "a.txt");
+    assert!(app.msg.starts_with("match 1 of 1"), "{}", app.msg);
+
+    // Next match hops into b.txt and auto-unfolds its matching hunk
+    app.key(KeyCode::Char('n').into());
+    assert_eq!(app.cur_diff().unwrap().path, "b.txt");
+    assert!(app.rows.len() > 1, "matching hunk in b.txt unfolded");
+    assert!(app.msg.contains("in b.txt"), "{}", app.msg);
+
+    // Next match wraps across changed files back to a.txt; `N` steps back to b.txt
+    app.key(KeyCode::Char('n').into());
+    assert_eq!(app.cur_diff().unwrap().path, "a.txt");
+    assert!(app.msg.contains("in a.txt"), "{}", app.msg);
+    app.key(KeyCode::Char('N').into());
+    assert_eq!(app.cur_diff().unwrap().path, "b.txt");
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn qol_commit_picker_and_chat_persistence() {
+    use ratatui::crossterm::event::KeyCode;
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-qol2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("first.txt"), "one\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "root commit"]);
+
+    std::fs::write(d.join("second.txt"), "two\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "add second"]);
+
+    std::fs::write(d.join("third.txt"), "three\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "add third"]);
+
+    let mut app = App::new(d.clone());
+    let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+
+    // `H` opens commit picker; `G` + `Enter` inspects the root commit cleanly (no ~1 failure)
+    app.key(KeyCode::Char('H').into());
+    assert!(app.commits_open);
+    assert_eq!(app.commits.len(), 3);
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&t).contains("Commits 3"));
+    app.key(KeyCode::Char('G').into());
+    app.key(KeyCode::Enter.into());
+    assert!(!app.commits_open);
+    assert_eq!(app.files.len(), 1);
+    assert_eq!(app.files[0].path, "first.txt");
+
+    // Mark commit 2 with Space, move to commit 0 (newest), press Enter -> compares c1..c3
+    app.key(KeyCode::Char('H').into());
+    app.key(KeyCode::Char('G').into());
+    app.key(KeyCode::Char(' ').into());
+    assert_eq!(app.commits_base, Some(2));
+    app.key(KeyCode::Char('g').into());
+    app.key(KeyCode::Enter.into());
+    let paths: Vec<&str> = app.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, vec!["second.txt", "third.txt"]);
+
+    // `b` returns to normal bases
+    app.key(KeyCode::Char('b').into());
+    assert!(app.compare.is_none());
+
+    // Chat persistence: run a fake AI turn with a tool call, reopen App, verify saved & `/clear`
+    let tool_call = sse(&[
+        json!({"tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]}),
+    ]);
+    let answer = sse(&[json!({"content": "Look at first.txt:1 for details."})]);
+    let (url, _seen) = fake_llm_rec(vec![tool_call, answer]);
+    app.chat.cfg = Some(crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: 4,
+        model_fast: None,
+    });
+    app.chat_send("where does it start?".into());
+    let start = std::time::Instant::now();
+    while app.chat.busy && start.elapsed().as_secs() < 10 {
+        app.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        d.join(".git/ezcode-chat.json").is_file(),
+        "chat saved inside .git/"
+    );
+    assert!(
+        crate::git::untracked(&d).is_empty(),
+        "saved chat never shows as untracked"
+    );
+
+    let mut reopened = App::new(d.clone());
+    assert_eq!(
+        reopened.chat.items.len(),
+        2,
+        "user + assistant turns restored without noisy tool lines"
+    );
+    assert!(!reopened.chat.msgs.is_empty());
+    assert_eq!(reopened.chat.refs, vec![("first.txt".into(), 1)]);
+
+    reopened.chat_send("/clear".into());
+    assert!(!d.join(".git/ezcode-chat.json").exists());
+    assert!(App::new(d.clone()).chat.items.is_empty());
+
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn whole_file_stage_unstage_and_discard() {
+    use ratatui::crossterm::event::KeyCode;
+    let d = TempDir::new("whole-file");
+    sh(&d, &["init", "-q"]);
+    let orig: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(d.join("multi.txt"), &orig).unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+
+    // Modify two separate hunks in multi.txt and add an untracked file
+    let edited = orig
+        .replace("line 2\n", "LINE TWO\n")
+        .replace("line 19\n", "LINE NINETEEN\n");
+    std::fs::write(d.join("multi.txt"), &edited).unwrap();
+    std::fs::write(d.join("added.txt"), "brand new\n").unwrap();
+
+    let mut app = App::new(d.path());
+    assert_eq!(app.cur_diff().unwrap().path, "added.txt");
+
+    // Stage whole untracked file with `Y`, then stage multi-hunk `multi.txt` with `Y`
+    app.key(KeyCode::Char('Y').into());
+    assert!(app.msg.contains("staged file added.txt"), "{}", app.msg);
+    app.key(KeyCode::Char(']').into());
+    assert_eq!(app.cur_diff().unwrap().path, "multi.txt");
+    assert_eq!(app.cur_diff().unwrap().hunks.len(), 2);
+    app.key(KeyCode::Char('Y').into());
+    assert!(app.msg.contains("staged file multi.txt"), "{}", app.msg);
+
+    // Switch to `Staged` (`b`) -> both files are staged; `Y` unstages all of `multi.txt`
+    app.key(KeyCode::Char('b').into());
+    assert_eq!(app.base(), crate::git::Base::Staged);
+    assert_eq!(app.files.len(), 2);
+    let pos = app
+        .files
+        .iter()
+        .position(|f| f.path == "multi.txt")
+        .unwrap();
+    app.select(pos);
+    app.key(KeyCode::Char('Y').into());
+    assert!(app.msg.contains("unstaged file multi.txt"), "{}", app.msg);
+    assert_eq!(app.files.len(), 1);
+    assert_eq!(app.files[0].path, "added.txt");
+
+    // Switch back to `Worktree` (`B`); test `X` twice discard on `multi.txt` and `added.txt`
+    app.key(KeyCode::Char('B').into());
+    assert_eq!(app.base(), crate::git::Base::Worktree);
+    let pos = app
+        .files
+        .iter()
+        .position(|f| f.path == "multi.txt")
+        .unwrap();
+    app.select(pos);
+    app.key(KeyCode::Char('X').into());
+    assert!(app.msg.contains("press X again to discard"), "{}", app.msg);
+    assert_eq!(
+        std::fs::read_to_string(d.join("multi.txt")).unwrap(),
+        edited
+    );
+    app.key(KeyCode::Char('X').into());
+    assert!(
+        app.msg.contains("discarded all changes in multi.txt"),
+        "{}",
+        app.msg
+    );
+    assert_eq!(std::fs::read_to_string(d.join("multi.txt")).unwrap(), orig);
+
+    // `added.txt` was newly staged (`Status::Added`) — `X` twice removes it cleanly too
+    assert_eq!(app.cur_diff().unwrap().path, "added.txt");
+    app.key(KeyCode::Char('X').into());
+    app.key(KeyCode::Char('X').into());
+    assert!(!d.join("added.txt").exists());
+    assert!(app.files.is_empty());
+}
+
+#[test]
+fn jump_unreviewed_code_block_spacing_and_idle_drag_buffer() {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let d = TempDir::new("unreviewed-chat");
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "a1\n").unwrap();
+    std::fs::write(d.join("b.txt"), "b1\n").unwrap();
+    std::fs::write(d.join("c.txt"), "c1\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), "a2\n").unwrap();
+    std::fs::write(d.join("b.txt"), "b2\n").unwrap();
+    std::fs::write(d.join("c.txt"), "c2\n").unwrap();
+
+    let mut app = App::new(d.path());
+    // Mark b.txt reviewed, go back to a.txt, press `}` -> skips b.txt and lands on c.txt!
+    app.select(1);
+    assert_eq!(app.cur_diff().unwrap().path, "b.txt");
+    app.key(KeyCode::Char('v').into()); // marks b.txt reviewed and auto-advances to c.txt
+    app.select(0);
+    assert_eq!(app.cur_diff().unwrap().path, "a.txt");
+    app.key(KeyCode::Char('}').into());
+    assert_eq!(app.cur_diff().unwrap().path, "c.txt");
+    assert!(
+        app.msg.contains("unreviewed: c.txt (2 left)"),
+        "{}",
+        app.msg
+    );
+
+    // `}` again wraps to a.txt; `{` goes back to c.txt
+    app.key(KeyCode::Char('}').into());
+    assert_eq!(app.cur_diff().unwrap().path, "a.txt");
+    assert!(app.msg.contains("wrapped"), "{}", app.msg);
+    app.key(KeyCode::Char('{').into());
+    assert_eq!(app.cur_diff().unwrap().path, "c.txt");
+
+    // Mark remaining files reviewed -> `}` reports all reviewed
+    app.key(KeyCode::Char('v').into()); // marks c.txt, moves to a.txt
+    app.key(KeyCode::Char('v').into()); // marks a.txt
+    app.key(KeyCode::Char('}').into());
+    assert_eq!(app.msg, "all 3 file(s) reviewed");
+
+    // Code-block spacing in AI panel preserves indentation & aligned columns
+    app.chat.open = true;
+    app.chat.items.push(crate::chat::Item::Assistant(
+        "```rust\n    let a    = 1;\n```".into(),
+    ));
+    let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert!(
+        s.contains("     let a    = 1;"),
+        "expected preserved indentation and internal spaces in code block:\n{s}"
+    );
+
+    // Drag selection releases `app.screen` on mouse-up and does not re-clone on idle redraws
+    let cr = app.content_rect;
+    let ev = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.mouse(ev(
+        MouseEventKind::Down(MouseButton::Left),
+        cr.x + 14,
+        cr.y + 1,
+    ));
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(app.screen.is_some(), "screen captured during active drag");
+    app.mouse(ev(
+        MouseEventKind::Drag(MouseButton::Left),
+        cr.x + 20,
+        cr.y + 1,
+    ));
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    app.mouse(ev(
+        MouseEventKind::Up(MouseButton::Left),
+        cr.x + 20,
+        cr.y + 1,
+    ));
+    assert!(app.screen.is_none(), "screen released after mouse-up");
+    assert!(app.drag.is_some_and(|dr| !dr.active));
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(
+        app.screen.is_none(),
+        "idle redraw does not clone screen buffer"
+    );
 }
