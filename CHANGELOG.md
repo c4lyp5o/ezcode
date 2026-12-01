@@ -4,7 +4,14 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Added
+- `Enter` on an empty input while the AI works makes it answer now with what it has.
+- `ai_max_steps` (default 40) sets how many rounds of tool calls the AI may use.
+
 ### Fixed
+- The AI no longer stops after 16 tool rounds with no answer. It gets 40 rounds, shows `· 12/40` on each tool line, and always ends with an answer round that has tools switched off.
+- Halfway through a long run (round 10, or half a smaller budget) the AI is reminded to wrap up.
+- Long AI runs stay fast: within a run, only the latest 8 tool results are re-sent whole, and the model is told to explore efficiently.
 - On Windows, paths in messages (such as where `M` saved the notes) use `\` throughout instead of mixing `/` and `\`.
 
 ## [0.2.0] - 2026-12-01

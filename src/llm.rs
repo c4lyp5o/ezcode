@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-const MAX_STEPS: usize = 16;
+/// Rounds of tool calls before the AI must answer (`ai_max_steps` changes it).
+pub const DEFAULT_MAX_STEPS: usize = 40;
 
 pub type Config = AiConfig;
 
@@ -77,13 +78,18 @@ pub fn compact(msgs: &mut Vec<Value>) {
     }
 }
 
-pub fn system_prompt(repo: &str, branch: &str) -> String {
+pub fn system_prompt(repo: &str, branch: &str, max_steps: usize) -> String {
     format!(
         "You are the AI assistant inside ezcode, a terminal IDE for reading code. The user mostly reviews changes made by coding agents, so the diff matters most. \
 Repository: {repo} (branch {branch}). You have read-only tools (read_file, list_files, search, git_diff, git_log, git_show); use them to verify before claiming things, \
 rather than guessing. You cannot modify files, but you can propose edits: write each as a block of `@@@ EDIT <path>`, the exact existing lines (must appear once in the file), `@@@ WITH`, the replacement lines, then `@@@ END`. The user sees each block as a diff and applies it or not. \
 To flag an issue for the user's review list, write `@@@ NOTE path:line short description` on its own line. Be concise and concrete. Cite code as `path:line` (repo-relative) so the user can jump to it. \
-Each user message may end with an [IDE context] block describing what the user is currently looking at."
+Each user message may end with an [IDE context] block describing what the user is currently looking at. \
+You have at most {max_steps} rounds of tool calls per answer; plan for far fewer. Work efficiently: \
+call several tools in one round when they do not depend on each other, prefer git_diff and search over \
+reading whole files, read only the line ranges you need, and stop exploring as soon as you can answer. \
+For broad requests such as \"review this repo\", start from git_diff, git_log and list_files, read only the \
+few files that matter most, and answer within about 10 rounds; go deeper only when the user asks."
     )
 }
 
@@ -94,6 +100,7 @@ pub fn spawn(
     mut msgs: Vec<Value>,
     tx: Sender<Ev>,
     cancel: Arc<AtomicBool>,
+    wrap: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -102,12 +109,26 @@ pub fn spawn(
             .build()
             .into();
         let url = format!("{}/chat/completions", cfg.base_url);
-        for step in 0..MAX_STEPS {
+        let max = cfg.max_steps.max(1);
+        // rounds 0..max may call tools; one more round, with tools switched off, makes
+        // the model answer from what it found instead of stopping with nothing
+        for step in 0..=max {
             if cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(Ev::Err("cancelled".into()));
                 return;
             }
-            let body = json!({"model": cfg.model, "messages": msgs, "tools": tools::specs(), "stream": true});
+            let asked = wrap.load(Ordering::Relaxed);
+            let last = step == max || asked;
+            if last {
+                msgs.push(json!({"role": "user", "content": budget_note(max, asked)}));
+            } else if step > 0 && step == nudge_at(max) {
+                msgs.push(json!({"role": "user", "content": nudge_note(step, max)}));
+            }
+            trim_run(&mut msgs);
+            let mut body = json!({"model": cfg.model, "messages": msgs, "tools": tools::specs(), "stream": true});
+            if last {
+                body["tool_choice"] = json!("none");
+            }
             let mut req = agent.post(&url).header("Content-Type", "application/json");
             if !cfg.api_key.is_empty() {
                 req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
@@ -130,10 +151,16 @@ pub fn spawn(
                 let _ = tx.send(Ev::Err("empty response from model".into()));
                 return;
             }
-            if let Some(t) = msg["content"].as_str().filter(|t| !t.trim().is_empty()) {
+            let text = msg["content"].as_str().filter(|t| !t.trim().is_empty());
+            if let Some(t) = text {
                 let _ = tx.send(Ev::Text(t.to_string()));
             }
-            let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+            // on the last round, tool calls are ignored: there is no budget left to run them
+            let calls = if last {
+                vec![]
+            } else {
+                msg["tool_calls"].as_array().cloned().unwrap_or_default()
+            };
             // keep only the fields every OpenAI-compatible server accepts back
             let mut keep = json!({"role": "assistant", "content": msg["content"]});
             if !calls.is_empty() {
@@ -141,6 +168,11 @@ pub fn spawn(
             }
             msgs.push(keep);
             if calls.is_empty() {
+                if last && text.is_none() {
+                    let _ = tx.send(Ev::Text(format!(
+                        "(the AI used all {max} tool rounds without an answer: ask a narrower question, or raise ai_max_steps)"
+                    )));
+                }
                 let _ = tx.send(Ev::Done(msgs));
                 return;
             }
@@ -150,17 +182,63 @@ pub fn spawn(
                     .as_str()
                     .and_then(|a| serde_json::from_str(a).ok())
                     .unwrap_or_else(|| json!({}));
-                let _ = tx.send(Ev::Tool(tools::label(&name, &args)));
+                let label = tools::label(&name, &args);
+                let _ = tx.send(Ev::Tool(format!("{label} · {}/{max}", step + 1)));
                 let out = tools::run_with(&root, &name, &args, &base, cfg.read_secrets);
                 msgs.push(json!({"role": "tool", "tool_call_id": c["id"], "content": out}));
             }
-            if step == MAX_STEPS - 1 {
-                let _ = tx.send(Ev::Text(format!("(stopped after {MAX_STEPS} tool rounds)")));
-                let _ = tx.send(Ev::Done(msgs));
-                return;
-            }
         }
     });
+}
+
+/// Told to the model when it must answer: its tool rounds are used up, or the user
+/// pressed Enter to have it answer now.
+fn budget_note(max: usize, asked: bool) -> String {
+    let why = if asked {
+        "The user asked you to answer now.".to_string()
+    } else {
+        format!("You have used all {max} rounds of tool calls.")
+    };
+    format!(
+        "{why} Do not call tools. Answer from what you found so far, and say plainly what \
+you did not get to check."
+    )
+}
+
+/// The round at which the model is reminded to wrap up: round 10, or halfway through a
+/// smaller budget.
+fn nudge_at(max: usize) -> usize {
+    10.min(max / 2)
+}
+
+fn nudge_note(used: usize, max: usize) -> String {
+    format!(
+        "You have used {used} of {max} rounds of tool calls. Wrap up: answer now unless \
+something essential is still missing, and then use only the few calls you need."
+    )
+}
+
+/// Tool results in the current run that stay whole; older ones are cut to a preview.
+const RUN_TOOL_KEEP: usize = 8;
+
+/// Keep a long run fast: after the newest user message, only the last `RUN_TOOL_KEEP`
+/// tool results are sent whole. Each result stays in place, so calls keep their answers.
+fn trim_run(msgs: &mut [Value]) {
+    let start = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+    let tools: Vec<usize> = (start..msgs.len())
+        .filter(|&i| msgs[i]["role"] == "tool")
+        .collect();
+    for &i in tools.iter().rev().skip(RUN_TOOL_KEEP) {
+        let Some(text) = msgs[i]["content"].as_str() else {
+            continue;
+        };
+        if text.chars().count() > OLD_TOOL_KEEP {
+            let keep: String = text.chars().take(OLD_TOOL_KEEP).collect();
+            msgs[i]["content"] = json!(format!(
+                "{keep}\n…[earlier tool output trimmed; call the tool again if you need it]"
+            ));
+        }
+    }
 }
 
 /// Read one model reply. Streams `text/event-stream` answers piece by piece (sending
@@ -322,5 +400,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn trim_run_keeps_the_latest_tool_results_whole() {
+        let big = "x".repeat(3_000);
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "q"}),
+        ];
+        for i in 0..12 {
+            msgs.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}")}]}));
+            msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": big}));
+        }
+        trim_run(&mut msgs);
+        let lens: Vec<usize> = msgs
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap().len())
+            .collect();
+        assert!(lens[..4].iter().all(|&n| n < 1_400), "{lens:?}");
+        assert!(lens[4..].iter().all(|&n| n == 3_000), "{lens:?}");
+        assert_eq!(
+            msgs.len(),
+            26,
+            "nothing removed, so every call keeps its answer"
+        );
     }
 }

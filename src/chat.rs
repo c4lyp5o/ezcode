@@ -25,6 +25,8 @@ pub struct Chat {
     pub live: bool,
     pub rx: Option<Receiver<Ev>>,
     pub cancel: Arc<AtomicBool>,
+    /// set by the user to make the AI answer now with what it has
+    pub wrap: Arc<AtomicBool>,
     /// lines scrolled up from the bottom
     pub scroll: usize,
     /// `path:line` references from the latest answer, jumpable with 1-9
@@ -46,6 +48,7 @@ impl Chat {
             live: false,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            wrap: Arc::new(AtomicBool::new(false)),
             scroll: 0,
             refs: vec![],
             cfg,

@@ -1224,8 +1224,11 @@ impl App {
             KeyCode::PageUp => self.chat.scroll += 8,
             KeyCode::PageDown => self.chat.scroll = self.chat.scroll.saturating_sub(8),
             KeyCode::Enter => {
-                if self.chat.busy {
-                    self.msg = "AI is working — Ctrl-C cancels".into();
+                if self.chat.busy && self.chat.input.trim().is_empty() {
+                    self.chat.wrap.store(true, Ordering::Relaxed);
+                    self.msg = "the AI will answer with what it has after this step".into();
+                } else if self.chat.busy {
+                    self.msg = "AI is working — Enter on an empty line makes it answer now".into();
                 } else if !self.chat.input.trim().is_empty() {
                     let t = std::mem::take(&mut self.chat.input);
                     self.chat_send(t);
@@ -1331,7 +1334,7 @@ impl App {
                 self.chat.refs.clear();
                 return;
             }
-            "/review" => "Review the current changes. Use git_diff and read surrounding code where needed. Report real bugs, regressions, missed edge cases and risky changes, most severe first. Put each finding on its own line as `@@@ NOTE path:line short description` (path:line in the new file) so the user can pick which ones you fix. Say so plainly if it looks fine.".to_string(),
+            "/review" => "Review the current changes. Start with git_diff; read surrounding code only where a change needs it. Report real bugs, regressions, missed edge cases and risky changes, most severe first, briefly: findings, not a file-by-file tour. Put each finding on its own line as `@@@ NOTE path:line short description` (path:line in the new file) so the user can pick which ones you fix. Say so plainly if it looks fine.".to_string(),
             "/explain" => "Explain what the change I'm looking at does and why it likely was made, then point out anything suspicious. Keep it short.".to_string(),
             "/summary" => "Summarize all current changes in plain words: what was done, grouped by intent, and which files matter most.".to_string(),
             _ => text.clone(),
@@ -1360,7 +1363,7 @@ impl App {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
             msgs.push(
-                json!({"role": "system", "content": llm::system_prompt(&repo, &self.branch)}),
+                json!({"role": "system", "content": llm::system_prompt(&repo, &self.branch, cfg.max_steps)}),
             );
         }
         msgs.push(json!({"role": "user", "content": format!("{prompt}{}", self.chat_context())}));
@@ -1371,6 +1374,7 @@ impl App {
         self.chat.busy = true;
         self.chat.started = Instant::now();
         self.chat.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.chat.wrap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
         self.chat.rx = Some(rx);
         llm::spawn(
@@ -1380,6 +1384,7 @@ impl App {
             msgs,
             tx,
             self.chat.cancel.clone(),
+            self.chat.wrap.clone(),
         );
     }
 

@@ -9,6 +9,8 @@ pub struct AiConfig {
     pub model: String,
     /// let the AI read gitignored and secret-looking files (off by default)
     pub read_secrets: bool,
+    /// most rounds of tool calls before the AI must answer
+    pub max_steps: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -235,6 +237,10 @@ impl AppConfig {
                 &["ai_read_secrets", "ai.read_secrets"],
             )
             .is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes" | "on")),
+            max_steps: pick(&["EZCODE_AI_MAX_STEPS"], &["ai_max_steps", "ai.max_steps"])
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|n| (1..=200).contains(n))
+                .unwrap_or(crate::llm::DEFAULT_MAX_STEPS),
         });
 
         let theme = pick(&["EZCODE_THEME"], &["theme", "ui.theme"])

@@ -431,9 +431,18 @@ fn fake_llm(content: &str) -> String {
 
 /// Serve these replies to successive requests: (content type, body).
 fn fake_llm_seq(replies: Vec<(&'static str, String)>) -> String {
+    fake_llm_rec(replies).0
+}
+
+/// Like `fake_llm_seq`, and also records each request body.
+fn fake_llm_rec(
+    replies: Vec<(&'static str, String)>,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let rec = seen.clone();
     std::thread::spawn(move || {
         for (ctype, body) in replies {
             let (mut c, _) = listener.accept().unwrap();
@@ -464,10 +473,13 @@ fn fake_llm_seq(replies: Vec<(&'static str, String)>) -> String {
                 "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
+            let text = String::from_utf8_lossy(&req).into_owned();
+            let body_at = text.find("\r\n\r\n").map_or(0, |i| i + 4);
+            rec.lock().unwrap().push(text[body_at..].to_string());
             c.write_all(resp.as_bytes()).unwrap();
         }
     });
-    url
+    (url, seen)
 }
 
 /// A `text/event-stream` body made of these deltas.
@@ -533,6 +545,7 @@ fn streamed_text_grows_live_and_tool_calls_run() {
         api_key: String::new(),
         model: "test".into(),
         read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
     });
     app.key(ratatui::crossterm::event::KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -580,6 +593,7 @@ fn ai_proposes_edits_for_picked_notes_and_user_applies() {
         api_key: String::new(),
         model: "test".into(),
         read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
     });
     let note = |line, text: &str| crate::notes::Note {
         path: "a.txt".into(),
@@ -646,6 +660,7 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
         api_key: String::new(),
         model: "test".into(),
         read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
     });
     app.key(KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -768,6 +783,7 @@ fn commits_staged_changes_with_typed_or_ai_message() {
         api_key: String::new(),
         model: "test".into(),
         read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
     });
     app.key(KeyCode::Char('C').into());
     app.key(KeyCode::Tab.into());
@@ -1101,6 +1117,190 @@ fn stages_unstages_and_discards_single_lines() {
         "a\r\nb\r\nc\r\n",
         "{}",
         app.msg
+    );
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn ai_answers_when_its_tool_rounds_run_out() {
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-bd-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    let call = |id: &str| {
+        sse(&[
+            json!({"tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]}),
+        ])
+    };
+    let run = |final_reply: (&'static str, String)| {
+        let (url, seen) = fake_llm_rec(vec![call("c1"), call("c2"), final_reply]);
+        let mut app = App::new(d.clone());
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: url,
+            api_key: String::new(),
+            model: "test".into(),
+            read_secrets: false,
+            max_steps: 2,
+        });
+        app.chat_send("review the repo".into());
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let bodies = seen.lock().unwrap().clone();
+        (app, bodies)
+    };
+
+    let (app, bodies) = run(sse(&[json!({"content": "Here is what I found."})]));
+    assert_eq!(bodies.len(), 3, "two tool rounds, then one answer round");
+    let req = |b: &String| serde_json::from_str::<serde_json::Value>(b).unwrap();
+    assert!(req(&bodies[1])["tool_choice"].is_null());
+    assert_eq!(
+        req(&bodies[2])["tool_choice"],
+        "none",
+        "tools off for the answer"
+    );
+    assert!(
+        bodies[2].contains("used all 2 rounds"),
+        "the model is told why"
+    );
+    let tools: Vec<&String> = app
+        .chat
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Tool(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        tools[0].ends_with("· 1/2") && tools[1].ends_with("· 2/2"),
+        "{tools:?}"
+    );
+    assert!(
+        matches!(app.chat.items.last(), Some(Item::Assistant(t)) if t == "Here is what I found.")
+    );
+
+    // a model that still asks for a tool gets a clear message, and the call is not run
+    let (app, bodies) = run(call("c3"));
+    assert_eq!(bodies.len(), 3);
+    assert!(
+        matches!(app.chat.items.last(), Some(Item::Assistant(t)) if t.contains("used all 2 tool rounds"))
+    );
+    assert_eq!(
+        app.chat
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Tool(_)))
+            .count(),
+        2
+    );
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn enter_makes_the_ai_answer_now() {
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-wr-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let mut app = App::new(d.clone());
+    app.chat.busy = true;
+    app.chat.typing = true;
+    app.key(ratatui::crossterm::event::KeyCode::Enter.into());
+    assert!(app.chat.wrap.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(app.msg.contains("answer with what it has"), "{}", app.msg);
+
+    // with the flag set, the next round is the answer round: tools off, and the model told why
+    let (url, seen) = fake_llm_rec(vec![sse(&[json!({"content": "Short answer."})])]);
+    let cfg = crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wrap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let msgs = vec![json!({"role": "user", "content": "review"})];
+    crate::llm::spawn(
+        cfg,
+        d.clone(),
+        crate::git::Base::Worktree,
+        msgs,
+        tx,
+        Default::default(),
+        wrap,
+    );
+    let mut texts = vec![];
+    for ev in rx.iter() {
+        match ev {
+            crate::llm::Ev::Text(t) => texts.push(t),
+            crate::llm::Ev::Done(_) | crate::llm::Ev::Err(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(texts, vec!["Short answer."]);
+    let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+    assert_eq!(body["tool_choice"], "none");
+    assert!(body.to_string().contains("asked you to answer now"));
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn ai_is_reminded_to_wrap_up_midway() {
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-nu-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let call = |id: String| {
+        sse(&[
+            json!({"tool_calls": [{"index": 0, "id": id, "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]}),
+        ])
+    };
+    let mut replies: Vec<_> = (0..3).map(|i| call(format!("c{i}"))).collect();
+    replies.push(sse(&[json!({"content": "Done."})]));
+    let (url, seen) = fake_llm_rec(replies);
+    let cfg = crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: 6,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let msgs = vec![json!({"role": "user", "content": "review"})];
+    crate::llm::spawn(
+        cfg,
+        d.clone(),
+        crate::git::Base::Worktree,
+        msgs,
+        tx,
+        Default::default(),
+        Default::default(),
+    );
+    for ev in rx.iter() {
+        if matches!(ev, crate::llm::Ev::Done(_) | crate::llm::Ev::Err(_)) {
+            break;
+        }
+    }
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 4);
+    let nudged: Vec<bool> = bodies.iter().map(|b| b.contains("Wrap up")).collect();
+    assert_eq!(
+        nudged,
+        vec![false, false, false, true],
+        "reminded once, at round 3 of 6"
+    );
+    assert!(bodies[3].contains("used 3 of 6 rounds"));
+    let last: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+    assert!(
+        last["tool_choice"].is_null(),
+        "a reminder, not a stop: tools stay on"
     );
     std::fs::remove_dir_all(&d).ok();
 }
