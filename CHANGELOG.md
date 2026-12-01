@@ -4,6 +4,8 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-01
+
 ### Security
 - A renamed secret file (such as `server.pem` renamed to `notes.txt`) is now hidden from the AI too: diffs are checked against both the old and the new path.
 
