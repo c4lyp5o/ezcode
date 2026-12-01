@@ -4,6 +4,15 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Added
+- More mouse: the wheel moves through the file list, notes list and help; click the AI input to type, a `path:line` under an answer to go there, a note or its `[ ]` in the notes list, and `y apply` / `n skip` on an AI edit.
+
+### Changed
+- The `?` help is grouped into sections with space between them, one key per row, in two columns on wide terminals and scrollable with `j` / `k` on small ones.
+
+### Fixed
+- `y` / `n` on an AI edit work while the chat input is open. Before, `y` was typed into the chat.
+
 ## [0.3.0] - 2026-12-01
 
 ### Security

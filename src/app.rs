@@ -81,6 +81,8 @@ pub struct App {
     pub list_state: ListState,
     pub list_rect: Rect,
     pub content_rect: Rect,
+    /// the notes list or AI edit popup, as last drawn (for clicks)
+    pub popup_rect: Rect,
     pub rows: Vec<Row>,
     pub scroll: usize,
     pub hscroll: usize,
@@ -175,6 +177,7 @@ impl App {
             list_state: ListState::default(),
             list_rect: Rect::default(),
             content_rect: Rect::default(),
+            popup_rect: Rect::default(),
             rows: vec![],
             scroll: 0,
             hscroll: 0,
@@ -1149,6 +1152,67 @@ impl App {
     }
 
     pub fn mouse(&mut self, m: MouseEvent) {
+        let down = matches!(m.kind, MouseEventKind::Down(_));
+        let wheel = match m.kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            _ => 0,
+        };
+        if self.help {
+            match wheel {
+                1 => self.help_scroll += 3,
+                -1 => self.help_scroll = self.help_scroll.saturating_sub(3),
+                _ if down => self.help = false,
+                _ => {}
+            }
+            return;
+        }
+        // a stray click must never commit or run a formatter
+        if self.committing || self.trust_ask.is_some() {
+            return;
+        }
+        let pr = self.popup_rect;
+        let in_popup = m.column >= pr.x
+            && m.column < pr.x + pr.width
+            && m.row > pr.y
+            && m.row + 1 < pr.y + pr.height;
+        if !self.proposals.is_empty() {
+            // the hint row " y apply · n skip · Esc stop" is the last line inside the border
+            if down && in_popup && m.row + 2 == pr.y + pr.height {
+                let key = match m.column - pr.x {
+                    1..=9 => Some('y'),
+                    10..=18 => Some('n'),
+                    _ => None,
+                };
+                if let Some(c) = key {
+                    self.proposal_key(KeyCode::Char(c).into());
+                }
+            }
+            return;
+        }
+        if self.notes_open {
+            let n = self.notes.len();
+            match wheel {
+                1 => self.notes_key(KeyCode::Down.into()),
+                -1 => self.notes_key(KeyCode::Up.into()),
+                _ if down && in_popup && n > 0 => {
+                    let i = (m.row - pr.y - 1) as usize;
+                    if i < n {
+                        self.notes_sel = i;
+                        // the [ ] box picks; the rest of the row just selects
+                        if (1..5).contains(&(m.column - pr.x)) {
+                            self.notes_key(KeyCode::Char(' ').into());
+                            self.notes_sel = i;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let r = self.list_rect;
+        let in_list =
+            m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
         let c = self.chat.rect;
         let in_chat = self.chat.open
             && m.column >= c.x
@@ -1160,10 +1224,23 @@ impl App {
                 self.chat.scroll = self.chat.scroll.saturating_sub(3)
             }
             MouseEventKind::ScrollUp if in_chat => self.chat.scroll += 3,
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if in_list => {
+                self.select_delta(wheel)
+            }
             MouseEventKind::ScrollDown => self.scroll_by(3),
             MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::Down(_) if in_chat => {
+                if m.row == self.chat.input_row {
+                    self.chat.typing = true;
+                } else if let Some(&(_, i)) =
+                    self.chat.ref_rows.iter().find(|(row, _)| *row == m.row)
+                {
+                    self.chat.typing = false;
+                    self.open_ref(i);
+                }
+            }
             MouseEventKind::Down(_) => {
-                let r = self.list_rect;
+                self.chat.typing = false;
                 if m.column >= r.x
                     && m.column < r.x + r.width
                     && m.row > r.y

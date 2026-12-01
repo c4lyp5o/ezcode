@@ -47,9 +47,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if let Some((what, _)) = &app.trust_ask {
         draw_trust(f, what, p);
     } else if !app.proposals.is_empty() {
-        draw_proposal(f, app, p);
+        app.popup_rect = draw_proposal(f, app, p);
     } else if app.notes_open {
-        draw_notes(f, app, p);
+        app.popup_rect = draw_notes(f, app, p);
     }
     if app.help {
         draw_help(f, &mut app.help_scroll, p);
@@ -780,7 +780,7 @@ fn file_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
     out
 }
 
-fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) {
+fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) -> Rect {
     let area = f.area();
     let w = 100
         .min(area.width.saturating_sub(4))
@@ -796,9 +796,10 @@ fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) {
         .border_style(Style::new().fg(p.accent))
         .style(Style::new().bg(p.raised).fg(p.dim));
     f.render_widget(Paragraph::new(lines).block(block), r);
+    r
 }
 
-fn draw_notes(f: &mut Frame, app: &App, p: &Palette) {
+fn draw_notes(f: &mut Frame, app: &App, p: &Palette) -> Rect {
     let mut lines: Vec<Line<'static>> = vec![];
     if app.notes.is_empty() {
         lines.push(Line::styled(
@@ -843,7 +844,7 @@ fn draw_notes(f: &mut Frame, app: &App, p: &Palette) {
     } else {
         format!(" Notes {} ", app.notes.len())
     };
-    popup(f, title, lines, p);
+    popup(f, title, lines, p)
 }
 
 fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
@@ -896,7 +897,7 @@ fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
     popup(f, " Run the repository's formatter? ".into(), lines, p);
 }
 
-fn draw_proposal(f: &mut Frame, app: &App, p: &Palette) {
+fn draw_proposal(f: &mut Frame, app: &App, p: &Palette) -> Rect {
     let (prop, note) = &app.proposals[0];
     let mut lines: Vec<Line<'static>> = vec![];
     if let Some(n) = note {
@@ -925,7 +926,7 @@ fn draw_proposal(f: &mut Frame, app: &App, p: &Palette) {
         Style::new().fg(p.mute),
     ));
     let title = format!(" AI edit 1 of {} — {} ", app.proposals.len(), prop.path);
-    popup(f, title, lines, p);
+    popup(f, title, lines, p)
 }
 
 /// Help sections: a title, then (keys, what they do). One key per row keeps it scannable.
@@ -1124,6 +1125,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let c = &app.chat;
     let w = log.width as usize;
     let mut lines: Vec<Line<'static>> = vec![];
+    let mut ref_start = None;
     if c.items.is_empty() {
         for l in chat::wrap(
             "Ask about the code or the diff. Try /review, /explain, /summary. The AI can read files, search and inspect git history (read-only).",
@@ -1186,6 +1188,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         ));
     } else if !c.refs.is_empty() {
         lines.push(Line::raw(""));
+        ref_start = Some(lines.len());
         for (i, (path, n)) in c.refs.iter().enumerate() {
             lines.push(Line::from(vec![
                 Span::styled(format!("[{}] ", i + 1), Style::new().fg(p.warn).bold()),
@@ -1202,11 +1205,20 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     app.chat.scroll = up;
     let start = lines.len().saturating_sub(h + up);
     let shown: Vec<Line> = lines.into_iter().skip(start).take(h).collect();
+    app.chat.ref_rows = ref_start
+        .map(|r0| {
+            (0..app.chat.refs.len())
+                .filter(|i| (start..start + h).contains(&(r0 + i)))
+                .map(|i| (log.y + (r0 + i - start) as u16, i))
+                .collect()
+        })
+        .unwrap_or_default();
     f.render_widget(
         Paragraph::new(shown).style(Style::new().bg(p.surface).fg(p.ink)),
         log,
     );
 
+    app.chat.input_row = input.y + 1;
     let c = &app.chat;
     let [sep, line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(input);
     f.render_widget(

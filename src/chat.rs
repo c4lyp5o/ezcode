@@ -34,6 +34,9 @@ pub struct Chat {
     pub cfg: Option<Config>,
     pub started: Instant,
     pub rect: ratatui::layout::Rect,
+    /// screen row of the input line, and of each visible `[n] path:line` ref (for clicks)
+    pub input_row: u16,
+    pub ref_rows: Vec<(u16, usize)>,
 }
 
 impl Chat {
@@ -54,6 +57,8 @@ impl Chat {
             cfg,
             started: Instant::now(),
             rect: Default::default(),
+            input_row: 0,
+            ref_rows: vec![],
         }
     }
 }

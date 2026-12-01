@@ -386,6 +386,15 @@ Press `?` inside ezcode for this list.
 | `/` | Filter the file list |
 | `q` / `Q` | Quit (`Q` quits without saving) |
 
+### Mouse
+
+- **Wheel**: scrolls what is under it: the file list, the content, the AI panel, the notes list or the `?` help.
+- **Click**: a file to open it, a line to place the cursor in a file, the AI input to type, or a `path:line` under an answer to go there.
+- **In the notes list**: click a note to select it, or its `[ ]` to pick it.
+- **On an AI edit**: click `y apply` or `n skip`.
+
+Clicks never commit or run a formatter. To select text with the mouse, hold `Shift` while you drag (`Option` on macOS Terminal).
+
 ## Documentation
 
 | Document | Contents |
