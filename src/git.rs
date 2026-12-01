@@ -158,8 +158,14 @@ pub fn toplevel(dir: &Path) -> Option<std::path::PathBuf> {
 
 /// File inside the git dir (for ezcode state), so it never shows up as a change.
 pub fn git_dir_file(root: &Path, name: &str) -> Option<std::path::PathBuf> {
-    git(root, &["rev-parse", "--absolute-git-dir"])
-        .map(|s| std::path::PathBuf::from(s.trim()).join(name))
+    // git prints `C:/Users/...` on Windows; rebuilding the path from its parts gives
+    // the platform's separator, so messages show one style of slash.
+    git(root, &["rev-parse", "--absolute-git-dir"]).map(|s| {
+        Path::new(s.trim())
+            .components()
+            .collect::<std::path::PathBuf>()
+            .join(name)
+    })
 }
 
 fn viewed_file(root: &Path) -> Option<std::path::PathBuf> {
@@ -782,6 +788,22 @@ diff --git a/y.txt b/y.txt\n--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-e\n+f\n";
             partial_hunk(p, &[2].into(), false).is_none(),
             "context only"
         );
+    }
+
+    #[test]
+    fn git_dir_file_uses_one_kind_of_slash() {
+        let d = std::env::temp_dir().join(format!("ezcode-gd-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        git(&d, &["init", "-q"]).unwrap();
+        let f = git_dir_file(&d, "ezcode-review.md").unwrap();
+        let shown = f.display().to_string();
+        let wrong = if cfg!(windows) { '/' } else { '\\' };
+        assert!(!shown.contains(wrong), "{shown}");
+        assert!(
+            shown.ends_with("ezcode-review.md") && f.parent().unwrap().is_dir(),
+            "{shown}"
+        );
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

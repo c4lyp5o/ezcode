@@ -4,6 +4,9 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Fixed
+- On Windows, paths in messages (such as where `M` saved the notes) use `\` throughout instead of mixing `/` and `\`.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
