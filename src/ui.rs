@@ -170,6 +170,16 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 Style::new().fg(p.dim),
             ),
         ])
+    } else if app.searching {
+        Line::from(vec![
+            Span::styled(" search ", Style::new().fg(p.accent).bold()),
+            Span::styled(app.search_input.clone(), Style::new().fg(p.ink)),
+            Span::styled("█", Style::new().fg(p.accent)),
+            Span::styled(
+                "   in this file · Enter finds · Esc",
+                Style::new().fg(p.dim),
+            ),
+        ])
     } else if app.comparing {
         let (hint, color) = if app.msg.is_empty() {
             (
@@ -193,6 +203,15 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else if !app.msg.is_empty() {
         Line::styled(format!(" {}", app.msg), Style::new().fg(p.warn))
+    } else if !app.search.is_empty() {
+        Line::from(vec![
+            Span::styled(" search ", Style::new().fg(p.accent).bold()),
+            Span::styled(app.search.clone(), Style::new().fg(p.ink)),
+            Span::styled(
+                "   n / N next / previous match · Esc clears",
+                Style::new().fg(p.mute),
+            ),
+        ])
     } else if app.editing {
         key_hints(
             &[
@@ -219,6 +238,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("y/x", "stage/discard"),
                     ("v", "reviewed"),
                     ("m", "note"),
+                    ("S", "search"),
                     ("b/c", "view/compare"),
                     ("L", "notes"),
                     ("s", "split"),
@@ -575,8 +595,10 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
     let Some(fd) = app.cur_diff() else {
         return vec![];
     };
+    let hits: std::collections::HashSet<usize> = app.search_rows().into_iter().collect();
     let mut out = vec![];
-    for row in app.rows.iter().skip(app.scroll).take(h) {
+    for (i, row) in app.rows.iter().enumerate().skip(app.scroll).take(h) {
+        let num_fg = if hits.contains(&i) { p.accent } else { p.mute };
         out.push(match row {
             Row::Msg(m) => Line::styled(format!(" {m}"), Style::new().fg(p.mute).bg(p.surface)),
             Row::Hunk(hi) => {
@@ -596,7 +618,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                 let mut v = vec![
                     Span::styled(
                         format!("{} {} ", num(l.old, 5), num(l.new, 5)),
-                        Style::new().fg(p.mute).bg(bg),
+                        Style::new().fg(num_fg).bg(bg),
                     ),
                     Span::styled(sign.0.to_string(), Style::new().fg(sign.1).bg(bg).bold()),
                     note_mark(app.noted(&fd.path, l), bg, p),
@@ -614,9 +636,17 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
             }
             Row::Pair(a, b) => {
                 let half = w.saturating_sub(1) / 2;
-                let mut v = side(app, fd, *a, half, true, p);
+                let mut v = side(app, fd, *a, half, true, num_fg, p);
                 v.push(Span::styled("│", Style::new().fg(p.line).bg(p.surface)));
-                v.extend(side(app, fd, *b, w.saturating_sub(1) - half, false, p));
+                v.extend(side(
+                    app,
+                    fd,
+                    *b,
+                    w.saturating_sub(1) - half,
+                    false,
+                    num_fg,
+                    p,
+                ));
                 Line::from(v)
             }
         });
@@ -638,6 +668,7 @@ fn side(
     pos: Option<(usize, usize)>,
     width: usize,
     left: bool,
+    num_fg: Color,
     p: &Palette,
 ) -> Vec<Span<'static>> {
     let hs = app.hscroll;
@@ -656,7 +687,7 @@ fn side(
     let mut v = vec![
         Span::styled(
             format!("{} {sign}", num(n, 5)),
-            Style::new().fg(p.mute).bg(bg),
+            Style::new().fg(num_fg).bg(bg),
         ),
         note_mark(app.noted(&fd.path, l), bg, p),
     ];
@@ -666,13 +697,15 @@ fn side(
 
 fn file_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> {
     let Some(o) = &app.open else { return vec![] };
+    let hits: std::collections::HashSet<usize> = app.search_rows().into_iter().collect();
     let mut out = vec![];
     for (i, segs) in o.lines.iter().enumerate().skip(app.scroll).take(h) {
+        let num_fg = if hits.contains(&i) { p.accent } else { p.mute };
         let n = i as u32 + 1;
         let ch = o.changed.contains(&n);
         let bg = if ch { p.ok_dim } else { p.surface };
         let mut v = vec![
-            Span::styled(format!("{n:>5} "), Style::new().fg(p.mute).bg(p.surface)),
+            Span::styled(format!("{n:>5} "), Style::new().fg(num_fg).bg(p.surface)),
             Span::styled(
                 if ch { "▎" } else { " " },
                 Style::new().fg(p.ok).bg(p.surface),
@@ -848,6 +881,7 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    g / G        top / bottom   h/l  horizontal scroll
    n / p        next / previous hunk (diff) or change (file)
    ] / [        next / previous file  (also J / K)
+   S            search this file; then n / N next / previous match, Esc clears
    Tab          focus list <-> content
  Diff
    b / B        cycle base: all vs HEAD, staged, unstaged, last commit, branch
@@ -1820,6 +1854,87 @@ mod tests {
         assert_eq!(
             git_out(&d, &["log", "-1", "--format=%s"]).trim(),
             "Change a to three"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn searches_the_diff_and_the_open_file() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-se-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        let orig: String = (1..=20).map(|n| format!("l{n}\n")).collect();
+        std::fs::write(d.join("a.txt"), &orig).unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        let changed = orig.replace("l2\n", "foo a\n").replace("l18\n", "foo b\n");
+        std::fs::write(d.join("a.txt"), &changed).unwrap();
+        let typed = |app: &mut App, s: &str| {
+            for c in s.chars() {
+                app.key(KeyCode::Char(c).into());
+            }
+        };
+
+        let mut app = App::new(d.clone());
+        assert_eq!(app.cur_diff().unwrap().hunks.len(), 2);
+        app.key(KeyCode::Char('S').into());
+        assert!(app.searching);
+        typed(&mut app, "foo");
+        app.key(KeyCode::Enter.into());
+        let hits = app.search_rows();
+        assert_eq!(hits.len(), 2, "only the two added lines match");
+        assert_eq!(app.scroll, hits[0]);
+        assert!(app.msg.starts_with("match 1 of 2"), "{}", app.msg);
+        app.key(KeyCode::Char('n').into());
+        assert_eq!(app.scroll, hits[1]);
+        app.key(KeyCode::Char('n').into());
+        assert_eq!(app.scroll, hits[0]);
+        assert!(app.msg.contains("(wrapped)"), "{}", app.msg);
+        app.key(KeyCode::Char('N').into());
+        assert_eq!(app.scroll, hits[1]);
+
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        app.msg.clear();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&t).lines().last().unwrap().contains("search foo"));
+
+        app.key(KeyCode::Esc.into());
+        assert!(app.search.is_empty());
+        app.key(KeyCode::Char('g').into());
+        app.key(KeyCode::Char('n').into());
+        assert!(
+            matches!(app.rows[app.scroll], Row::Hunk(1)),
+            "n moves by hunk again"
+        );
+
+        app.key(KeyCode::Char('S').into());
+        typed(&mut app, "FOO");
+        app.key(KeyCode::Enter.into());
+        assert!(
+            app.msg.contains("no match for FOO"),
+            "a capital letter matches case"
+        );
+        app.key(KeyCode::Esc.into());
+
+        app.key(KeyCode::Char('f').into());
+        let i = app
+            .visible_all()
+            .iter()
+            .position(|&i| app.all[i] == "a.txt")
+            .unwrap();
+        app.select(i);
+        app.key(KeyCode::Char('S').into());
+        for _ in 0..3 {
+            app.key(KeyCode::Backspace.into());
+        }
+        typed(&mut app, "foo b");
+        app.key(KeyCode::Enter.into());
+        assert_eq!(app.scroll, 17);
+        assert_eq!(
+            app.open.as_ref().unwrap().buf.row,
+            17,
+            "i edits at the match"
         );
         std::fs::remove_dir_all(&d).ok();
     }

@@ -99,7 +99,7 @@ the top of the screen is the one keys act on.
 
 1. Start ezcode in the repository the agent worked in.
 2. Read the changes. `n` and `p` jump to the next and previous hunk. `]` and `[` jump to
-   the next and previous file.
+   the next and previous file. `S` searches the file you are reading.
 3. Keep or throw away each hunk. `y` stages it. `x` throws it away: press it twice,
    because this cannot be undone.
 4. Press `v` when a file is done. ezcode marks it reviewed and moves to the next file you
@@ -347,6 +347,7 @@ Press `?` inside ezcode for this list.
 | `j` / `k`, `↑` / `↓` | Scroll, or move in the file list |
 | `n` / `p` | Next / previous hunk, or changed block in a file |
 | `]` / `[` | Next / previous file |
+| `S` | Search this file; then `n` / `N` go to the next / previous match, `Esc` clears |
 | `Tab` | Switch between the file list and the content |
 | `b` / `B` | Next / previous view (what to compare against) |
 | `c` | Compare against a branch, tag or `A..B` range |
