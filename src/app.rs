@@ -1345,11 +1345,13 @@ impl App {
             "/explain" | "/summary" => 12,
             _ => 16,
         };
-        self.chat_request(text, prompt, steps);
+        let fast = matches!(text.as_str(), "/explain" | "/summary");
+        self.chat_request(text, prompt, steps, fast);
     }
 
     /// Send `prompt` to the AI; the chat shows `text` as the user's message.
-    fn chat_request(&mut self, text: String, prompt: String, steps: usize) {
+    /// `fast` uses `model_fast` when it is set, for light tasks.
+    fn chat_request(&mut self, text: String, prompt: String, steps: usize, fast: bool) {
         if !self.chat.busy {
             self.run_text.clear();
         }
@@ -1380,6 +1382,9 @@ impl App {
         msgs.push(json!({"role": "user", "content": ask}));
         let mut cfg = cfg;
         cfg.max_steps = budget;
+        if fast && let Some(m) = cfg.model_fast.clone() {
+            cfg.model = m;
+        }
         llm::compact(&mut msgs);
         self.chat.items.push(Item::User(text));
         self.chat.refs.clear();

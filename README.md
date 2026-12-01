@@ -244,6 +244,7 @@ ezcode reads settings in this order. The first one that is set wins:
 | `api_key` | `EZCODE_API_KEY` or `OPENAI_API_KEY` | none: no `Authorization` header is sent |
 | `model` | `EZCODE_MODEL` | none: the AI stays off |
 | `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files |
+| `model_fast` | `EZCODE_MODEL_FAST` | none: an optional quicker model for commit drafts, explain and summary |
 | `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `40`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 16, explain 12, commit draft 4 |
 
 To try a model once without a file:

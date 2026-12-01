@@ -548,6 +548,7 @@ fn streamed_text_grows_live_and_tool_calls_run() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        model_fast: None,
     });
     app.key(ratatui::crossterm::event::KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -596,6 +597,7 @@ fn ai_proposes_edits_for_picked_notes_and_user_applies() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        model_fast: None,
     });
     let note = |line, text: &str| crate::notes::Note {
         path: "a.txt".into(),
@@ -663,6 +665,7 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        model_fast: None,
     });
     app.key(KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -786,6 +789,7 @@ fn commits_staged_changes_with_typed_or_ai_message() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        model_fast: None,
     });
     app.key(KeyCode::Char('C').into());
     app.key(KeyCode::Tab.into());
@@ -1146,6 +1150,7 @@ fn ai_answers_when_its_tool_rounds_run_out() {
             model: "test".into(),
             read_secrets: false,
             max_steps: 2,
+            model_fast: None,
         });
         app.chat_send("review the repo".into());
         let start = std::time::Instant::now();
@@ -1229,6 +1234,7 @@ fn enter_makes_the_ai_answer_now() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        model_fast: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let wrap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1277,6 +1283,7 @@ fn ai_is_reminded_to_wrap_up_midway() {
         model: "test".into(),
         read_secrets: false,
         max_steps: 6,
+        model_fast: None,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let msgs = vec![json!({"role": "user", "content": "review"})];
@@ -1325,6 +1332,7 @@ fn busy_server_is_retried_and_other_errors_are_not() {
             model: "test".into(),
             read_secrets: false,
             max_steps: crate::llm::DEFAULT_MAX_STEPS,
+            model_fast: None,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let msgs = vec![json!({"role": "user", "content": "hi"})];
@@ -1367,6 +1375,38 @@ fn busy_server_is_retried_and_other_errors_are_not() {
     )]);
     assert_eq!(n, 1, "a client error is not retried");
     assert_eq!(evs, vec!["err:HTTP 400: bad model"]);
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn light_tasks_use_the_fast_model() {
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-fm-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let model_for = |ask: &str| {
+        let (url, seen) = fake_llm_rec(vec![sse(&[json!({"content": "ok"})])]);
+        let mut app = App::new(d.clone());
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: url,
+            api_key: String::new(),
+            model: "strong".into(),
+            read_secrets: false,
+            max_steps: crate::llm::DEFAULT_MAX_STEPS,
+            model_fast: Some("quick".into()),
+        });
+        app.chat_send(ask.into());
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+        body["model"].as_str().unwrap().to_string()
+    };
+    assert_eq!(model_for("/summary"), "quick");
+    assert_eq!(model_for("/review"), "strong");
+    assert_eq!(model_for("why is this slow?"), "strong");
     std::fs::remove_dir_all(&d).ok();
 }
 

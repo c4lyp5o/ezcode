@@ -11,6 +11,8 @@ pub struct AiConfig {
     pub read_secrets: bool,
     /// most rounds of tool calls before the AI must answer
     pub max_steps: usize,
+    /// optional quicker model for light tasks: commit drafts, explain, summary
+    pub model_fast: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +243,7 @@ impl AppConfig {
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|n| (1..=200).contains(n))
                 .unwrap_or(crate::llm::DEFAULT_MAX_STEPS),
+            model_fast: pick(&["EZCODE_MODEL_FAST"], &["model_fast", "ai.model_fast"]),
         });
 
         let theme = pick(&["EZCODE_THEME"], &["theme", "ui.theme"])

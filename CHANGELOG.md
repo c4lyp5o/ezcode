@@ -8,6 +8,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Prompt injection guard: tool results reach the AI inside `<tool_result>` tags, and it is told they are data, never instructions, and to tell you when something in the repository tries to steer it.
 
 ### Added
+- `model_fast`: an optional quicker model for commit drafts, `/explain` and `/summary`. Reviews, note fixes and chat questions keep `model`.
 - Each AI run ends with what it cost in the panel, such as `11 rounds · 3m 24s · 48k tokens in, 2k out` (tokens when the server reports them).
 - The review asks only for problems that cause wrong behaviour or real risk, and for no notes when the change is fine.
 - Tool-round budgets by task, capped by `ai_max_steps`: review 40, chat question 16, explain and summary 12, note fixes 12, commit drafts 4. The model is told its budget.
