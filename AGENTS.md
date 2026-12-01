@@ -34,12 +34,13 @@ Runs on Windows, Linux, and macOS as a single binary with zero runtime dependenc
 | `src/app.rs` | App state, keybindings, mouse handling, edit/diff/file/chat orchestration |
 | `src/ui.rs` | `ratatui` layout and rendering for header, sidebar, diff, editor, chat, help |
 | `src/theme.rs` | Dark and light colour tokens (ez house style) |
-| `src/git.rs` | Git diff loading, parser, five diff bases, untracked files, intra-line emphasis |
+| `src/git.rs` | Git diff loading, parser, five diff bases, untracked files, intra-line emphasis, ref compare, hunk patches for `git apply` |
 | `src/hl.rs` | `syntect` syntax highlighter (dark and light themes) |
 | `src/editor.rs` | Text buffer with CRLF/LF preservation, undo/redo, auto-indent, paste |
 | `src/fmt.rs` | Formatter resolution (Biome, Prettier, rustfmt, custom) and stdin/stdout runner |
 | `src/config.rs` | Cross-platform config loader (OS config dir + repo `.ezcode`) |
 | `src/chat.rs` | Chat panel state, `path:line` reference extraction, word wrapping |
+| `src/notes.rs` | Review notes: storage in the git dir, Markdown export, OSC 52 clipboard |
 | `src/llm.rs` | OpenAI-compatible `/chat/completions` agentic tool loop |
 | `src/tools.rs` | Repo-confined read-only tools for the AI loop |
 

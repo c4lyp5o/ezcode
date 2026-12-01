@@ -5,6 +5,7 @@ use crate::fmt;
 use crate::git::{self, Base, FileDiff, Kind, Seg};
 use crate::hl::Highlighter;
 use crate::llm::{self, Ev};
+use crate::notes::{self, Note};
 use crate::theme::{Palette, ThemeMode};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
@@ -95,6 +96,12 @@ pub struct App {
     pub comparing: bool,
     pub compare_input: String,
     refs: Vec<String>,
+    pub notes: Vec<Note>,
+    /// note being written (text lives in `note_input`)
+    pub noting: Option<Note>,
+    pub note_input: String,
+    /// set after `M` exports, so a second `M` clears the notes
+    export_armed: bool,
 }
 
 impl App {
@@ -103,6 +110,7 @@ impl App {
         let ai_cfg = cfg.ai.clone();
         let theme = cfg.theme;
         let viewed = git::load_viewed(&root);
+        let saved_notes = notes::load(&root);
         let mut a = App {
             branch: git::branch_name(&root),
             cfg,
@@ -141,7 +149,12 @@ impl App {
             comparing: false,
             compare_input: String::new(),
             refs: vec![],
+            notes: vec![],
+            noting: None,
+            note_input: String::new(),
+            export_armed: false,
         };
+        a.notes = saved_notes;
         a.reload(true);
         a
     }
@@ -877,6 +890,125 @@ impl App {
         self.clamp();
     }
 
+    /// Diff line under the top of the view: (line, old side only, code).
+    fn line_at_top(&self) -> Option<(u32, bool, String)> {
+        let f = self.cur_diff()?;
+        let start = self.scroll.min(self.rows.len().saturating_sub(1));
+        let pick = |(h, l): Pos, old_side: bool| {
+            let d = &f.hunks[h].lines[l];
+            match (old_side, d.new, d.old) {
+                (false, Some(n), _) => Some((n, false, d.text.clone())),
+                (_, _, Some(o)) => Some((o, d.new.is_none(), d.text.clone())),
+                _ => None,
+            }
+        };
+        self.rows.get(start..)?.iter().find_map(|r| match r {
+            Row::Line(h, l) => pick((*h, *l), false),
+            Row::Pair(_, Some(b)) => pick(*b, false),
+            Row::Pair(Some(a), None) => pick(*a, true),
+            _ => None,
+        })
+    }
+
+    /// True when a note sits on this diff line of `path`.
+    pub fn noted(&self, path: &str, d: &git::DLine) -> bool {
+        self.notes.iter().any(|n| match d.new {
+            Some(x) => n.same_spot(path, x, false),
+            None => d.old.is_some_and(|o| n.same_spot(path, o, true)),
+        })
+    }
+
+    fn start_note(&mut self) {
+        let Some(path) = self.cur_diff().map(|f| f.path.clone()) else {
+            return;
+        };
+        let Some((line, old, code)) = self.line_at_top() else {
+            self.msg = "no diff line here".into();
+            return;
+        };
+        self.note_input = self
+            .notes
+            .iter()
+            .find(|n| n.same_spot(&path, line, old))
+            .map(|n| n.text.clone())
+            .unwrap_or_default();
+        self.noting = Some(Note {
+            path,
+            line,
+            old,
+            code,
+            text: String::new(),
+        });
+    }
+
+    fn note_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => self.noting = None,
+            KeyCode::Backspace => {
+                self.note_input.pop();
+            }
+            KeyCode::Enter => {
+                let Some(mut n) = self.noting.take() else {
+                    return;
+                };
+                self.notes.retain(|x| !x.same_spot(&n.path, n.line, n.old));
+                let text = self.note_input.trim().to_string();
+                self.msg = if text.is_empty() {
+                    format!("removed note on {}:{}", n.path, n.line)
+                } else {
+                    n.text = text;
+                    let m = format!("noted {}:{} — M copies all notes", n.path, n.line);
+                    self.notes.push(n);
+                    m
+                };
+                if let Err(e) = notes::save(&self.root, &self.notes) {
+                    self.msg = format!("could not save notes: {e}");
+                }
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.note_input.push(c)
+            }
+            _ => {}
+        }
+    }
+
+    fn export_notes(&mut self) {
+        if self.notes.is_empty() {
+            self.msg = "no notes yet — m adds one on the line at the top".into();
+            return;
+        }
+        if self.export_armed {
+            self.export_armed = false;
+            self.notes.clear();
+            self.msg = match notes::save(&self.root, &self.notes) {
+                Ok(()) => "cleared all notes".into(),
+                Err(e) => format!("could not save notes: {e}"),
+            };
+            return;
+        }
+        let text = notes::export(&self.notes, &self.base().label(), &self.branch);
+        let file = git::git_dir_file(&self.root, "ezcode-review.md");
+        let saved = file
+            .as_ref()
+            .map(|f| std::fs::write(f, &text).is_ok())
+            .unwrap_or(false);
+        if !cfg!(test) {
+            use std::io::Write;
+            let mut out = std::io::stdout();
+            let _ = out.write_all(notes::osc52(&text).as_bytes());
+            let _ = out.flush();
+        }
+        let n = self.notes.len();
+        self.msg = match (saved, file) {
+            (true, Some(f)) => format!(
+                "copied {n} notes to clipboard and {} — M again clears them",
+                f.display()
+            ),
+            _ => format!("copied {n} notes to clipboard — M again clears them"),
+        };
+        self.export_armed = true;
+    }
+
     fn compare_key(&mut self, k: KeyEvent) {
         match k.code {
             KeyCode::Esc => self.comparing = false,
@@ -960,6 +1092,9 @@ impl App {
         if k.code != KeyCode::Char('x') {
             self.confirm = None;
         }
+        if k.code != KeyCode::Char('M') {
+            self.export_armed = false;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.help {
             self.help = false;
@@ -975,6 +1110,10 @@ impl App {
         }
         if self.comparing {
             self.compare_key(k);
+            return;
+        }
+        if self.noting.is_some() {
+            self.note_key(k);
             return;
         }
         if self.filtering {
@@ -1063,6 +1202,8 @@ impl App {
                 self.msg = "refreshed".into();
             }
             KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
+            KeyCode::Char('m') if self.view == View::Diff && !ctrl => self.start_note(),
+            KeyCode::Char('M') if self.view == View::Diff => self.export_notes(),
             KeyCode::Char('c') if self.view == View::Diff && !ctrl => {
                 self.comparing = true;
                 self.compare_input = self.compare.clone().unwrap_or_default();

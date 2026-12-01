@@ -1,0 +1,124 @@
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// A review note on one diff line, to hand back to a coding agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub path: String,
+    pub line: u32,
+    /// true when the line only exists on the old side (a deleted line)
+    pub old: bool,
+    pub code: String,
+    pub text: String,
+}
+
+impl Note {
+    pub fn same_spot(&self, path: &str, line: u32, old: bool) -> bool {
+        self.path == path && self.line == line && self.old == old
+    }
+}
+
+pub fn load(root: &Path) -> Vec<Note> {
+    let Some(text) = crate::git::git_dir_file(root, "ezcode-notes.json")
+        .and_then(|f| std::fs::read_to_string(f).ok())
+    else {
+        return vec![];
+    };
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| {
+                    Some(Note {
+                        path: n["path"].as_str()?.to_string(),
+                        line: u32::try_from(n["line"].as_u64()?).ok()?,
+                        old: n["old"].as_bool().unwrap_or(false),
+                        code: n["code"].as_str().unwrap_or("").to_string(),
+                        text: n["text"].as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn save(root: &Path, notes: &[Note]) -> std::io::Result<()> {
+    let file = crate::git::git_dir_file(root, "ezcode-notes.json")
+        .ok_or_else(|| std::io::Error::other("no git dir"))?;
+    let v: Vec<Value> = notes
+        .iter()
+        .map(|n| json!({"path": n.path, "line": n.line, "old": n.old, "code": n.code, "text": n.text}))
+        .collect();
+    std::fs::write(file, serde_json::to_string_pretty(&v).unwrap_or_default())
+}
+
+/// Markdown a coding agent can act on: one bullet per note, sorted by file and line.
+pub fn export(notes: &[Note], base: &str, branch: &str) -> String {
+    let mut sorted: Vec<&Note> = notes.iter().collect();
+    sorted.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+    let mut s = format!("Review notes on {base} (branch {branch}). Please address each one:\n\n");
+    for n in sorted {
+        let side = if n.old { " (removed line)" } else { "" };
+        s.push_str(&format!("- `{}:{}`{side}: {}\n", n.path, n.line, n.text));
+        if !n.code.trim().is_empty() {
+            s.push_str(&format!("  > {}\n", n.code.trim()));
+        }
+    }
+    s
+}
+
+/// OSC 52 escape that asks the terminal to put `text` on the clipboard.
+/// Works over SSH and in most modern terminals, including Windows Terminal.
+pub fn osc52(text: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in text.as_bytes().chunks(3) {
+        let n = (c[0] as u32) << 16
+            | (*c.get(1).unwrap_or(&0) as u32) << 8
+            | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= c.len() {
+                b64.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                b64.push('=');
+            }
+        }
+    }
+    format!("\x1b]52;c;{b64}\x07")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc52_base64_matches_known_values() {
+        assert_eq!(osc52("hi"), "\x1b]52;c;aGk=\x07");
+        assert_eq!(osc52("abc"), "\x1b]52;c;YWJj\x07");
+        assert_eq!(osc52("a"), "\x1b]52;c;YQ==\x07");
+        assert_eq!(osc52(""), "\x1b]52;c;\x07");
+    }
+
+    #[test]
+    fn export_sorts_and_quotes_code() {
+        let n = |path: &str, line, old, text: &str| Note {
+            path: path.into(),
+            line,
+            old,
+            code: "  let x = 1;".into(),
+            text: text.into(),
+        };
+        let out = export(
+            &[
+                n("b.rs", 3, false, "rename"),
+                n("a.rs", 9, true, "why removed?"),
+            ],
+            "all changes vs HEAD",
+            "dev",
+        );
+        let a = out.find("`a.rs:9` (removed line): why removed?").unwrap();
+        let b = out.find("`b.rs:3`: rename").unwrap();
+        assert!(a < b, "{out}");
+        assert!(out.contains("  > let x = 1;\n"));
+    }
+}

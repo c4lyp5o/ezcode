@@ -103,6 +103,14 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
             format!("  reviewed {v}/{}", app.files.len()),
             Style::new().fg(p.mute),
         ),
+        Span::styled(
+            if app.notes.is_empty() {
+                String::new()
+            } else {
+                format!("  notes {}", app.notes.len())
+            },
+            Style::new().fg(p.accent),
+        ),
     ]);
     let line = Line::from(header_spans);
     f.render_widget(
@@ -125,7 +133,20 @@ fn key_hints<'a>(pairs: &[(&'a str, &'a str)], p: &Palette) -> Line<'a> {
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let p = app.palette();
-    let line = if app.comparing {
+    let line = if let Some(n) = &app.noting {
+        Line::from(vec![
+            Span::styled(
+                format!(" note {}:{} ", n.path, n.line),
+                Style::new().fg(p.accent).bold(),
+            ),
+            Span::styled(app.note_input.clone(), Style::new().fg(p.ink)),
+            Span::styled("█", Style::new().fg(p.accent)),
+            Span::styled(
+                "   Enter saves · empty removes · Esc",
+                Style::new().fg(p.dim),
+            ),
+        ])
+    } else if app.comparing {
         let (hint, color) = if app.msg.is_empty() {
             (
                 "   branch, tag or A..B · Tab completes · Enter · Esc".to_string(),
@@ -172,6 +193,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("[/]", "file"),
                     ("v", "reviewed"),
                     ("y/u/x", "stage/unstage/discard"),
+                    ("m/M", "note/copy"),
                     ("s", "split"),
                     ("b", "base"),
                     ("c", "compare"),
@@ -539,10 +561,8 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                         format!("{} {} ", num(l.old, 5), num(l.new, 5)),
                         Style::new().fg(p.mute).bg(bg),
                     ),
-                    Span::styled(
-                        format!("{} ", sign.0),
-                        Style::new().fg(sign.1).bg(bg).bold(),
-                    ),
+                    Span::styled(sign.0.to_string(), Style::new().fg(sign.1).bg(bg).bold()),
+                    note_mark(app.noted(&fd.path, l), bg, p),
                 ];
                 v.extend(spans(
                     &l.hl,
@@ -557,16 +577,9 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
             }
             Row::Pair(a, b) => {
                 let half = w.saturating_sub(1) / 2;
-                let mut v = side(fd, *a, half, app.hscroll, true, p);
+                let mut v = side(app, fd, *a, half, true, p);
                 v.push(Span::styled("│", Style::new().fg(p.line).bg(p.surface)));
-                v.extend(side(
-                    fd,
-                    *b,
-                    w.saturating_sub(1) - half,
-                    app.hscroll,
-                    false,
-                    p,
-                ));
+                v.extend(side(app, fd, *b, w.saturating_sub(1) - half, false, p));
                 Line::from(v)
             }
         });
@@ -574,14 +587,23 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
     out
 }
 
+fn note_mark(on: bool, bg: Color, p: &Palette) -> Span<'static> {
+    if on {
+        Span::styled("●", Style::new().fg(p.accent).bg(bg))
+    } else {
+        Span::styled(" ", Style::new().bg(bg))
+    }
+}
+
 fn side(
+    app: &App,
     fd: &crate::git::FileDiff,
     pos: Option<(usize, usize)>,
     width: usize,
-    hs: usize,
     left: bool,
     p: &Palette,
 ) -> Vec<Span<'static>> {
+    let hs = app.hscroll;
     let code_w = width.saturating_sub(8);
     let Some((h, l)) = pos else {
         return vec![Span::styled(" ".repeat(width), Style::new().bg(p.empty_bg))];
@@ -594,10 +616,13 @@ fn side(
         Kind::Del => '-',
         Kind::Ctx => ' ',
     };
-    let mut v = vec![Span::styled(
-        format!("{} {sign} ", num(n, 5)),
-        Style::new().fg(p.mute).bg(bg),
-    )];
+    let mut v = vec![
+        Span::styled(
+            format!("{} {sign}", num(n, 5)),
+            Style::new().fg(p.mute).bg(bg),
+        ),
+        note_mark(app.noted(&fd.path, l), bg, p),
+    ];
     v.extend(spans(&l.hl, &l.text, l.emph, hs, code_w, (bg, ebg), p.dim));
     v
 }
@@ -647,6 +672,7 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    v            mark file reviewed (resets if the file changes again)
    y / u        stage / unstage the hunk at the top of the view
    x            discard that hunk (press twice; cannot be undone)
+   m / M        note on the line at the top / copy all notes for your agent
    Enter        open file at cursor line   i  open & edit at cursor line
  Editing & Formatting (Prettier, Biome, rustfmt, gofmt, ruff, custom)
    i            enter Edit mode (Esc leaves Edit mode)
@@ -1156,6 +1182,47 @@ mod tests {
 
         app.key(KeyCode::Char('b').into());
         assert_eq!(app.compare, None);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn notes_mark_lines_persist_and_export() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-nt-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.txt"), "one\nTWO\n").unwrap();
+
+        let mut app = App::new(d.clone());
+        app.key(KeyCode::Char('m').into());
+        for c in "why caps?".chars() {
+            app.key(KeyCode::Char(c).into());
+        }
+        app.key(KeyCode::Enter.into());
+        assert_eq!(app.notes.len(), 1);
+        assert_eq!((app.notes[0].line, app.notes[0].old), (1, false));
+        let mut t = Terminal::new(TestBackend::new(160, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("notes 1") && s.contains("●"), "{s}");
+
+        let mut app = App::new(d.clone());
+        assert_eq!(app.notes.len(), 1, "notes survive restart");
+        app.key(KeyCode::Char('m').into());
+        assert_eq!(app.note_input, "why caps?", "editing prefills the note");
+        app.key(KeyCode::Esc.into());
+
+        app.key(KeyCode::Char('M').into());
+        assert!(app.msg.contains("copied 1 notes"), "{}", app.msg);
+        let review = std::fs::read_to_string(d.join(".git/ezcode-review.md")).unwrap();
+        assert!(review.contains("- `a.txt:1`: why caps?"), "{review}");
+        assert!(review.contains("  > one"), "{review}");
+        app.key(KeyCode::Char('M').into());
+        assert!(app.notes.is_empty());
+        assert!(App::new(d.clone()).notes.is_empty(), "clear is saved");
         std::fs::remove_dir_all(&d).ok();
     }
 

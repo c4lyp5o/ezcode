@@ -156,10 +156,14 @@ pub fn toplevel(dir: &Path) -> Option<std::path::PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(|s| s.trim().into())
 }
 
-/// File inside the git dir that keeps reviewed marks, so they never show up as a change.
-fn viewed_file(root: &Path) -> Option<std::path::PathBuf> {
+/// File inside the git dir (for ezcode state), so it never shows up as a change.
+pub fn git_dir_file(root: &Path, name: &str) -> Option<std::path::PathBuf> {
     git(root, &["rev-parse", "--absolute-git-dir"])
-        .map(|s| std::path::PathBuf::from(s.trim()).join("ezcode-viewed"))
+        .map(|s| std::path::PathBuf::from(s.trim()).join(name))
+}
+
+fn viewed_file(root: &Path) -> Option<std::path::PathBuf> {
+    git_dir_file(root, "ezcode-viewed")
 }
 
 /// Load reviewed marks saved as `<hash> <path>` lines. Missing or bad lines are skipped.

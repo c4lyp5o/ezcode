@@ -6,6 +6,7 @@ mod fmt;
 mod git;
 mod hl;
 mod llm;
+mod notes;
 mod theme;
 mod tools;
 mod ui;
