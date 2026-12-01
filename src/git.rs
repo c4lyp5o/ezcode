@@ -280,6 +280,65 @@ pub fn hunk_patch(raw: &str, path: &str, idx: usize) -> Option<(String, String)>
     Some((format!("{header}{hunk}"), head))
 }
 
+/// Keep only the picked lines of a one-hunk patch from `hunk_patch`. `picked` holds
+/// indexes into the hunk's lines (as `parse_diff` numbers them).
+///
+/// For staging (`reverse == false`) an unpicked `-` line becomes context and an unpicked
+/// `+` line is dropped. For discarding or unstaging, applied with `-R`, it is the other
+/// way round. Line endings are kept. `None` if no picked line is a change.
+pub fn partial_hunk(
+    patch: &str,
+    picked: &std::collections::HashSet<usize>,
+    reverse: bool,
+) -> Option<String> {
+    let at = patch.find("\n@@")? + 1;
+    let (head, hunk) = patch.split_at(at);
+    let mut lines = hunk.split_inclusive('\n');
+    let header = lines.next()?;
+    let (old_start, new_start) = parse_range(header);
+    let tail = header.splitn(3, "@@").nth(2).unwrap_or("\n");
+    let (mut body, mut old_n, mut new_n, mut changes) = (String::new(), 0u32, 0u32, 0);
+    let (mut idx, mut kept_last) = (0usize, false);
+    for l in lines {
+        let (kind, rest) = match l.chars().next() {
+            Some('\\') => {
+                if kept_last {
+                    body.push_str(l);
+                }
+                continue;
+            }
+            Some(c @ ('+' | '-' | ' ')) => (c, &l[1..]),
+            _ => (' ', l),
+        };
+        let pick = picked.contains(&idx);
+        idx += 1;
+        let out = match (kind, pick, reverse) {
+            (' ', _, _) => Some(' '),
+            ('+', true, _) | ('-', true, _) => {
+                changes += 1;
+                Some(kind)
+            }
+            ('-', false, false) | ('+', false, true) => Some(' '),
+            _ => None,
+        };
+        kept_last = out.is_some();
+        if let Some(c) = out {
+            body.push(c);
+            body.push_str(rest);
+            match c {
+                '-' => old_n += 1,
+                '+' => new_n += 1,
+                _ => {
+                    old_n += 1;
+                    new_n += 1;
+                }
+            }
+        }
+    }
+    (changes > 0)
+        .then(|| format!("{head}@@ -{old_start},{old_n} +{new_start},{new_n} @@{tail}{body}"))
+}
+
 /// Run `git apply` with `patch` on stdin.
 pub fn apply(root: &Path, patch: &str, args: &[&str]) -> Result<(), String> {
     use std::io::Write;
@@ -699,6 +758,30 @@ diff --git a/y.txt b/y.txt\n--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-e\n+f\n";
         assert!(p.starts_with("diff --git a/y.txt") && p.ends_with("+f\n"));
         assert!(hunk_patch(raw, "x.txt", 2).is_none());
         assert!(hunk_patch(raw, "z.txt", 0).is_none());
+    }
+
+    #[test]
+    fn partial_hunk_keeps_only_picked_lines() {
+        let p = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn\n-a\r\n+A\r\n b\r\n-c\r\n+C\r\n";
+        let pick: std::collections::HashSet<usize> = [0, 1].into();
+        assert_eq!(
+            partial_hunk(p, &pick, false).unwrap(),
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn\n-a\r\n+A\r\n b\r\n c\r\n"
+        );
+        let pick: std::collections::HashSet<usize> = [3, 4].into();
+        assert_eq!(
+            partial_hunk(p, &pick, true).unwrap(),
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn\n A\r\n b\r\n-c\r\n+C\r\n"
+        );
+        let pick: std::collections::HashSet<usize> = [1].into();
+        assert_eq!(
+            partial_hunk(p, &pick, false).unwrap(),
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,4 @@ fn\n a\r\n+A\r\n b\r\n c\r\n"
+        );
+        assert!(
+            partial_hunk(p, &[2].into(), false).is_none(),
+            "context only"
+        );
     }
 
     #[test]

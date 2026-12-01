@@ -203,6 +203,20 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else if !app.msg.is_empty() {
         Line::styled(format!(" {}", app.msg), Style::new().fg(p.warn))
+    } else if app.line_mode {
+        key_hints(
+            &[
+                ("j/k", "move"),
+                ("Space", "pick"),
+                ("y", "stage"),
+                ("u", "unstage"),
+                ("x", "discard"),
+                ("Esc", "done"),
+            ],
+            0,
+            area.width,
+            p,
+        )
     } else if !app.search.is_empty() {
         Line::from(vec![
             Span::styled(" search ", Style::new().fg(p.accent).bold()),
@@ -236,6 +250,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("n/p", "hunk"),
                     ("[/]", "file"),
                     ("y/x", "stage/discard"),
+                    ("V", "lines"),
                     ("v", "reviewed"),
                     ("m", "note"),
                     ("S", "search"),
@@ -495,7 +510,7 @@ fn content_title(app: &App, p: &Palette) -> Line<'static> {
                 if app.split {
                     s.push(Span::styled("split ", Style::new().fg(p.mute)));
                 }
-                if let Some(h) = app.cur_hunk() {
+                if let Some(h) = app.active_hunk() {
                     s.push(Span::styled(
                         format!("· hunk {}/{} ", h + 1, fd.hunks.len()),
                         Style::new().fg(p.accent),
@@ -602,7 +617,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
         return vec![];
     };
     let hits: std::collections::HashSet<usize> = app.search_rows().into_iter().collect();
-    let active = app.cur_hunk();
+    let active = app.active_hunk();
     let mut out = vec![];
     for (i, row) in app.rows.iter().enumerate().skip(app.scroll).take(h) {
         let num_fg = if hits.contains(&i) { p.accent } else { p.mute };
@@ -646,7 +661,19 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                     (bg, ebg),
                     p.dim,
                 ));
-                Line::from(with_bar(v, on, p))
+                let picked = app.line_mode && on && app.line_picked.contains(li);
+                let mark = match (picked, on) {
+                    (true, _) => Some(("✓", p.ok)),
+                    (false, true) => Some(("▎", p.accent)),
+                    _ => None,
+                };
+                let mut v = with_mark(v, mark);
+                if app.line_mode && i == app.line_cursor {
+                    for s in &mut v {
+                        s.style = s.style.add_modifier(Modifier::UNDERLINED);
+                    }
+                }
+                Line::from(v)
             }
             Row::Pair(a, b) => {
                 let half = w.saturating_sub(1) / 2;
@@ -661,7 +688,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                     num_fg,
                     p,
                 ));
-                Line::from(with_bar(v, on, p))
+                Line::from(with_mark(v, on.then_some(("▎", p.accent))))
             }
         });
     }
@@ -676,14 +703,16 @@ fn note_mark(on: bool, bg: Color, p: &Palette) -> Span<'static> {
     }
 }
 
-/// Mark a row of the hunk that keys act on: its leading blank becomes an accent bar.
-fn with_bar(mut v: Vec<Span<'static>>, on: bool, p: &Palette) -> Vec<Span<'static>> {
-    let Some(first) = v.first_mut().filter(|s| on && s.content.starts_with(' ')) else {
+/// Put a one-character mark in a row's leading blank: the bar on the hunk keys act on,
+/// or a tick on a line picked in line mode.
+fn with_mark(mut v: Vec<Span<'static>>, mark: Option<(&'static str, Color)>) -> Vec<Span<'static>> {
+    let Some((m, fg)) = mark else { return v };
+    let Some(first) = v.first_mut().filter(|s| s.content.starts_with(' ')) else {
         return v;
     };
     let style = first.style;
     first.content = first.content[1..].to_string().into();
-    v.insert(0, Span::styled("▎", style.fg(p.accent)));
+    v.insert(0, Span::styled(m, style.fg(fg)));
     v
 }
 
@@ -915,6 +944,7 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    s            unified <-> side-by-side
    v            mark file reviewed (resets if the file changes again)
    y / u        stage / unstage the hunk at the top of the view
+   V            line mode: Space picks lines, then y / u / x act on just those
    x            discard that hunk (press twice; cannot be undone)
    m / M        note on the line at the top / copy all notes for your agent
    L            notes list: pick notes, a asks the AI for edits you accept with y
@@ -2123,6 +2153,84 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(d.join("a.txt")).unwrap(),
             "one\ntwo\nmore\n"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn stages_unstages_and_discards_single_lines() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-ln-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        sh(&d, &["config", "core.autocrlf", "false"]);
+        std::fs::write(d.join("a.txt"), "a\r\nb\r\nc\r\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.txt"), "A\r\nb\r\nC\r\n").unwrap();
+        let key = |app: &mut App, c: char| app.key(KeyCode::Char(c).into());
+
+        let mut app = App::new(d.clone());
+        assert_eq!(
+            app.cur_diff().unwrap().hunks.len(),
+            1,
+            "both changes in one hunk"
+        );
+        key(&mut app, 'V');
+        assert!(app.line_mode);
+        key(&mut app, 'y');
+        assert!(app.msg.contains("pick lines"), "{}", app.msg);
+        key(&mut app, ' ');
+        key(&mut app, ' ');
+        assert_eq!(app.line_picked.len(), 2);
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert_eq!(s.matches('✓').count(), 2, "{s}");
+        assert!(s.lines().last().unwrap().contains("Space pick"), "{s}");
+        key(&mut app, 'y');
+        assert!(!app.line_mode, "{}", app.msg);
+        assert_eq!(
+            git_out(&d, &["show", ":a.txt"]),
+            "A\r\nb\r\nc\r\n",
+            "only the first change"
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "A\r\nb\r\nC\r\n"
+        );
+
+        key(&mut app, 'V');
+        key(&mut app, 'j');
+        key(&mut app, 'j');
+        key(&mut app, ' ');
+        assert!(
+            app.line_picked.is_empty(),
+            "Space on a context line picks nothing"
+        );
+        key(&mut app, ' ');
+        key(&mut app, ' ');
+        key(&mut app, 'x');
+        assert!(app.msg.contains("2 picked line(s)"), "{}", app.msg);
+        key(&mut app, 'x');
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "A\r\nb\r\nc\r\n",
+            "{}",
+            app.msg
+        );
+
+        key(&mut app, 'b');
+        assert_eq!(app.base(), crate::git::Base::Staged);
+        key(&mut app, 'V');
+        key(&mut app, ' ');
+        key(&mut app, ' ');
+        key(&mut app, 'u');
+        assert_eq!(
+            git_out(&d, &["show", ":a.txt"]),
+            "a\r\nb\r\nc\r\n",
+            "{}",
+            app.msg
         );
         std::fs::remove_dir_all(&d).ok();
     }

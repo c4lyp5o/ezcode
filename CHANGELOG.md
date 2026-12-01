@@ -5,6 +5,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ## [Unreleased]
 
 ### Added
+- Line mode (`V`): pick single `+` / `-` lines of a hunk with `Space`, then stage, unstage or discard only those. Line endings are kept.
 - `U` undoes the last applied AI edit (up to 10) and brings back the note it resolved. It refuses if the file changed since, so later work is never lost.
 - Notes follow their code: after a refresh, a note moves to the nearest line with the same text, or is marked `stale` when that text is gone (and the AI is told to find it by the quoted code).
 - Secrets stay away from the AI: it cannot read gitignored files or files such as `.env`, `*.pem`, `*.key` and private SSH keys, and their diffs, search results and on-screen contents are hidden from it. `ai_read_secrets = true` allows them.

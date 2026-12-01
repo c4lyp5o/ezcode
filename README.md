@@ -14,7 +14,7 @@ It is one program with nothing else to install, for Windows, Linux and macOS.
 - **Opens on the changes.** Every change since your last commit, staged or not, and new
   files too. `s` shows old and new side by side.
 - **Keep or throw away each change.** `y` stages a block of changed lines, `x` throws it
-  away. Line endings stay exactly as they were.
+  away. `V` lets you pick single lines. Line endings stay exactly as they were.
 - **Commits without leaving.** `C` commits what you staged. `Tab` asks the AI to draft the
   message from the staged changes, and you edit it first.
 - **Remembers what you reviewed.** `v` marks a file reviewed. The mark stays after you
@@ -102,7 +102,8 @@ the top of the screen is the one keys act on. ezcode marks it with a bar on the 
 2. Read the changes. `n` and `p` jump to the next and previous hunk. `]` and `[` jump to
    the next and previous file. `S` searches the file you are reading.
 3. Keep or throw away each hunk. `y` stages it. `x` throws it away: press it twice,
-   because this cannot be undone.
+   because this cannot be undone. To keep only part of a hunk, press `V`, pick lines with
+   `j` / `k` and `Space`, then press `y` or `x`.
 4. Press `v` when a file is done. ezcode marks it reviewed and moves to the next file you
    have not reviewed.
 5. Press `m` where you want something changed, and type a note. Notes follow their code
@@ -362,6 +363,7 @@ Press `?` inside ezcode for this list.
 | `v` | Mark the file reviewed, or unmark it |
 | `y` / `u` | Stage / unstage the hunk at the top |
 | `x` | Throw away the hunk at the top (press twice; cannot be undone) |
+| `V` | Line mode: `Space` picks lines, then `y` / `u` / `x` act on just those; `Esc` leaves |
 | `m` / `M` | Note on the line at the top / copy all notes |
 | `L` | Notes list: `Space` pick, `a` ask the AI to fix, `Enter` go to, `d` delete |
 | `C` | Commit what you staged (`Tab` AI draft, `Ctrl+S` commit, `Esc` cancel) |

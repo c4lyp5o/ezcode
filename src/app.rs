@@ -131,6 +131,11 @@ pub struct App {
     pub search_input: String,
     /// applied AI edits, newest last, for `U`: (path, before, after, note it resolved)
     ai_undo: Vec<(String, String, String, Option<Note>)>,
+    /// line mode: pick single lines of one hunk to stage, unstage or discard
+    pub line_mode: bool,
+    pub line_hunk: usize,
+    pub line_cursor: usize,
+    pub line_picked: HashSet<usize>,
 }
 
 enum Gate {
@@ -206,6 +211,10 @@ impl App {
             searching: false,
             search_input: String::new(),
             ai_undo: vec![],
+            line_mode: false,
+            line_hunk: 0,
+            line_cursor: 0,
+            line_picked: HashSet::new(),
         };
         a.notes = saved_notes;
         a.reload(true);
@@ -299,6 +308,10 @@ impl App {
         let same =
             keep.is_some_and(|(p, h)| self.cur_diff().is_some_and(|f| f.path == p && f.hash == h));
         self.build_rows();
+        if !same {
+            self.line_mode = false;
+            self.line_picked.clear();
+        }
         if !same && self.view == View::Diff {
             self.scroll = 0;
         }
@@ -908,6 +921,103 @@ impl App {
     }
 
     /// Hunk under the top of the diff view (same rule as `open_at_cursor`).
+    /// The hunk keys act on: the one in line mode, else the one at the top.
+    pub fn active_hunk(&self) -> Option<usize> {
+        if self.line_mode {
+            Some(self.line_hunk)
+        } else {
+            self.cur_hunk()
+        }
+    }
+
+    fn start_line_mode(&mut self) {
+        let Some(h) = self.cur_hunk() else {
+            self.msg = "no hunk here".into();
+            return;
+        };
+        if self.split {
+            self.split = false;
+            self.build_rows();
+        }
+        let Some(f) = self.cur_diff() else { return };
+        let first = self.rows.iter().position(
+            |r| matches!(r, Row::Line(x, l) if *x == h && f.hunks[h].lines[*l].kind != Kind::Ctx),
+        );
+        let Some(first) = first else {
+            self.msg = "this hunk has no changed lines".into();
+            return;
+        };
+        self.line_mode = true;
+        self.line_hunk = h;
+        self.line_cursor = first;
+        self.line_picked.clear();
+        if let Some(head) = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Hunk(x) if *x == h))
+        {
+            self.scroll = head;
+        }
+        self.keep_line_cursor_visible();
+    }
+
+    fn keep_line_cursor_visible(&mut self) {
+        let h = self.view_h.max(1);
+        if self.line_cursor < self.scroll {
+            self.scroll = self.line_cursor;
+        } else if self.line_cursor >= self.scroll + h {
+            self.scroll = self.line_cursor + 1 - h;
+        }
+    }
+
+    fn line_key(&mut self, k: KeyEvent) {
+        let in_hunk = |r: &Row, h: usize| matches!(r, Row::Line(x, _) if *x == h);
+        let h = self.line_hunk;
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('V') => {
+                self.line_mode = false;
+                self.line_picked.clear();
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if self
+                    .rows
+                    .get(self.line_cursor + 1)
+                    .is_some_and(|r| in_hunk(r, h))
+                {
+                    self.line_cursor += 1;
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.line_cursor > 0 && in_hunk(&self.rows[self.line_cursor - 1], h) {
+                    self.line_cursor -= 1;
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(Row::Line(_, l)) = self.rows.get(self.line_cursor) {
+                    let l = *l;
+                    let change = self
+                        .cur_diff()
+                        .is_some_and(|f| f.hunks[h].lines[l].kind != Kind::Ctx);
+                    if change && !self.line_picked.remove(&l) {
+                        self.line_picked.insert(l);
+                    }
+                }
+                if self
+                    .rows
+                    .get(self.line_cursor + 1)
+                    .is_some_and(|r| in_hunk(r, h))
+                {
+                    self.line_cursor += 1;
+                }
+            }
+            KeyCode::Char('y') => self.hunk_action(HunkAct::Stage),
+            KeyCode::Char('u') => self.hunk_action(HunkAct::Unstage),
+            KeyCode::Char('x') => self.hunk_action(HunkAct::Discard),
+            _ => {}
+        }
+        self.keep_line_cursor_visible();
+    }
+
     pub fn cur_hunk(&self) -> Option<usize> {
         let start = self.scroll.min(self.rows.len().saturating_sub(1));
         self.rows.get(start..)?.iter().find_map(|r| match r {
@@ -938,16 +1048,32 @@ impl App {
         }
         let path = f.path.clone();
         if f.status == git::Status::Untracked {
+            if self.line_mode {
+                self.msg = "a new file is staged whole — Esc, then y".into();
+                return;
+            }
             self.untracked_action(act, path);
             return;
         }
-        let Some(hi) = self.cur_hunk() else {
+        let Some(hi) = self.active_hunk() else {
             self.msg = "no hunk here".into();
             return;
         };
         let header = f.hunks[hi].header.trim_end().to_string();
         let total = f.hunks.len();
-        let what = format!("hunk {}/{total} of {path}", hi + 1);
+        let lines = self.line_picked.len();
+        if self.line_mode && lines == 0 {
+            self.msg = "pick lines with Space first".into();
+            return;
+        }
+        let what = if self.line_mode {
+            format!(
+                "{lines} picked line(s) of hunk {}/{total} of {path}",
+                hi + 1
+            )
+        } else {
+            format!("hunk {}/{total} of {path}", hi + 1)
+        };
         if act == HunkAct::Discard && !self.confirmed(&path, &header, &what) {
             return;
         }
@@ -960,6 +1086,17 @@ impl App {
             self.msg = "diff changed — try again".into();
             return;
         }
+        let patch = if self.line_mode {
+            match git::partial_hunk(&patch, &self.line_picked, act != HunkAct::Stage) {
+                Some(p) => p,
+                None => {
+                    self.msg = "pick + or - lines with Space first".into();
+                    return;
+                }
+            }
+        } else {
+            patch
+        };
         if patch.contains('\u{FFFD}') {
             self.msg = "hunk is not valid UTF-8 — use git directly".into();
             return;
@@ -970,7 +1107,11 @@ impl App {
             HunkAct::Discard => (&["-R"], "discarded"),
         };
         match git::apply(&self.root, &patch, args) {
-            Ok(()) => self.msg = format!("{done} hunk {}/{total} of {path}", hi + 1),
+            Ok(()) => {
+                self.msg = format!("{done} {what}");
+                self.line_mode = false;
+                self.line_picked.clear();
+            }
             Err(e) if act == HunkAct::Stage && base == Base::Worktree => {
                 self.msg = format!("{e} — already staged? try the unstaged base (b)")
             }
@@ -1728,6 +1869,10 @@ then a blank line and a short body only if it helps explain why. Follow the styl
             self.search_key(k);
             return;
         }
+        if self.line_mode && self.view == View::Diff {
+            self.line_key(k);
+            return;
+        }
         if self.noting.is_some() {
             self.note_key(k);
             return;
@@ -1836,6 +1981,7 @@ then a blank line and a short body only if it helps explain why. Follow the styl
             KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
             KeyCode::Char('C') => self.open_commit(),
             KeyCode::Char('U') => self.undo_ai_edit(),
+            KeyCode::Char('V') if self.view == View::Diff => self.start_line_mode(),
             KeyCode::Char('m') if self.view == View::Diff && !ctrl => self.start_note(),
             KeyCode::Char('M') if self.view == View::Diff => self.export_notes(),
             KeyCode::Char('L') if self.view == View::Diff => {
