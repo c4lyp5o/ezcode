@@ -4,6 +4,8 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
 ### Added
 - Line mode (`V`): pick single `+` / `-` lines of a hunk with `Space`, then stage, unstage or discard only those. Line endings are kept.
 - `U` undoes the last applied AI edit (up to 10) and brings back the note it resolved. It refuses if the file changed since, so later work is never lost.
