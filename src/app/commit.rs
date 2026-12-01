@@ -8,54 +8,54 @@ impl App {
             self.msg = "nothing staged — y stages the hunk at the top".into();
             return;
         }
-        self.commit_stat = git::staged_stat(&self.root);
-        self.committing = true;
+        self.commit_box.stat = git::staged_stat(&self.root);
+        self.commit_box.open = true;
     }
 
     pub(super) fn commit_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Esc => {
-                self.committing = false;
-                if self.drafting {
+                self.commit_box.open = false;
+                if self.commit_box.drafting {
                     self.chat.cancel.store(true, Ordering::Relaxed);
                 }
             }
             KeyCode::Char('s') if ctrl => {
-                let message = self.commit_input.trim().to_string();
+                let message = self.commit_box.input.trim().to_string();
                 if message.is_empty() {
                     self.msg = "write a message first, or Tab for an AI draft".into();
                     return;
                 }
                 match git::commit(&self.root, &format!("{message}\n")) {
                     Ok(done) => {
-                        self.committing = false;
-                        self.commit_input.clear();
+                        self.commit_box.open = false;
+                        self.commit_box.input.clear();
                         self.msg = format!("committed {done}");
                         self.reload(true);
                     }
                     Err(e) => self.msg = e,
                 }
             }
-            KeyCode::Tab if !self.drafting => self.draft_commit(),
-            KeyCode::Char('u') if ctrl => self.commit_input.clear(),
+            KeyCode::Tab if !self.commit_box.drafting => self.draft_commit(),
+            KeyCode::Char('u') if ctrl => self.commit_box.input.clear(),
             KeyCode::Char('w') if ctrl => {
-                let t = self.commit_input.trim_end().len();
-                let cut = self.commit_input[..t]
+                let t = self.commit_box.input.trim_end().len();
+                let cut = self.commit_box.input[..t]
                     .rfind(char::is_whitespace)
                     .map_or(0, |i| {
-                        i + self.commit_input[i..]
+                        i + self.commit_box.input[i..]
                             .chars()
                             .next()
                             .map_or(1, char::len_utf8)
                     });
-                self.commit_input.truncate(cut);
+                self.commit_box.input.truncate(cut);
             }
-            KeyCode::Enter => self.commit_input.push('\n'),
+            KeyCode::Enter => self.commit_box.input.push('\n'),
             KeyCode::Backspace => {
-                self.commit_input.pop();
+                self.commit_box.input.pop();
             }
-            KeyCode::Char(c) if !ctrl => self.commit_input.push(c),
+            KeyCode::Char(c) if !ctrl => self.commit_box.input.push(c),
             _ => {}
         }
     }
@@ -72,7 +72,7 @@ then a blank line and a short body only if it helps explain why. Follow the styl
             .to_string();
         self.chat_request("draft a commit message".into(), prompt, 4, true);
         if self.chat.busy {
-            self.drafting = true;
+            self.commit_box.drafting = true;
             self.msg = "AI is drafting a message…".into();
         }
     }

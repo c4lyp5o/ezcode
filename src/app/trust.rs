@@ -9,12 +9,13 @@ impl App {
         };
         let sig = self.cfg.repo_sig;
         let saved = self
-            .trust_path
+            .trust
+            .path
             .as_ref()
             .is_some_and(|f| config::is_trusted(f, &self.root, sig));
-        if self.trust_session == Some(sig) || saved {
+        if self.trust.session == Some(sig) || saved {
             Gate::Run
-        } else if self.trust_skip == Some(sig) {
+        } else if self.trust.skip == Some(sig) {
             Gate::Skip
         } else {
             Gate::Ask(what)
@@ -22,17 +23,18 @@ impl App {
     }
 
     pub(super) fn trust_key(&mut self, k: KeyEvent) {
-        let Some((_, then_save)) = self.trust_ask.clone() else {
+        let Some((_, then_save)) = self.trust.ask.clone() else {
             return;
         };
         let sig = self.cfg.repo_sig;
         match k.code {
             KeyCode::Char('y') => {
-                self.trust_ask = None;
-                self.trust_session = Some(sig);
-                self.trust_skip = None;
+                self.trust.ask = None;
+                self.trust.session = Some(sig);
+                self.trust.skip = None;
                 let saved = self
-                    .trust_path
+                    .trust
+                    .path
                     .as_ref()
                     .map(|f| config::trust(f, &self.root, sig));
                 if then_save {
@@ -45,8 +47,8 @@ impl App {
                 }
             }
             KeyCode::Char('n') | KeyCode::Esc => {
-                self.trust_ask = None;
-                self.trust_skip = Some(sig);
+                self.trust.ask = None;
+                self.trust.skip = Some(sig);
                 if then_save {
                     self.save_open();
                 } else {

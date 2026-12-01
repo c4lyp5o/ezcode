@@ -379,8 +379,9 @@ Press `?` inside ezcode for this list.
 | `v` | Mark the file reviewed, or unmark it |
 | `y` / `u` | Stage / unstage the hunk at the top |
 | `x` | Throw away the hunk at the top (press twice; cannot be undone) |
+| `Y` / `X` | Stage or unstage the whole file / throw away the whole file's changes (press twice; cannot be undone) |
 | `V` | Line mode: `Space` picks lines, then `y` / `u` / `x` act on just those; `Esc` leaves |
-| `m` / `M` | Note on the line at the top / copy all notes |
+| `m` / `M` | Note on the line at the top / copy all notes (press `M` again to clear them; cannot be undone) |
 | `L` | Notes list: `Space` pick, `a` ask the AI to fix, `Enter` go to, `d` delete |
 | `C` | Commit what you staged (`Tab` AI draft, `Ctrl+S` commit, `Esc` cancel) |
 | `U` | Undo the last AI edit you applied, if the file has not changed since |
@@ -390,6 +391,7 @@ Press `?` inside ezcode for this list.
 | `Ctrl+S` | Save |
 | `Ctrl+F` / `F` | Format the file |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo while editing |
+| `x` | In Files, throw away unsaved edits (press twice; cannot be undone) |
 | `a` / `A` | Ask the AI / show or hide the AI panel |
 | `e` / `R` | AI explains this change / AI reviews all changes |
 | `1`–`9` | Go to a `path:line` the AI mentioned |

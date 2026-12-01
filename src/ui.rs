@@ -47,15 +47,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_content(f, app, content);
     }
     draw_footer(f, app, foot);
-    if app.committing {
+    if app.commit_box.open {
         draw_commit(f, app, p);
-    } else if let Some((what, _)) = &app.trust_ask {
+    } else if let Some((what, _)) = &app.trust.ask {
         draw_trust(f, what, p);
     } else if !app.proposals.is_empty() {
         app.popup_rect = draw_proposal(f, app, p);
-    } else if app.notes_open {
+    } else if app.notes_list.open {
         app.popup_rect = draw_notes(f, app, p);
-    } else if app.commits_open {
+    } else if app.log.open {
         app.popup_rect = draw_commits(f, app, p);
     }
     if app.help {
@@ -253,7 +253,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else if !app.msg.is_empty() {
         Line::styled(format!(" {}", app.msg), Style::new().fg(p.warn))
-    } else if app.line_mode {
+    } else if app.line.on {
         key_hints(
             &[
                 ("j/k", "move"),
@@ -765,14 +765,14 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                     (bg, ebg),
                     p.dim,
                 ));
-                let picked = app.line_mode && on && app.line_picked.contains(li);
+                let picked = app.line.on && on && app.line.picked.contains(li);
                 let mark = match (picked, on) {
                     (true, _) => Some(("✓", p.ok)),
                     (false, true) => Some(("▎", p.accent)),
                     _ => None,
                 };
                 let mut v = with_mark(v, mark);
-                if app.line_mode && i == app.line_cursor {
+                if app.line.on && i == app.line.cursor {
                     for s in &mut v {
                         s.style = s.style.add_modifier(Modifier::UNDERLINED);
                     }
@@ -916,13 +916,13 @@ fn draw_notes(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
     let max_inner_h = f.area().height.saturating_sub(4) as usize;
     let body_cap = max_inner_h.saturating_sub(2).max(1);
     let total = app.notes.len();
-    let sel = app.notes_sel.min(total.saturating_sub(1));
-    let mut top = app.notes_top.min(sel);
+    let sel = app.notes_list.sel.min(total.saturating_sub(1));
+    let mut top = app.notes_list.top.min(sel);
     if sel >= top + body_cap {
         top = sel + 1 - body_cap;
     }
     top = top.min(total.saturating_sub(body_cap));
-    app.notes_top = top;
+    app.notes_list.top = top;
 
     let mut lines: Vec<Line<'static>> = vec![];
     if app.notes.is_empty() {
@@ -932,8 +932,8 @@ fn draw_notes(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
         ));
     }
     for (i, n) in app.notes.iter().enumerate().skip(top).take(body_cap) {
-        let cur = i == app.notes_sel;
-        let pick = if app.notes_picked.contains(&i) {
+        let cur = i == app.notes_list.sel;
+        let pick = if app.notes_list.picked.contains(&i) {
             "[x]"
         } else {
             "[ ]"
@@ -962,7 +962,7 @@ fn draw_notes(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
         " j/k move · Space pick · a ask AI to fix (picked, or this one) · Enter jump · d delete · Esc",
         Style::new().fg(p.mute),
     ));
-    let picked = app.notes_picked.len();
+    let picked = app.notes_list.picked.len();
     let title = if picked > 0 {
         format!(" Notes {} · {picked} picked ", app.notes.len())
     } else {
@@ -974,19 +974,19 @@ fn draw_notes(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
 fn draw_commits(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
     let max_inner_h = f.area().height.saturating_sub(4) as usize;
     let body_cap = max_inner_h.saturating_sub(2).max(1);
-    let total = app.commits.len();
-    let sel = app.commits_sel.min(total.saturating_sub(1));
-    let mut top = app.commits_top.min(sel);
+    let total = app.log.list.len();
+    let sel = app.log.sel.min(total.saturating_sub(1));
+    let mut top = app.log.top.min(sel);
     if sel >= top + body_cap {
         top = sel + 1 - body_cap;
     }
     top = top.min(total.saturating_sub(body_cap));
-    app.commits_top = top;
+    app.log.top = top;
 
     let mut lines: Vec<Line<'static>> = vec![];
-    for (i, c) in app.commits.iter().enumerate().skip(top).take(body_cap) {
-        let cur = i == app.commits_sel;
-        let pick = if app.commits_base == Some(i) {
+    for (i, c) in app.log.list.iter().enumerate().skip(top).take(body_cap) {
+        let cur = i == app.log.sel;
+        let pick = if app.log.base == Some(i) {
             "[x]"
         } else {
             "[ ]"
@@ -1008,7 +1008,7 @@ fn draw_commits(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
         " j/k move · Enter inspect commit (or compare marked) · Space mark base · c since commit · Esc",
         Style::new().fg(p.mute),
     ));
-    let title = match app.commits_base.and_then(|b| app.commits.get(b)) {
+    let title = match app.log.base.and_then(|b| app.log.list.get(b)) {
         Some(base) => format!(" Commits {} · base {} ", total, base.short),
         None => format!(" Commits {} ", total),
     };
@@ -1017,10 +1017,10 @@ fn draw_commits(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
 
 fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
     let max_inner_h = f.area().height.saturating_sub(4) as usize;
-    let footer_rows = 2 + usize::from(app.drafting);
+    let footer_rows = 2 + usize::from(app.commit_box.drafting);
     let input_cap = max_inner_h.saturating_sub(footer_rows).max(1);
     let mut lines: Vec<Line<'static>> = vec![];
-    let input: Vec<&str> = app.commit_input.split('\n').collect();
+    let input: Vec<&str> = app.commit_box.input.split('\n').collect();
     let skip = input.len().saturating_sub(input_cap);
     for (i, l) in input.iter().enumerate().skip(skip) {
         let mut v = vec![Span::styled(format!(" {l}"), Style::new().fg(p.ink))];
@@ -1030,7 +1030,7 @@ fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
         lines.push(Line::from(v));
     }
     lines.push(Line::raw(""));
-    if app.drafting {
+    if app.commit_box.drafting {
         lines.push(Line::styled(
             " AI is drafting a message…",
             Style::new().fg(p.accent),
@@ -1040,7 +1040,7 @@ fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
         " Enter new line · Ctrl+S commit · Tab AI draft · Esc cancel",
         Style::new().fg(p.mute),
     ));
-    popup(f, format!(" Commit · {} ", app.commit_stat), lines, p);
+    popup(f, format!(" Commit · {} ", app.commit_box.stat), lines, p);
 }
 
 fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
@@ -1156,7 +1156,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "Notes and commit",
         &[
             ("m", "note on the line at the top"),
-            ("M", "copy all notes for your agent"),
+            ("M", "copy all notes (twice: clear them)"),
             ("L", "notes list: Space picks, a asks for edits"),
             ("C", "commit staged (Tab AI draft, Ctrl-S)"),
         ],
@@ -1182,6 +1182,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("Ctrl-S", "save (runs the formatter if set)"),
             ("Ctrl-F  F", "format with the repo's formatter"),
             ("Ctrl-Z  Ctrl-Y", "undo / redo"),
+            ("x", "Files: discard unsaved edits (twice)"),
             ("Esc", "leave Edit mode"),
         ],
     ),
@@ -1191,7 +1192,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("t", "dark ↔ light theme"),
             ("r", "refresh"),
             ("?", "this help"),
-            ("q  Q", "quit"),
+            ("q  Q", "quit / quit without saving"),
         ],
     ),
 ];

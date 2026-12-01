@@ -438,13 +438,15 @@ pub fn partial_hunk(
     let header = lines.next()?;
     let (mut old_start, mut new_start) = parse_range(header);
     let tail = header.splitn(3, "@@").nth(2).unwrap_or("\n");
-    let (mut body, mut old_n, mut new_n, mut changes) = (String::new(), 0u32, 0u32, 0);
+    // (kind, line text with its ending, the `\ No newline` marker that follows it)
+    let mut kept: Vec<(char, &str, Option<&str>)> = vec![];
+    let (mut old_n, mut new_n, mut changes) = (0u32, 0u32, 0);
     let (mut idx, mut kept_last) = (0usize, false);
     for l in lines {
         let (kind, rest) = match l.chars().next() {
             Some('\\') => {
-                if kept_last {
-                    body.push_str(l);
+                if kept_last && let Some(last) = kept.last_mut() {
+                    last.2 = Some(l);
                 }
                 continue;
             }
@@ -465,8 +467,7 @@ pub fn partial_hunk(
         };
         kept_last = out.is_some();
         if let Some(c) = out {
-            body.push(c);
-            body.push_str(rest);
+            kept.push((c, rest, None));
             match c {
                 '-' => old_n += 1,
                 '+' => new_n += 1,
@@ -479,6 +480,33 @@ pub fn partial_hunk(
     }
     if changes == 0 {
         return None;
+    }
+    // A context line without a final newline must be the last line on both sides. When
+    // added lines now follow it, it gains a newline in the new file: write it as `-`/`+`.
+    let eol = kept
+        .iter()
+        .map(|(_, t, _)| line_ending(t))
+        .find(|e| !e.is_empty())
+        .unwrap_or("\n");
+    let mut body = String::new();
+    for (i, &(c, text, marker)) in kept.iter().enumerate() {
+        let added_after = kept[i + 1..].iter().any(|(k, _, _)| *k == '+');
+        if let (' ', Some(m)) = (c, marker)
+            && added_after
+        {
+            body.push('-');
+            body.push_str(text);
+            body.push_str(m);
+            body.push('+');
+            body.push_str(text.trim_end_matches(['\r', '\n']));
+            body.push_str(eol);
+            continue;
+        }
+        body.push(c);
+        body.push_str(text);
+        if let Some(m) = marker {
+            body.push_str(m);
+        }
     }
     let from_added = old_start == 0 && old_n > 0;
     let from_deleted = new_start == 0 && new_n > 0;
@@ -552,6 +580,25 @@ pub fn check_apply(root: &Path, patch: &str, args: &[&str]) -> bool {
     let mut full = vec!["--check"];
     full.extend_from_slice(args);
     apply(root, patch, &full).is_ok()
+}
+
+/// Throw away `patch` from the working tree. In the all-changes base (`worktree`), the
+/// patch is HEAD → working tree, so a staged change is removed from the index too; a
+/// change split between index and working tree is refused and nothing is touched.
+pub fn discard_patch(root: &Path, patch: &str, worktree: bool) -> Result<(), String> {
+    if !worktree {
+        return apply(root, patch, &["-R"]);
+    }
+    // `apply --cached` (how a hunk is staged) leaves stale stat data in the index,
+    // which makes `--index` think the working tree differs. Refresh it first.
+    let _ = git(root, &["update-index", "-q", "--refresh"]);
+    if check_apply(root, patch, &["--index", "-R"]) {
+        apply(root, patch, &["--index", "-R"])
+    } else if check_apply(root, patch, &["--cached"]) {
+        apply(root, patch, &["-R"])
+    } else {
+        Err("hunk has both staged and unstaged changes — switch base with b first".into())
+    }
 }
 
 /// Turn user input into a diff range. One ref `R` becomes `R...HEAD` (what a pull
@@ -910,7 +957,9 @@ fn parse_range(h: &str) -> (u32, u32) {
     let mut old = 0;
     let mut new = 0;
     for tok in h.split_whitespace().skip(1).take(2) {
-        let num = tok[1..]
+        let num = tok
+            .get(1..)
+            .unwrap_or("")
             .split(',')
             .next()
             .and_then(|n| n.parse().ok())
@@ -1044,6 +1093,9 @@ fn mark_emph(lines: &mut [DLine]) {
 }
 
 #[cfg(test)]
+mod ops_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1175,6 +1227,15 @@ diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ 
         );
         let parsed = parse_diff(raw);
         assert_eq!(parsed[0].path, "dir b/sub.rs");
+    }
+
+    #[test]
+    fn odd_hunk_header_does_not_panic() {
+        assert_eq!(parse_range("@@ é +1 @@"), (0, 1));
+        assert_eq!(
+            parse_diff("diff --git a/x b/x\n@@ é\n+a\n")[0].hunks.len(),
+            1
+        );
     }
 
     #[test]

@@ -56,7 +56,10 @@ change a prompt or a tool, and compare.
 | Path | What it does |
 |---|---|
 | `src/main.rs` | Command-line flags (`-h`, `-V`), terminal setup, event loop |
-| `src/app.rs` | App state, keys and mouse, auto-refresh, editor, chat |
+| `src/app.rs` | App state, key routing, auto-refresh, the shared two-press confirm |
+| `src/app/files.rs` | Files view: open, highlight, edit, format and save a file |
+| `src/app/mouse.rs` | Mouse clicks, scrolling and drag-to-copy selections |
+| `src/app/ai.rs` | AI chat input, the context sent with a question, running a request |
 | `src/app/hunks.rs` | Hunk and line actions: stage, unstage, discard, fold (`z` / `Z`) |
 | `src/app/review.rs` | Notes, the AI fix flow, applied AI edits and `U` undo |
 | `src/app/commit.rs` | Commit box and AI-drafted message |
@@ -67,6 +70,7 @@ change a prompt or a tool, and compare.
 | `src/ui/tests.rs` | Screen tests on temporary repositories, with a fake AI server |
 | `src/theme.rs` | Dark (default) and light colours |
 | `src/git.rs` | Git commands, diff parser, views and compare, hunk patches for `git apply` |
+| `src/git/ops_tests.rs` | Round-trip tests of stage, unstage and discard against real temporary repos |
 | `src/hl.rs` | Syntax highlighting with `syntect` |
 | `src/editor.rs` | Text buffer: CRLF/LF kept, undo/redo, auto-indent |
 | `src/fmt.rs` | Picks a formatter and runs it on the buffer |

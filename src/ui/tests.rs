@@ -138,7 +138,7 @@ fn edits_formats_and_saves_file() {
 
     let trust = d.with_extension("trusted-repos");
     let mut app = App::new(d.clone());
-    app.trust_path = Some(trust.clone());
+    app.trust.path = Some(trust.clone());
     app.key(KeyCode::Char('f').into()); // switch to Files
     // select note.txt
     let idx = app
@@ -165,7 +165,8 @@ fn edits_formats_and_saves_file() {
     // The command comes from the repository, so ezcode asks before running it
     app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
     let (what, _) = app
-        .trust_ask
+        .trust
+        .ask
         .clone()
         .expect("asks before running repo command");
     assert!(what.starts_with("tr a-z A-Z"), "{what}");
@@ -201,7 +202,7 @@ fn edits_formats_and_saves_file() {
     )
     .unwrap();
     let mut app = App::new(d.clone());
-    app.trust_path = Some(trust.clone());
+    app.trust.path = Some(trust.clone());
     app.key(KeyCode::Char('f').into());
     let idx = app
         .visible_all()
@@ -214,7 +215,7 @@ fn edits_formats_and_saves_file() {
     app.key(KeyCode::Char('x').into());
     app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
     assert!(
-        app.trust_ask.is_some() && app.is_dirty(),
+        app.trust.ask.is_some() && app.is_dirty(),
         "save waits for an answer"
     );
     app.key(KeyCode::Char('n').into());
@@ -223,20 +224,20 @@ fn edits_formats_and_saves_file() {
     assert!(on_disk.ends_with("x\n"), "saved unformatted: {on_disk:?}");
 
     // Changing .ezcode in-session and pressing `r` invalidates session trust/skip and asks again
-    app.trust_path = None; // session-only mode
+    app.trust.path = None; // session-only mode
     std::fs::write(d.join(".ezcode"), "format.txt = tr a-z A-Z\n").unwrap();
     app.key(KeyCode::Esc.into());
     app.key(KeyCode::Char('r').into());
     app.key(KeyCode::Char('F').into());
-    assert!(app.trust_ask.is_some(), "new sig prompts in session mode");
+    assert!(app.trust.ask.is_some(), "new sig prompts in session mode");
     app.key(KeyCode::Char('n').into()); // skip this sig for session
     app.key(KeyCode::Char('F').into());
-    assert!(app.trust_ask.is_none(), "same sig stays skipped");
+    assert!(app.trust.ask.is_none(), "same sig stays skipped");
     std::fs::write(d.join(".ezcode"), "format.txt = tr A-Z a-z\n").unwrap();
     app.key(KeyCode::Char('r').into());
     app.key(KeyCode::Char('F').into());
     assert!(
-        app.trust_ask.is_some(),
+        app.trust.ask.is_some(),
         "in-session .ezcode edit must re-prompt after refresh"
     );
     app.key(KeyCode::Char('n').into());
@@ -507,9 +508,24 @@ fn notes_mark_lines_persist_and_export() {
 
     app.key(KeyCode::Char('M').into());
     assert!(app.msg.contains("copied 1 notes"), "{}", app.msg);
+    assert!(
+        app.msg
+            .contains("press M again to clear all 1 notes — cannot be undone"),
+        "{}",
+        app.msg
+    );
     let review = std::fs::read_to_string(d.join(".git/ezcode-review.md")).unwrap();
     assert!(review.contains("- `a.txt:1`: why caps?"), "{review}");
     assert!(review.contains("  > one"), "{review}");
+    // Any other key disarms the confirm, so M exports again instead of clearing.
+    app.key(KeyCode::Char('j').into());
+    app.key(KeyCode::Char('M').into());
+    assert_eq!(app.notes.len(), 1, "{}", app.msg);
+    // An armed hunk discard does not carry over to M.
+    app.key(KeyCode::Char('x').into());
+    assert!(app.msg.contains("press x again to discard"), "{}", app.msg);
+    app.key(KeyCode::Char('M').into());
+    assert_eq!(app.notes.len(), 1, "{}", app.msg);
     app.key(KeyCode::Char('M').into());
     assert!(app.notes.is_empty());
     assert!(App::new(d.clone()).notes.is_empty(), "clear is saved");
@@ -706,12 +722,12 @@ fn ai_proposes_edits_for_picked_notes_and_user_applies() {
     app.notes = vec![note(1, "fine"), note(2, "why caps?")];
 
     app.key(KeyCode::Char('L').into());
-    assert!(app.notes_open);
+    assert!(app.notes_list.open);
     app.key(KeyCode::Char('j').into());
     app.key(KeyCode::Char(' ').into());
-    assert_eq!(app.notes_picked.len(), 1);
+    assert_eq!(app.notes_list.picked.len(), 1);
     app.key(KeyCode::Char('a').into());
-    assert!(!app.notes_open && app.chat.busy, "{}", app.msg);
+    assert!(!app.notes_list.open && app.chat.busy, "{}", app.msg);
 
     let start = std::time::Instant::now();
     while app.chat.busy && start.elapsed().as_secs() < 10 {
@@ -834,23 +850,23 @@ fn commits_staged_changes_with_typed_or_ai_message() {
     let mut app = App::new(d.clone());
     app.key(KeyCode::Char('C').into());
     assert!(
-        !app.committing && app.msg.contains("nothing staged"),
+        !app.commit_box.open && app.msg.contains("nothing staged"),
         "{}",
         app.msg
     );
 
     app.key(KeyCode::Char('y').into());
     app.key(KeyCode::Char('C').into());
-    assert!(app.committing);
+    assert!(app.commit_box.open);
     assert!(
-        app.commit_stat.contains("1 file changed"),
+        app.commit_box.stat.contains("1 file changed"),
         "{}",
-        app.commit_stat
+        app.commit_box.stat
     );
     let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
     app.key(ctrl_s);
     assert!(
-        app.committing && app.msg.contains("write a message"),
+        app.commit_box.open && app.msg.contains("write a message"),
         "{}",
         app.msg
     );
@@ -871,7 +887,7 @@ fn commits_staged_changes_with_typed_or_ai_message() {
     );
     app.key(ctrl_s);
     assert!(
-        !app.committing && app.msg.starts_with("committed "),
+        !app.commit_box.open && app.msg.starts_with("committed "),
         "{}",
         app.msg
     );
@@ -894,14 +910,14 @@ fn commits_staged_changes_with_typed_or_ai_message() {
     });
     app.key(KeyCode::Char('C').into());
     app.key(KeyCode::Tab.into());
-    assert!(app.drafting);
+    assert!(app.commit_box.drafting);
     let start = std::time::Instant::now();
     while app.chat.busy && start.elapsed().as_secs() < 10 {
         app.chat_poll();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert_eq!(
-        app.commit_input,
+        app.commit_box.input,
         "Change a to three\n\nKeeps the count right."
     );
     assert!(app.proposals.is_empty() && app.notes.is_empty());
@@ -1170,19 +1186,19 @@ fn stages_unstages_and_discards_single_lines() {
         "both changes in one hunk"
     );
     key(&mut app, 'V');
-    assert!(app.line_mode);
+    assert!(app.line.on);
     key(&mut app, 'y');
     assert!(app.msg.contains("pick lines"), "{}", app.msg);
     key(&mut app, ' ');
     key(&mut app, ' ');
-    assert_eq!(app.line_picked.len(), 2);
+    assert_eq!(app.line.picked.len(), 2);
     let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
     t.draw(|f| draw(f, &mut app)).unwrap();
     let s = screen(&t);
     assert_eq!(s.matches('✓').count(), 2, "{s}");
     assert!(s.lines().last().unwrap().contains("Space pick"), "{s}");
     key(&mut app, 'y');
-    assert!(!app.line_mode, "{}", app.msg);
+    assert!(!app.line.on, "{}", app.msg);
     assert_eq!(
         git_out(&d, &["show", ":a.txt"]),
         "A\r\nb\r\nc\r\n",
@@ -1198,7 +1214,7 @@ fn stages_unstages_and_discards_single_lines() {
     key(&mut app, 'j');
     key(&mut app, ' ');
     assert!(
-        app.line_picked.is_empty(),
+        app.line.picked.is_empty(),
         "Space on a context line picks nothing"
     );
     key(&mut app, ' ');
@@ -1266,9 +1282,9 @@ fn stages_unstages_and_discards_single_lines() {
     app.key(KeyCode::Esc.into());
 
     key(&mut app, 'C');
-    assert!(app.committing);
+    assert!(app.commit_box.open);
     app.paste("Subject\r\n\r\nBody");
-    assert_eq!(app.commit_input, "Subject\n\nBody");
+    assert_eq!(app.commit_box.input, "Subject\n\nBody");
     app.key(KeyCode::Esc.into());
 
     std::fs::remove_dir_all(&d).ok();
@@ -1672,14 +1688,14 @@ fn mouse_reaches_list_chat_notes_and_popups() {
         stale: false,
     };
     app.notes = vec![note.clone(), note.clone()];
-    app.notes_open = true;
+    app.notes_list.open = true;
     redraw(&mut app);
     let pr = app.popup_rect;
     app.mouse(click(pr.x + 2, pr.y + 2));
-    assert!(app.notes_picked.contains(&1) && app.notes_sel == 1);
+    assert!(app.notes_list.picked.contains(&1) && app.notes_list.sel == 1);
     app.mouse(at(MouseEventKind::ScrollUp, pr.x + 5, pr.y + 2));
-    assert_eq!(app.notes_sel, 0);
-    app.notes_open = false;
+    assert_eq!(app.notes_list.sel, 0);
+    app.notes_list.open = false;
 
     // AI edit popup: "y apply" is clickable
     app.proposals = vec![(
@@ -1834,17 +1850,17 @@ fn notes_deletion_keeps_picked_indices_and_renamed_secrets_hide_in_context() {
         stale: false,
     };
     app.notes = vec![mk(1, "same"), mk(2, "middle"), mk(3, "same")];
-    app.notes_open = true;
-    app.notes_picked.extend([0usize, 2usize]);
-    app.notes_sel = 1;
+    app.notes_list.open = true;
+    app.notes_list.picked.extend([0usize, 2usize]);
+    app.notes_list.sel = 1;
     app.key(KeyCode::Char('d').into());
     assert_eq!(app.notes.len(), 2);
-    let mut got: Vec<usize> = app.notes_picked.iter().copied().collect();
+    let mut got: Vec<usize> = app.notes_list.picked.iter().copied().collect();
     got.sort_unstable();
     assert_eq!(got, vec![0, 1]);
 
     // applying a proposal for line 1 with duplicate text "same" keeps line 3's note intact
-    app.notes_open = false;
+    app.notes_list.open = false;
     let target_note = app.notes[0].clone();
     app.proposals = vec![(
         crate::propose::Proposal {
@@ -1906,8 +1922,8 @@ fn tall_popups_scroll_narrow_layout_holds_and_cjk_drag_copies_cleanly() {
             stale: false,
         })
         .collect();
-    app.notes_open = true;
-    app.notes_sel = 24;
+    app.notes_list.open = true;
+    app.notes_list.sel = 24;
     let mut short = Terminal::new(TestBackend::new(90, 14)).unwrap();
     short.draw(|f| draw(f, &mut app)).unwrap();
     let s = screen(&short);
@@ -1915,8 +1931,8 @@ fn tall_popups_scroll_narrow_layout_holds_and_cjk_drag_copies_cleanly() {
         s.contains("note-25") && s.contains("Space pick"),
         "selected note and pinned hint both stay visible:\n{s}"
     );
-    assert!(app.notes_top > 10);
-    app.notes_open = false;
+    assert!(app.notes_list.top > 10);
+    app.notes_list.open = false;
 
     // 30-line AI proposal on a 14-row terminal scrolls with `j` and still clicks `y apply`
     let new_text: String = (1..=30).map(|i| format!("new {i}\n")).collect();
@@ -2085,13 +2101,13 @@ fn qol_commit_picker_and_chat_persistence() {
 
     // `H` opens commit picker; `G` + `Enter` inspects the root commit cleanly (no ~1 failure)
     app.key(KeyCode::Char('H').into());
-    assert!(app.commits_open);
-    assert_eq!(app.commits.len(), 3);
+    assert!(app.log.open);
+    assert_eq!(app.log.list.len(), 3);
     t.draw(|f| draw(f, &mut app)).unwrap();
     assert!(screen(&t).contains("Commits 3"));
     app.key(KeyCode::Char('G').into());
     app.key(KeyCode::Enter.into());
-    assert!(!app.commits_open);
+    assert!(!app.log.open);
     assert_eq!(app.files.len(), 1);
     assert_eq!(app.files[0].path, "first.txt");
 
@@ -2099,7 +2115,7 @@ fn qol_commit_picker_and_chat_persistence() {
     app.key(KeyCode::Char('H').into());
     app.key(KeyCode::Char('G').into());
     app.key(KeyCode::Char(' ').into());
-    assert_eq!(app.commits_base, Some(2));
+    assert_eq!(app.log.base, Some(2));
     app.key(KeyCode::Char('g').into());
     app.key(KeyCode::Enter.into());
     let paths: Vec<&str> = app.files.iter().map(|f| f.path.as_str()).collect();

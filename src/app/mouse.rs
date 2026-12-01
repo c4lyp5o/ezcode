@@ -1,0 +1,357 @@
+//! Mouse: clicks, scrolling and drag-to-copy selections.
+
+use super::*;
+
+/// A mouse text selection inside one pane, from where the drag began to where it is now.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Drag {
+    pub area: Rect,
+    pub from: (u16, u16),
+    pub to: (u16, u16),
+    /// cells of line-number gutter to leave out on code rows (0 for none)
+    pub gutter: u16,
+    /// true while the left mouse button is still held down
+    pub active: bool,
+}
+
+impl Drag {
+    /// (row, first col, last col) for each selected row, in reading order
+    pub fn rows(&self) -> Vec<(u16, u16, u16)> {
+        let (a, b) = if (self.from.1, self.from.0) <= (self.to.1, self.to.0) {
+            (self.from, self.to)
+        } else {
+            (self.to, self.from)
+        };
+        let right = self.area.x + self.area.width.saturating_sub(1);
+        (a.1..=b.1)
+            .map(|r| {
+                let c0 = if r == a.1 { a.0 } else { self.area.x };
+                let c1 = if r == b.1 { b.0 } else { right };
+                (r, c0, c1)
+            })
+            .collect()
+    }
+
+    /// the selected text, without trailing spaces or the gutter of code rows
+    pub fn text(&self, buf: &ratatui::buffer::Buffer) -> String {
+        let cell = |c: u16, r: u16| buf.cell((c, r)).map_or(" ", |x| x.symbol());
+        let step_of = |sym: &str| {
+            sym.chars()
+                .map(crate::editor::char_display_width)
+                .sum::<usize>()
+                .max(1) as u16
+        };
+        let right = self.area.x + self.area.width;
+        let mut out: Vec<String> = vec![];
+        for (r, c0, c1) in self.rows() {
+            let mut whole = String::new();
+            let mut wc = self.area.x;
+            while wc < right {
+                let sym = cell(wc, r);
+                whole.push_str(sym);
+                wc += step_of(sym);
+            }
+            let start = if self.gutter > 0 && is_gutter(&whole, self.gutter) {
+                c0.max(self.area.x + self.gutter)
+            } else {
+                c0
+            };
+            let mut line = String::new();
+            let mut c = start;
+            while c <= c1 {
+                let sym = cell(c, r);
+                line.push_str(sym);
+                c += step_of(sym);
+            }
+            out.push(line.trim_end().to_string());
+        }
+        out.join("\n")
+    }
+}
+
+/// a row that starts with line numbers: `▎  12    13 + ` (diff, 14 wide, the first cell may
+/// hold the hunk mark) or `   12 ▎ ` (file, 8 wide)
+fn is_gutter(row: &str, gutter: u16) -> bool {
+    let c: Vec<char> = row.chars().collect();
+    let nums = |r: std::ops::Range<usize>| {
+        r.clone()
+            .all(|i| c.get(i).is_some_and(|x| x.is_ascii_digit() || *x == ' '))
+    };
+    match gutter {
+        14 => {
+            nums(1..11)
+                && c.get(12).is_some_and(|x| "+- ".contains(*x))
+                && c[1..11].iter().any(char::is_ascii_digit)
+        }
+        8 => nums(0..6) && c[..6].iter().any(char::is_ascii_digit),
+        _ => false,
+    }
+}
+
+impl App {
+    /// Drag to select text in the content or the AI answer; letting go copies it.
+    /// Returns true when the event was part of a drag and needs nothing else.
+    pub(super) fn mouse_select(&mut self, m: MouseEvent) -> bool {
+        use ratatui::crossterm::event::MouseButton;
+        let inside = |r: Rect| {
+            m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
+        };
+        let c = self.chat.rect;
+        // the answer log: inside the border, above the input separator
+        let log = Rect::new(
+            c.x + 1,
+            c.y + 1,
+            c.width.saturating_sub(2),
+            self.chat.input_row.saturating_sub(c.y + 2),
+        );
+        match m.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.screen = None;
+                self.drag = None;
+                let gutter = match self.view {
+                    View::Files => 8,
+                    View::Diff if !self.split => 14,
+                    View::Diff => 0,
+                };
+                let area = if self.chat.open && inside(log) {
+                    Some((log, 0))
+                } else if inside(self.content_rect) {
+                    Some((self.content_rect, gutter))
+                } else {
+                    None
+                };
+                if let Some((area, gutter)) = area {
+                    let at = (m.column, m.row);
+                    self.drag = Some(Drag {
+                        area,
+                        from: at,
+                        to: at,
+                        gutter,
+                        active: true,
+                    });
+                }
+                false
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(d) = &mut self.drag
+                    && d.area.width > 0
+                    && d.area.height > 0
+                {
+                    let a = d.area;
+                    d.to = (
+                        m.column.clamp(a.x, a.x + a.width.saturating_sub(1)),
+                        m.row.clamp(a.y, a.y + a.height.saturating_sub(1)),
+                    );
+                }
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                match (self.drag, &self.screen) {
+                    (Some(mut d), Some(buf)) if d.from != d.to => {
+                        let text = d.text(buf);
+                        let lines = text.lines().count();
+                        crate::notes::copy(&text);
+                        self.msg = format!(
+                            "copied {lines} line{} to the clipboard",
+                            if lines == 1 { "" } else { "s" }
+                        );
+                        self.copied = text;
+                        d.active = false;
+                        self.drag = Some(d);
+                        self.screen = None;
+                    }
+                    _ => {
+                        self.drag = None;
+                        self.screen = None;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn mouse(&mut self, m: MouseEvent) {
+        use ratatui::crossterm::event::MouseButton;
+        let down = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
+        let wheel = match m.kind {
+            MouseEventKind::ScrollDown => 1,
+            MouseEventKind::ScrollUp => -1,
+            _ => 0,
+        };
+        if self.help {
+            match wheel {
+                1 => self.help_scroll += 3,
+                -1 => self.help_scroll = self.help_scroll.saturating_sub(3),
+                _ if down => self.help = false,
+                _ => {}
+            }
+            return;
+        }
+        // a stray click must never commit or run a formatter
+        if self.commit_box.open || self.trust.ask.is_some() {
+            return;
+        }
+        let pr = self.popup_rect;
+        let in_popup = m.column >= pr.x
+            && m.column < pr.x + pr.width
+            && m.row > pr.y
+            && m.row + 1 < pr.y + pr.height;
+        if !self.proposals.is_empty() {
+            match wheel {
+                1 => self.proposal_scroll = self.proposal_scroll.saturating_add(3),
+                -1 => self.proposal_scroll = self.proposal_scroll.saturating_sub(3),
+                // the hint row " y apply · n skip · Esc stop" is the last line inside the border
+                _ if down && in_popup && m.row + 2 == pr.y + pr.height => {
+                    let col = m.column - pr.x;
+                    let key = if self.proposal_scrollable {
+                        match col {
+                            14..=22 => Some('y'),
+                            23..=31 => Some('n'),
+                            _ => None,
+                        }
+                    } else {
+                        match col {
+                            1..=9 => Some('y'),
+                            10..=18 => Some('n'),
+                            _ => None,
+                        }
+                    };
+                    if let Some(c) = key {
+                        self.proposal_key(KeyCode::Char(c).into());
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.notes_list.open {
+            let n = self.notes.len();
+            match wheel {
+                1 => self.notes_key(KeyCode::Down.into()),
+                -1 => self.notes_key(KeyCode::Up.into()),
+                _ if down && in_popup && n > 0 => {
+                    let row_in_body = (m.row - pr.y - 1) as usize;
+                    let body_rows = pr.height.saturating_sub(4) as usize;
+                    if row_in_body < body_rows {
+                        let i = self.notes_list.top + row_in_body;
+                        if i < n {
+                            self.notes_list.sel = i;
+                            // the [ ] box picks; the rest of the row just selects
+                            if (1..5).contains(&(m.column - pr.x)) {
+                                self.notes_key(KeyCode::Char(' ').into());
+                                self.notes_list.sel = i;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.log.open {
+            let n = self.log.list.len();
+            match wheel {
+                1 => self.commits_key(KeyCode::Down.into()),
+                -1 => self.commits_key(KeyCode::Up.into()),
+                _ if down && in_popup && n > 0 => {
+                    let row_in_body = (m.row - pr.y - 1) as usize;
+                    let body_rows = pr.height.saturating_sub(4) as usize;
+                    if row_in_body < body_rows {
+                        let i = self.log.top + row_in_body;
+                        if i < n {
+                            if (1..5).contains(&(m.column - pr.x)) {
+                                self.log.sel = i;
+                                self.commits_key(KeyCode::Char(' ').into());
+                            } else if self.log.sel == i {
+                                self.commits_key(KeyCode::Enter.into());
+                            } else {
+                                self.log.sel = i;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.mouse_select(m) {
+            return;
+        }
+        let r = self.list_rect;
+        let in_list =
+            m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height;
+        let c = self.chat.rect;
+        let in_chat = self.chat.open
+            && m.column >= c.x
+            && m.column < c.x + c.width
+            && m.row >= c.y
+            && m.row < c.y + c.height;
+        match m.kind {
+            MouseEventKind::ScrollDown if in_chat => {
+                self.chat.scroll = self.chat.scroll.saturating_sub(3)
+            }
+            MouseEventKind::ScrollUp if in_chat => self.chat.scroll += 3,
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if in_list => {
+                self.select_delta(wheel)
+            }
+            MouseEventKind::ScrollDown => self.scroll_by(3),
+            MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::Down(MouseButton::Left) if in_chat => {
+                if m.row == self.chat.input_row {
+                    self.chat.typing = true;
+                } else if let Some(&(_, i)) =
+                    self.chat.ref_rows.iter().find(|(row, _)| *row == m.row)
+                {
+                    self.chat.typing = false;
+                    self.open_ref(i);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.chat.typing = false;
+                if m.column > r.x
+                    && m.column + 1 < r.x + r.width
+                    && m.row > r.y
+                    && m.row + 1 < r.y + r.height
+                {
+                    let i = self.list_state.offset() + (m.row - r.y - 1) as usize;
+                    if i < self.list_len() {
+                        self.select(i);
+                        self.focus = Focus::List;
+                    }
+                } else {
+                    let cr = self.content_rect;
+                    if m.column >= cr.x
+                        && m.column < cr.x + cr.width
+                        && m.row >= cr.y
+                        && m.row < cr.y + cr.height
+                    {
+                        self.focus = Focus::Content;
+                        if self.view == View::Files {
+                            let target_row = self.scroll + (m.row - cr.y) as usize;
+                            let vis_col =
+                                (m.column - cr.x).saturating_sub(8) as usize + self.hscroll;
+                            if let Some(o) = &mut self.open
+                                && !o.binary
+                            {
+                                o.buf.row = target_row.min(o.buf.lines.len().saturating_sub(1));
+                                o.buf.col = o.buf.char_col_from_visual(o.buf.row, vis_col);
+                            }
+                        } else if self.line.on {
+                            let target_row = self.scroll + (m.row - cr.y) as usize;
+                            if let Some(Row::Line(h, l)) = self.rows.get(target_row)
+                                && *h == self.line.hunk
+                                && self
+                                    .cur_diff()
+                                    .is_some_and(|fd| fd.hunks[*h].lines[*l].kind != Kind::Ctx)
+                            {
+                                self.line.cursor = target_row;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
