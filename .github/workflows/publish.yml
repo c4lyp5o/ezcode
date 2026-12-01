@@ -70,6 +70,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $name = "ezcode-${{ github.ref_name }}-${{ matrix.target }}.zip"
           Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin }}", "README.md", "LICENSE" -DestinationPath "dist/$name"
+          Copy-Item "dist/$name" "dist/ezcode-${{ matrix.target }}.zip"
       - name: Package tar.gz (Unix)
         if: matrix.ext == 'tar.gz'
         shell: bash
@@ -77,6 +78,8 @@ jobs:
           mkdir -p dist
           name="ezcode-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
           tar -czf "dist/$name" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}" -C "$GITHUB_WORKSPACE" README.md LICENSE
+          # Version-free copy, so releases/latest/download/<file> always gets the newest.
+          cp "dist/$name" "dist/ezcode-${{ matrix.target }}.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}

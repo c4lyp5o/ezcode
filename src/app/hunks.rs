@@ -6,8 +6,8 @@ impl App {
     /// Hunk under the top of the diff view (same rule as `open_at_cursor`).
     /// The hunk keys act on: the one in line mode, else the one at the top.
     pub fn active_hunk(&self) -> Option<usize> {
-        if self.line_mode {
-            Some(self.line_hunk)
+        if self.line.on {
+            Some(self.line.hunk)
         } else {
             self.cur_hunk()
         }
@@ -32,9 +32,8 @@ impl App {
             self.folded.insert(key);
             true
         };
-        if now_folded && self.line_mode && self.line_hunk == hi {
-            self.line_mode = false;
-            self.line_picked.clear();
+        if now_folded && self.line.on && self.line.hunk == hi {
+            self.line = LineMode::default();
         }
         self.build_rows();
         if let Some(pos) = self
@@ -73,8 +72,7 @@ impl App {
             for hdr in headers {
                 self.folded.insert((path.clone(), hdr));
             }
-            self.line_mode = false;
-            self.line_picked.clear();
+            self.line = LineMode::default();
             self.msg = format!("folded all {n} hunk(s) — Z unfolds all");
         } else {
             for hdr in headers {
@@ -121,10 +119,10 @@ impl App {
             self.msg = "this hunk has no changed lines".into();
             return;
         };
-        self.line_mode = true;
-        self.line_hunk = h;
-        self.line_cursor = first;
-        self.line_picked.clear();
+        self.line.on = true;
+        self.line.hunk = h;
+        self.line.cursor = first;
+        self.line.picked.clear();
         if let Some(head) = self
             .rows
             .iter()
@@ -137,51 +135,50 @@ impl App {
 
     pub(super) fn keep_line_cursor_visible(&mut self) {
         let h = self.view_h.max(1);
-        if self.line_cursor < self.scroll {
-            self.scroll = self.line_cursor;
-        } else if self.line_cursor >= self.scroll + h {
-            self.scroll = self.line_cursor + 1 - h;
+        if self.line.cursor < self.scroll {
+            self.scroll = self.line.cursor;
+        } else if self.line.cursor >= self.scroll + h {
+            self.scroll = self.line.cursor + 1 - h;
         }
     }
 
     pub(super) fn line_key(&mut self, k: KeyEvent) {
         let in_hunk = |r: &Row, h: usize| matches!(r, Row::Line(x, _) if *x == h);
-        let h = self.line_hunk;
+        let h = self.line.hunk;
         match k.code {
             KeyCode::Esc | KeyCode::Char('V') => {
-                self.line_mode = false;
-                self.line_picked.clear();
+                self.line = LineMode::default();
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if self
                     .rows
-                    .get(self.line_cursor + 1)
+                    .get(self.line.cursor + 1)
                     .is_some_and(|r| in_hunk(r, h))
                 {
-                    self.line_cursor += 1;
+                    self.line.cursor += 1;
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                if self.line_cursor > 0 && in_hunk(&self.rows[self.line_cursor - 1], h) {
-                    self.line_cursor -= 1;
+                if self.line.cursor > 0 && in_hunk(&self.rows[self.line.cursor - 1], h) {
+                    self.line.cursor -= 1;
                 }
             }
             KeyCode::Char(' ') => {
-                if let Some(Row::Line(_, l)) = self.rows.get(self.line_cursor) {
+                if let Some(Row::Line(_, l)) = self.rows.get(self.line.cursor) {
                     let l = *l;
                     let change = self
                         .cur_diff()
                         .is_some_and(|f| f.hunks[h].lines[l].kind != Kind::Ctx);
-                    if change && !self.line_picked.remove(&l) {
-                        self.line_picked.insert(l);
+                    if change && !self.line.picked.remove(&l) {
+                        self.line.picked.insert(l);
                     }
                 }
                 if self
                     .rows
-                    .get(self.line_cursor + 1)
+                    .get(self.line.cursor + 1)
                     .is_some_and(|r| in_hunk(r, h))
                 {
-                    self.line_cursor += 1;
+                    self.line.cursor += 1;
                 }
             }
             KeyCode::Char('y') => self.hunk_action(HunkAct::Stage),
@@ -222,7 +219,7 @@ impl App {
         }
         let path = f.path.clone();
         if f.status == git::Status::Untracked {
-            if self.line_mode {
+            if self.line.on {
                 self.msg = "a new file is staged whole — Esc, then y".into();
                 return;
             }
@@ -239,12 +236,12 @@ impl App {
         };
         let header = f.hunks[hi].header.trim_end().to_string();
         let total = f.hunks.len();
-        let lines = self.line_picked.len();
-        if self.line_mode && lines == 0 {
+        let lines = self.line.picked.len();
+        if self.line.on && lines == 0 {
             self.msg = "pick lines with Space first".into();
             return;
         }
-        let what = if self.line_mode {
+        let what = if self.line.on {
             format!(
                 "{lines} picked line(s) of hunk {}/{total} of {path}",
                 hi + 1
@@ -264,8 +261,8 @@ impl App {
             self.msg = "diff changed — try again".into();
             return;
         }
-        let patch = if self.line_mode {
-            match git::partial_hunk(&patch, &self.line_picked, act != HunkAct::Stage) {
+        let patch = if self.line.on {
+            match git::partial_hunk(&patch, &self.line.picked, act != HunkAct::Stage) {
                 Some(p) => p,
                 None => {
                     self.msg = "pick + or - lines with Space first".into();
@@ -284,25 +281,14 @@ impl App {
             HunkAct::Unstage => {
                 git::apply(&self.root, &patch, &["--cached", "-R"]).map(|()| "unstaged")
             }
-            HunkAct::Discard if base == Base::Worktree => {
-                if git::check_apply(&self.root, &patch, &["--index", "-R"]) {
-                    git::apply(&self.root, &patch, &["--index", "-R"]).map(|()| "discarded")
-                } else if git::check_apply(&self.root, &patch, &["--cached"]) {
-                    git::apply(&self.root, &patch, &["-R"]).map(|()| "discarded")
-                } else {
-                    Err(
-                        "hunk has both staged and unstaged changes — switch base with b first"
-                            .into(),
-                    )
-                }
+            HunkAct::Discard => {
+                git::discard_patch(&self.root, &patch, base == Base::Worktree).map(|()| "discarded")
             }
-            HunkAct::Discard => git::apply(&self.root, &patch, &["-R"]).map(|()| "discarded"),
         };
         match res {
             Ok(done) => {
                 self.msg = format!("{done} {what}");
-                self.line_mode = false;
-                self.line_picked.clear();
+                self.line = LineMode::default();
             }
             Err(e) if act == HunkAct::Stage && base == Base::Worktree => {
                 self.msg = format!("{e} — already staged? try the unstaged base (b)")
@@ -360,8 +346,7 @@ impl App {
         match res {
             Ok(done) => {
                 self.msg = done;
-                self.line_mode = false;
-                self.line_picked.clear();
+                self.line = LineMode::default();
                 self.reload(true);
             }
             Err(e) => self.msg = e,
@@ -407,8 +392,7 @@ impl App {
         match res {
             Ok(done) => {
                 self.msg = done;
-                self.line_mode = false;
-                self.line_picked.clear();
+                self.line = LineMode::default();
                 self.reload(true);
             }
             Err(e) => self.msg = e,
@@ -421,13 +405,20 @@ impl App {
     }
 
     fn confirmed_key(&mut self, path: &str, header: &str, what: &str, key: char) -> bool {
-        let target = (path.to_string(), header.to_string());
+        self.confirm_twice(key, (path, header), &format!("discard {what}"))
+    }
+
+    /// The one confirm for every action that cannot be undone: the first press arms it
+    /// and says so, a second press of `key` on the same target returns true. Any other
+    /// key disarms it (see `App::key`).
+    pub(super) fn confirm_twice(&mut self, key: char, target: (&str, &str), action: &str) -> bool {
+        let target = (format!("{key}\0{}", target.0), target.1.to_string());
         if self.confirm.as_ref() == Some(&target) {
             self.confirm = None;
             return true;
         }
         self.confirm = Some(target);
-        self.msg = format!("press {key} again to discard {what} — cannot be undone");
+        self.msg = format!("press {key} again to {action} — cannot be undone");
         false
     }
 

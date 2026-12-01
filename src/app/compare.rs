@@ -12,47 +12,47 @@ impl App {
             self.msg = "no commits in this repository yet".into();
             return;
         }
-        self.commits = entries;
-        self.commits_sel = 0;
-        self.commits_top = 0;
-        self.commits_base = None;
-        self.commits_open = true;
+        self.log.list = entries;
+        self.log.sel = 0;
+        self.log.top = 0;
+        self.log.base = None;
+        self.log.open = true;
     }
 
     pub(super) fn commits_key(&mut self, k: KeyEvent) {
-        let n = self.commits.len();
+        let n = self.log.list.len();
         if n == 0 {
-            self.commits_open = false;
+            self.log.open = false;
             return;
         }
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('H') => {
-                self.commits_open = false;
-                self.commits_base = None;
+                self.log.open = false;
+                self.log.base = None;
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.commits_sel = (self.commits_sel + 1).min(n - 1);
+                self.log.sel = (self.log.sel + 1).min(n - 1);
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.commits_sel = self.commits_sel.saturating_sub(1);
+                self.log.sel = self.log.sel.saturating_sub(1);
             }
             KeyCode::PageDown => {
-                self.commits_sel = (self.commits_sel + 10).min(n - 1);
+                self.log.sel = (self.log.sel + 10).min(n - 1);
             }
             KeyCode::PageUp => {
-                self.commits_sel = self.commits_sel.saturating_sub(10);
+                self.log.sel = self.log.sel.saturating_sub(10);
             }
-            KeyCode::Char('g') | KeyCode::Home => self.commits_sel = 0,
-            KeyCode::Char('G') | KeyCode::End => self.commits_sel = n - 1,
+            KeyCode::Char('g') | KeyCode::Home => self.log.sel = 0,
+            KeyCode::Char('G') | KeyCode::End => self.log.sel = n - 1,
             KeyCode::Char(' ') => {
-                if self.commits_base == Some(self.commits_sel) {
-                    self.commits_base = None;
+                if self.log.base == Some(self.log.sel) {
+                    self.log.base = None;
                 } else {
-                    self.commits_base = Some(self.commits_sel);
+                    self.log.base = Some(self.log.sel);
                 }
             }
             KeyCode::Char('c') => {
-                let c = self.commits[self.commits_sel].clone();
+                let c = self.log.list[self.log.sel].clone();
                 let spec = format!("{}...HEAD", c.short);
                 self.apply_commit_spec(
                     spec,
@@ -60,16 +60,16 @@ impl App {
                 );
             }
             KeyCode::Enter => {
-                let sel = self.commits_sel;
-                if let Some(base) = self.commits_base.filter(|&b| b != sel) {
+                let sel = self.log.sel;
+                if let Some(base) = self.log.base.filter(|&b| b != sel) {
                     // commits are newest-first, so larger index is older
-                    let older = &self.commits[base.max(sel)];
-                    let newer = &self.commits[base.min(sel)];
+                    let older = &self.log.list[base.max(sel)];
+                    let newer = &self.log.list[base.min(sel)];
                     let spec = format!("{}..{}", older.short, newer.short);
                     let label = format!("diff: {spec} — b returns to normal bases");
                     self.apply_commit_spec(spec, label);
                 } else {
-                    let c = self.commits[sel].clone();
+                    let c = self.log.list[sel].clone();
                     let spec = git::commit_diff_spec(&self.root, &c.hash, &c.short);
                     let label = format!(
                         "diff: commit {} {} — b returns to normal bases",
@@ -83,8 +83,8 @@ impl App {
     }
 
     fn apply_commit_spec(&mut self, spec: String, msg: String) {
-        self.commits_open = false;
-        self.commits_base = None;
+        self.log.open = false;
+        self.log.base = None;
         self.view = View::Diff;
         self.filter.clear();
         self.compare = Some(spec);

@@ -52,18 +52,61 @@ cargo install --git https://github.com/c4lyp5o/ezcode
 
 #### From a release
 
-Each release on the [Releases page](https://github.com/c4lyp5o/ezcode/releases) has one
-file per system, and `SHA256SUMS` to check them:
+No Rust needed. These commands download the latest release and put `ezcode` in
+`~/.local/bin`, a folder in your home, so you do not need `sudo`. Run the same commands
+again to upgrade.
 
-| System | File |
-|---|---|
-| Windows | `ezcode-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
-| Windows on Arm | `ezcode-vX.Y.Z-aarch64-pc-windows-msvc.zip` |
-| Linux | `ezcode-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
-| macOS, Apple silicon | `ezcode-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
-| macOS, Intel | `ezcode-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+On Linux (x86_64):
 
-Unpack it and put `ezcode` (`ezcode.exe` on Windows) in a folder on your `PATH`.
+```bash
+curl -Lo ezcode.tar.gz https://github.com/c4lyp5o/ezcode/releases/latest/download/ezcode-x86_64-unknown-linux-gnu.tar.gz
+tar xf ezcode.tar.gz ezcode
+mkdir -p ~/.local/bin
+install ezcode ~/.local/bin/
+rm ezcode ezcode.tar.gz
+```
+
+On a Mac with Apple silicon (M1 or newer):
+
+```bash
+curl -Lo ezcode.tar.gz https://github.com/c4lyp5o/ezcode/releases/latest/download/ezcode-aarch64-apple-darwin.tar.gz
+tar xf ezcode.tar.gz ezcode
+mkdir -p ~/.local/bin
+install ezcode ~/.local/bin/
+rm ezcode ezcode.tar.gz
+```
+
+On a Mac with an Intel chip, use the same commands with
+`ezcode-x86_64-apple-darwin.tar.gz` in the first line.
+
+Check that it works:
+
+```bash
+ezcode --version
+```
+
+You should see `ezcode` and its version number.
+
+Ubuntu and most Linux systems add `~/.local/bin` to your `PATH` when you log in. If you
+see `command not found`, add it yourself and open a new terminal. On a Mac, or with zsh:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+```
+
+With bash on Linux:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
+```
+
+On Windows, download `ezcode-x86_64-pc-windows-msvc.zip` (or
+`ezcode-aarch64-pc-windows-msvc.zip` on Arm) from the
+[Releases page](https://github.com/c4lyp5o/ezcode/releases), unpack it, and put
+`ezcode.exe` in a folder on your `PATH`.
+
+Every release also lists each file with its version in the name, and `SHA256SUMS` to
+check them.
 
 ### 2. Open a repository
 
@@ -92,7 +135,7 @@ This is optional. Everything else works without it. See
 | You see | Do this |
 |---|---|
 | `ezcode: /home/you/my-app is not inside a git repository` | Start ezcode inside a git repository, or run `git init` there first. |
-| `command not found: ezcode`, or `not recognized` on Windows | The install folder is not on your `PATH`. Add `~/.cargo/bin`, or the folder you put `ezcode` in. |
+| `command not found: ezcode`, or `not recognized` on Windows | The install folder is not on your `PATH`. Add `~/.local/bin` (release) or `~/.cargo/bin` (Cargo), or the folder you put `ezcode` in. |
 
 ## Review an agent's changes
 
@@ -379,8 +422,9 @@ Press `?` inside ezcode for this list.
 | `v` | Mark the file reviewed, or unmark it |
 | `y` / `u` | Stage / unstage the hunk at the top |
 | `x` | Throw away the hunk at the top (press twice; cannot be undone) |
+| `Y` / `X` | Stage or unstage the whole file / throw away the whole file's changes (press twice; cannot be undone) |
 | `V` | Line mode: `Space` picks lines, then `y` / `u` / `x` act on just those; `Esc` leaves |
-| `m` / `M` | Note on the line at the top / copy all notes |
+| `m` / `M` | Note on the line at the top / copy all notes (press `M` again to clear them; cannot be undone) |
 | `L` | Notes list: `Space` pick, `a` ask the AI to fix, `Enter` go to, `d` delete |
 | `C` | Commit what you staged (`Tab` AI draft, `Ctrl+S` commit, `Esc` cancel) |
 | `U` | Undo the last AI edit you applied, if the file has not changed since |
@@ -390,6 +434,7 @@ Press `?` inside ezcode for this list.
 | `Ctrl+S` | Save |
 | `Ctrl+F` / `F` | Format the file |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo while editing |
+| `x` | In Files, throw away unsaved edits (press twice; cannot be undone) |
 | `a` / `A` | Ask the AI / show or hide the AI panel |
 | `e` / `R` | AI explains this change / AI reviews all changes |
 | `1`–`9` | Go to a `path:line` the AI mentioned |

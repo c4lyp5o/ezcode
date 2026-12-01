@@ -144,11 +144,16 @@ impl App {
             self.msg = "no notes yet — m adds one on the line at the top".into();
             return;
         }
-        if self.export_armed {
-            self.export_armed = false;
+        let n = self.notes.len();
+        let armed = self
+            .confirm
+            .as_ref()
+            .is_some_and(|(p, h)| p == "M\0" && h == "\0notes");
+        if armed {
+            self.confirm = None;
             self.notes.clear();
             self.msg = match notes::save(&self.root, &self.notes) {
-                Ok(()) => "cleared all notes".into(),
+                Ok(()) => format!("cleared all {n} notes"),
                 Err(e) => format!("could not save notes: {e}"),
             };
             return;
@@ -160,36 +165,36 @@ impl App {
             .map(|f| std::fs::write(f, &text).is_ok())
             .unwrap_or(false);
         notes::copy(&text);
-        let n = self.notes.len();
-        self.msg = match (saved, file) {
-            (true, Some(f)) => format!(
-                "copied {n} notes to clipboard and {} — M again clears them",
-                f.display()
-            ),
-            _ => format!("copied {n} notes to clipboard — M again clears them"),
+        self.confirm_twice('M', ("", "\0notes"), &format!("clear all {n} notes"));
+        let copied = match (saved, file) {
+            (true, Some(f)) => format!("copied {n} notes to clipboard and {}", f.display()),
+            _ => format!("copied {n} notes to clipboard"),
         };
-        self.export_armed = true;
+        self.msg = format!("{copied} — {}", self.msg);
     }
 
     pub(super) fn notes_key(&mut self, k: KeyEvent) {
         let n = self.notes.len();
         match k.code {
-            KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => self.notes_open = false,
+            KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => self.notes_list.open = false,
             KeyCode::Char('j') | KeyCode::Down if n > 0 => {
-                self.notes_sel = (self.notes_sel + 1).min(n - 1)
+                self.notes_list.sel = (self.notes_list.sel + 1).min(n - 1)
             }
-            KeyCode::Char('k') | KeyCode::Up => self.notes_sel = self.notes_sel.saturating_sub(1),
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.notes_list.sel = self.notes_list.sel.saturating_sub(1)
+            }
             KeyCode::Char(' ') if n > 0 => {
-                if !self.notes_picked.remove(&self.notes_sel) {
-                    self.notes_picked.insert(self.notes_sel);
+                if !self.notes_list.picked.remove(&self.notes_list.sel) {
+                    self.notes_list.picked.insert(self.notes_list.sel);
                 }
-                self.notes_sel = (self.notes_sel + 1).min(n - 1);
+                self.notes_list.sel = (self.notes_list.sel + 1).min(n - 1);
             }
             KeyCode::Char('d') if n > 0 => {
-                let removed = self.notes_sel;
+                let removed = self.notes_list.sel;
                 self.notes.remove(removed);
-                self.notes_picked = self
-                    .notes_picked
+                self.notes_list.picked = self
+                    .notes_list
+                    .picked
                     .iter()
                     .filter_map(|&i| match i.cmp(&removed) {
                         std::cmp::Ordering::Less => Some(i),
@@ -197,14 +202,14 @@ impl App {
                         std::cmp::Ordering::Greater => Some(i - 1),
                     })
                     .collect();
-                self.notes_sel = self.notes_sel.min(self.notes.len().saturating_sub(1));
+                self.notes_list.sel = self.notes_list.sel.min(self.notes.len().saturating_sub(1));
                 if let Err(e) = notes::save(&self.root, &self.notes) {
                     self.msg = format!("could not save notes: {e}");
                 }
             }
             KeyCode::Enter if n > 0 => {
-                let note = self.notes[self.notes_sel].clone();
-                self.notes_open = false;
+                let note = self.notes[self.notes_list.sel].clone();
+                self.notes_list.open = false;
                 self.jump_to_note(&note);
             }
             KeyCode::Char('a') if n > 0 => self.ask_fix(),
@@ -249,9 +254,9 @@ impl App {
             self.msg = "AI is working — Ctrl-C cancels".into();
             return;
         }
-        let mut idx: Vec<usize> = self.notes_picked.iter().copied().collect();
+        let mut idx: Vec<usize> = self.notes_list.picked.iter().copied().collect();
         if idx.is_empty() {
-            idx.push(self.notes_sel);
+            idx.push(self.notes_list.sel);
         }
         idx.sort_unstable();
         let allow = self.chat.cfg.as_ref().is_some_and(|c| c.read_secrets);
@@ -268,8 +273,8 @@ impl App {
             return;
         }
         let shown = format!("fix {} review note(s)", sent.len());
-        self.notes_open = false;
-        self.notes_picked.clear();
+        self.notes_list.open = false;
+        self.notes_list.picked.clear();
         self.fixing = Some(sent.clone());
         self.chat_request(shown, propose::prompt(&sent), 12, false);
         if !self.chat.busy {
@@ -284,10 +289,10 @@ impl App {
     pub(super) fn finish_fix(&mut self, ok: bool) {
         let sent = self.fixing.take();
         let text = std::mem::take(&mut self.run_text);
-        if std::mem::take(&mut self.drafting) {
+        if std::mem::take(&mut self.commit_box.drafting) {
             match (ok, commit_draft(&text)) {
-                (true, Some(draft)) if self.committing => {
-                    self.commit_input = draft;
+                (true, Some(draft)) if self.commit_box.open => {
+                    self.commit_box.input = draft;
                     self.msg = "AI draft ready — edit it, then Ctrl+S commits".into();
                 }
                 (true, None) => self.msg = "AI gave no message — see the AI panel (A)".into(),

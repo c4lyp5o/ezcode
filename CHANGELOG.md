@@ -12,6 +12,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Tool outputs escape `<tool_result>` tags, and secret redaction covers merge commits, multi-commit `git log` / `git show` patches, AI review notes and on-screen IDE context.
 
 ### Added
+- Copy-and-paste install commands for Linux and macOS in the README that put `ezcode` in `~/.local/bin` without `sudo`. Releases now also include version-free file names (such as `ezcode-x86_64-unknown-linux-gnu.tar.gz`), so `releases/latest/download/...` always gets the newest version.
 - `Y` stages or unstages the whole file in Diff view, and `X` (pressed twice) discards all changes in the file.
 - `}` and `{` jump to the next and previous unreviewed file in Diff view.
 - AI `git_diff` includes untracked files in the all-changes and unstaged views (while still hiding gitignored and secret-looking files), so `R` (`/review`) reviews brand-new files created by an agent automatically.
@@ -23,9 +24,13 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Unsaved-buffer protection when switching files or quitting (`x` twice in Files view discards unsaved edits), plus `Ctrl+Z` / `Ctrl+Y` undo/redo in Files view and word-level undo grouping in the editor.
 
 ### Changed
+- Every action that cannot be undone asks the same way: `press <key> again to … — cannot be undone`. Any other key cancels. This now covers `M` clearing notes and `x` discarding unsaved edits in Files view, and the help screen lists both.
 - Auto-refresh skips highlighting when the git diff fingerprint and untracked file metadata are unchanged, reuses per-file highlights across unchanged files on reload, gates idle `git ls-files` scans on `.git/index` changes, avoids per-file string allocations during `/` filtering, skips idle screen-buffer clones after mouse drag-copy, and re-highlights open files incrementally from the edited line.
 
 ### Fixed
+- Staging or discarding single lines (`V`) next to a line with no final newline no longer joins two lines in the index or the file.
+- Discarding a hunk in the all-changes view right after staging it with `y` works, instead of reporting that the hunk has both staged and unstaged changes.
+- An unusual hunk header can no longer crash the diff parser.
 - Fenced code blocks in the AI panel preserve leading indentation and internal column alignment instead of collapsing spaces.
 - Long notes lists, tall AI edit popups and multi-line commit messages scroll cleanly on short terminals without clipping action hints.
 - Wide Unicode (CJK and emoji) aligns and copies cleanly across the editor cursor, file list, chat wrap and mouse drag selection.
