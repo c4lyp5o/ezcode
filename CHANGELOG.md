@@ -5,6 +5,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ## [Unreleased]
 
 ### Added
+- AI answers stream into the panel as the model writes them. Servers that do not stream still work.
 - Commit from ezcode: `C` opens a commit box for what you staged; `Tab` has the AI draft the message from the staged diff; `Ctrl+S` commits with your git hooks.
 - ezcode asks before running a formatter that comes from the repository (a command in its `.ezcode`, or a program in its `node_modules/.bin`). `y` trusts the repository until its `.ezcode` changes; `n` skips formatting for the session. Trust is saved in `trusted-repos` next to the global config.
 - Reviewed marks are saved to `.git/ezcode-viewed` and restored on the next launch.

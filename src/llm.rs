@@ -20,7 +20,9 @@ pub fn setup_help() -> String {
 }
 
 pub enum Ev {
-    /// intermediate or final assistant text
+    /// a piece of assistant text as it streams in
+    Delta(String),
+    /// the whole assistant text of one reply (replaces the streamed pieces)
     Text(String),
     /// a tool call being executed (short label)
     Tool(String),
@@ -59,7 +61,7 @@ pub fn spawn(
                 let _ = tx.send(Ev::Err("cancelled".into()));
                 return;
             }
-            let body = json!({"model": cfg.model, "messages": msgs, "tools": tools::specs()});
+            let body = json!({"model": cfg.model, "messages": msgs, "tools": tools::specs(), "stream": true});
             let mut req = agent.post(&url).header("Content-Type", "application/json");
             if !cfg.api_key.is_empty() {
                 req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
@@ -71,23 +73,13 @@ pub fn spawn(
                     return;
                 }
             };
-            let status = resp.status().as_u16();
-            let v: Value = match resp.body_mut().read_json() {
-                Ok(v) => v,
+            let msg = match read_reply(&mut resp, &tx, &cancel) {
+                Ok(m) => m,
                 Err(e) => {
-                    let _ = tx.send(Ev::Err(format!("bad response (HTTP {status}): {e}")));
+                    let _ = tx.send(Ev::Err(e));
                     return;
                 }
             };
-            if status >= 400 {
-                let m = v["error"]["message"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| v.to_string());
-                let _ = tx.send(Ev::Err(format!("HTTP {status}: {m}")));
-                return;
-            }
-            let msg = v["choices"][0]["message"].clone();
             if msg.is_null() {
                 let _ = tx.send(Ev::Err("empty response from model".into()));
                 return;
@@ -123,4 +115,123 @@ pub fn spawn(
             }
         }
     });
+}
+
+/// Read one model reply. Streams `text/event-stream` answers piece by piece (sending
+/// `Ev::Delta`), and falls back to a plain JSON body for servers that do not stream.
+/// Returns the assistant message with any tool calls put back together.
+fn read_reply(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    let status = resp.status().as_u16();
+    let streaming = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream"));
+    if status >= 400 || !streaming {
+        let v: Value = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("bad response (HTTP {status}): {e}"))?;
+        if status >= 400 {
+            let m = v["error"]["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string());
+            return Err(format!("HTTP {status}: {m}"));
+        }
+        return Ok(v["choices"][0]["message"].clone());
+    }
+    let mut content = String::new();
+    let mut calls: Vec<Value> = vec![];
+    let reader = std::io::BufReader::new(resp.body_mut().as_reader());
+    for line in std::io::BufRead::lines(reader) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let line = line.map_err(|e| format!("stream broke off: {e}"))?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(m) = v["error"]["message"].as_str() {
+            return Err(format!("stream error: {m}"));
+        }
+        merge_delta(&v["choices"][0]["delta"], &mut content, &mut calls, tx);
+    }
+    let mut msg = json!({"role": "assistant", "content": content});
+    if !calls.is_empty() {
+        msg["tool_calls"] = Value::Array(calls);
+    }
+    Ok(msg)
+}
+
+/// Add one streamed delta: text goes to `content` (and the UI), tool-call pieces are
+/// joined by their `index`.
+fn merge_delta(d: &Value, content: &mut String, calls: &mut Vec<Value>, tx: &Sender<Ev>) {
+    if let Some(c) = d["content"].as_str().filter(|c| !c.is_empty()) {
+        content.push_str(c);
+        let _ = tx.send(Ev::Delta(c.to_string()));
+    }
+    for tc in d["tool_calls"].as_array().into_iter().flatten() {
+        let i = tc["index"].as_u64().map_or(calls.len(), |i| i as usize);
+        while calls.len() <= i {
+            calls.push(
+                json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}}),
+            );
+        }
+        let call = &mut calls[i];
+        if let Some(id) = tc["id"].as_str() {
+            call["id"] = json!(id);
+        }
+        for key in ["name", "arguments"] {
+            if let Some(piece) = tc["function"][key].as_str() {
+                let joined = format!("{}{piece}", call["function"][key].as_str().unwrap_or(""));
+                call["function"][key] = json!(joined);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_streamed_text_and_tool_call_pieces() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut content, mut calls) = (String::new(), vec![]);
+        for d in [
+            json!({"content": "Let me "}),
+            json!({"content": "look."}),
+            json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_", "arguments": "{\"pa"}}]}),
+            json!({"tool_calls": [{"index": 0, "function": {"name": "file", "arguments": "th\":\"a.rs\"}"}}]}),
+            json!({"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "git_log", "arguments": "{}"}}]}),
+            json!({"role": "assistant"}),
+        ] {
+            merge_delta(&d, &mut content, &mut calls, &tx);
+        }
+        assert_eq!(content, "Let me look.");
+        let pieces: Vec<String> = rx
+            .try_iter()
+            .map(|e| match e {
+                Ev::Delta(s) => s,
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(pieces, vec!["Let me ", "look."]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "c1");
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"path\":\"a.rs\"}");
+        assert_eq!(calls[1]["function"]["name"], "git_log");
+    }
 }

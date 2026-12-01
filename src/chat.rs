@@ -21,6 +21,8 @@ pub struct Chat {
     /// conversation sent to the model (system + turns + tool traffic)
     pub msgs: Vec<Value>,
     pub busy: bool,
+    /// the last item is an assistant message still streaming in
+    pub live: bool,
     pub rx: Option<Receiver<Ev>>,
     pub cancel: Arc<AtomicBool>,
     /// lines scrolled up from the bottom
@@ -41,6 +43,7 @@ impl Chat {
             items: vec![],
             msgs: vec![],
             busy: false,
+            live: false,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             scroll: 0,

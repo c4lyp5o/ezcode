@@ -1461,45 +1461,142 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    /// Serve one canned `/chat/completions` reply on localhost; returns the base URL.
+    /// Serve one canned JSON `/chat/completions` reply on localhost; returns the base URL.
     fn fake_llm(content: &str) -> String {
+        let body = serde_json::json!({"choices": [{"message": {"role": "assistant", "content": content}}]})
+            .to_string();
+        fake_llm_seq(vec![("application/json", body)])
+    }
+
+    /// Serve these replies to successive requests: (content type, body).
+    fn fake_llm_seq(replies: Vec<(&'static str, String)>) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let body = serde_json::json!({"choices": [{"message": {"role": "assistant", "content": content}}]})
-            .to_string();
         std::thread::spawn(move || {
-            let (mut c, _) = listener.accept().unwrap();
-            let mut req = vec![];
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = c.read(&mut buf).unwrap();
-                req.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&req);
-                if let Some(end) = text.find("\r\n\r\n") {
-                    let len = text[..end]
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if req.len() >= end + 4 + len {
+            for (ctype, body) in replies {
+                let (mut c, _) = listener.accept().unwrap();
+                let mut req = vec![];
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = c.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if req.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                    if n == 0 {
                         break;
                     }
                 }
-                if n == 0 {
-                    break;
-                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                c.write_all(resp.as_bytes()).unwrap();
             }
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            c.write_all(resp.as_bytes()).unwrap();
         });
         url
+    }
+
+    /// A `text/event-stream` body made of these deltas.
+    fn sse(deltas: &[serde_json::Value]) -> (&'static str, String) {
+        let mut b: String = deltas
+            .iter()
+            .map(|d| {
+                format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"choices": [{"delta": d}]})
+                )
+            })
+            .collect();
+        b.push_str("data: [DONE]\n\n");
+        ("text/event-stream", b)
+    }
+
+    #[test]
+    fn streamed_text_grows_live_and_tool_calls_run() {
+        use serde_json::json;
+        let d = std::env::temp_dir().join(format!("ezcode-st-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.txt"), "ONE\n").unwrap();
+        let mut app = App::new(d.clone());
+
+        // pieces grow one message; the full text replaces it without a duplicate
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.chat.rx = Some(rx);
+        app.chat.busy = true;
+        tx.send(crate::llm::Ev::Delta("Hel".into())).unwrap();
+        tx.send(crate::llm::Ev::Delta("lo".into())).unwrap();
+        app.chat_poll();
+        assert!(matches!(app.chat.items.last(), Some(Item::Assistant(t)) if t == "Hello"));
+        tx.send(crate::llm::Ev::Text("Hello".into())).unwrap();
+        tx.send(crate::llm::Ev::Done(vec![])).unwrap();
+        app.chat_poll();
+        let n = app
+            .chat
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Assistant(_)))
+            .count();
+        assert_eq!(n, 1);
+        app.chat.items.clear();
+
+        // a real streamed loop: a tool call in pieces, then a streamed answer with a note
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: fake_llm_seq(vec![
+                sse(&[
+                    json!({"role": "assistant", "content": ""}),
+                    json!({"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "list_", "arguments": ""}}]}),
+                    json!({"tool_calls": [{"index": 0, "function": {"name": "files", "arguments": "{}"}}]}),
+                ]),
+                sse(&[
+                    json!({"content": "One finding.\n@@@ NOTE a.txt:1 "}),
+                    json!({"content": "shouting\n"}),
+                ]),
+            ]),
+            api_key: String::new(),
+            model: "test".into(),
+        });
+        app.key(ratatui::crossterm::event::KeyCode::Char('R').into());
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            app.chat
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Tool(t) if t.starts_with("list files")))
+        );
+        let answers: Vec<&String> = app
+            .chat
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Assistant(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, vec!["One finding.\n@@@ NOTE a.txt:1 shouting\n"]);
+        assert_eq!(app.notes.len(), 1);
+        assert_eq!(app.notes[0].text, "shouting");
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

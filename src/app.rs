@@ -1920,20 +1920,36 @@ then a blank line and a short body only if it helps explain why. Follow the styl
         let evs: Vec<Ev> = rx.try_iter().collect();
         for ev in evs {
             match ev {
+                Ev::Delta(piece) => match self.chat.items.last_mut() {
+                    Some(Item::Assistant(t)) if self.chat.live => t.push_str(&piece),
+                    _ => {
+                        self.chat.items.push(Item::Assistant(piece));
+                        self.chat.live = true;
+                    }
+                },
                 Ev::Text(t) => {
                     self.run_text.push_str(&t);
                     self.run_text.push('\n');
                     self.chat.refs = chat::extract_refs(&t, &self.all);
-                    self.chat.items.push(Item::Assistant(t));
+                    match self.chat.items.last_mut() {
+                        Some(Item::Assistant(last)) if self.chat.live => *last = t,
+                        _ => self.chat.items.push(Item::Assistant(t)),
+                    }
+                    self.chat.live = false;
                 }
-                Ev::Tool(l) => self.chat.items.push(Item::Tool(l)),
+                Ev::Tool(l) => {
+                    self.chat.live = false;
+                    self.chat.items.push(Item::Tool(l));
+                }
                 Ev::Done(m) => {
                     self.chat.msgs = m;
+                    self.chat.live = false;
                     self.chat.busy = false;
                     self.chat.rx = None;
                     self.finish_fix(true);
                 }
                 Ev::Err(e) => {
+                    self.chat.live = false;
                     self.chat.items.push(Item::Error(e));
                     self.chat.busy = false;
                     self.chat.rx = None;

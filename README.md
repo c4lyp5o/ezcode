@@ -247,7 +247,8 @@ the global file or an environment variable.
 ### How it works
 
 Each message goes to `base_url` + `/chat/completions`, with a short note about what you
-are looking at. The AI can read files, search and read git history, only inside the
+are looking at. The answer appears in the panel as the model writes it. Servers that do
+not stream still work: the answer then appears when it is done. The AI can read files, search and read git history, only inside the
 repository. It cannot write files. It proposes edits as text, and ezcode writes one only
 when you press `y`.
 
