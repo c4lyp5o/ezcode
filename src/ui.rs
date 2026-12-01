@@ -52,7 +52,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_notes(f, app, p);
     }
     if app.help {
-        draw_help(f, p);
+        draw_help(f, &mut app.help_scroll, p);
     }
 }
 
@@ -928,54 +928,155 @@ fn draw_proposal(f: &mut Frame, app: &App, p: &Palette) {
     popup(f, title, lines, p);
 }
 
-fn draw_help(f: &mut Frame, p: &Palette) {
-    let text = "\
- Navigation
-   j/k ↑/↓      scroll (or move in list when list focused)
-   Ctrl-d/u     half page      Space/PgDn/PgUp   page
-   g / G        top / bottom   h/l  horizontal scroll
-   n / p        next / previous hunk (diff) or change (file)
-   ] / [        next / previous file  (also J / K)
-   S            search this file; then n / N next / previous match, Esc clears
-   Tab          focus list <-> content
- Diff
-   b / B        cycle base: all vs HEAD, staged, unstaged, last commit, branch
-   c            compare to a branch, tag or A..B range (Tab completes)
-   s            unified <-> side-by-side
-   v            mark file reviewed (resets if the file changes again)
-   y / u        stage / unstage the hunk at the top of the view
-   V            line mode: Space picks lines, then y / u / x act on just those
-   x            discard that hunk (press twice; cannot be undone)
-   m / M        note on the line at the top / copy all notes for your agent
-   L            notes list: pick notes, a asks the AI for edits you accept with y
-   C            commit what you staged (Tab: AI draft · Ctrl+S: commit)
-   U            undo the last AI edit you applied (if the file has not changed since)
-                (R review adds AI notes; edits proposed in chat also ask y / n)
-   Enter        open file at cursor line   i  open & edit at cursor line
- Editing & Formatting (Prettier, Biome, rustfmt, gofmt, ruff, custom)
-   i            enter Edit mode (Esc leaves Edit mode)
-   Ctrl-S       save file (preserves CRLF/LF; runs formatter if format_on_save=true)
-   Ctrl-F / F   format buffer (auto-detects biome/prettier/rustfmt or config)
-   Ctrl-Z / Y   undo / redo      click in editor to place cursor
- AI & Appearance
-   a / A        ask AI (chat panel) / toggle panel   e explain   R review
-   1-9          jump to path:line refs in the AI's answer
-   /review /explain /summary /clear   chat commands; Esc leaves input, Ctrl-C cancels
-   t            toggle dark / light theme
-   f            switch Diff <-> Files    /  filter list    r refresh    q/Q quit
+/// Help sections: a title, then (keys, what they do). One key per row keeps it scannable.
+const HELP: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Move around",
+        &[
+            ("j k  ↑ ↓", "scroll, or move in the list"),
+            ("Ctrl-d  Ctrl-u", "half a page down / up"),
+            ("Space  PgDn  PgUp", "a page down / up"),
+            ("g  G", "top / bottom"),
+            ("h  l", "scroll sideways"),
+            ("n  p", "next / previous hunk or change"),
+            ("]  [  J  K", "next / previous file"),
+            ("Tab", "switch focus: list ↔ content"),
+            ("f", "switch Diff ↔ Files"),
+            ("/", "filter the file list"),
+            ("S", "search this file (n / N, Esc clears)"),
+        ],
+    ),
+    (
+        "Review the diff",
+        &[
+            ("b  B", "change base: all, staged, unstaged, …"),
+            ("c", "compare to a branch, tag or A..B"),
+            ("s", "unified ↔ side-by-side"),
+            ("v", "mark the file reviewed"),
+            ("y  u", "stage / unstage the hunk at the top"),
+            ("V", "line mode: Space picks, y / u / x act"),
+            ("x", "discard the hunk (press twice, no undo)"),
+            ("Enter", "open the file at this line"),
+        ],
+    ),
+    (
+        "Notes and commit",
+        &[
+            ("m", "note on the line at the top"),
+            ("M", "copy all notes for your agent"),
+            ("L", "notes list: Space picks, a asks for edits"),
+            ("C", "commit staged (Tab AI draft, Ctrl-S)"),
+        ],
+    ),
+    (
+        "AI",
+        &[
+            ("a", "ask the AI in the chat panel"),
+            ("A", "show / hide the AI panel"),
+            ("e", "explain the current diff"),
+            ("R", "review: findings become notes"),
+            ("y  n  Esc", "apply / skip / stop an AI edit"),
+            ("U", "undo the last AI edit you applied"),
+            ("1-9", "jump to a path:line in the answer"),
+            ("Esc  Ctrl-C", "leave the input / cancel a run"),
+            ("/review  /explain", "chat commands, plus /summary /clear"),
+        ],
+    ),
+    (
+        "Edit files",
+        &[
+            ("i", "edit at the current line"),
+            ("Ctrl-S", "save (runs the formatter if set)"),
+            ("Ctrl-F  F", "format with the repo's formatter"),
+            ("Ctrl-Z  Ctrl-Y", "undo / redo"),
+            ("Esc", "leave Edit mode"),
+        ],
+    ),
+    (
+        "App",
+        &[
+            ("t", "dark ↔ light theme"),
+            ("r", "refresh"),
+            ("?", "this help"),
+            ("q  Q", "quit"),
+        ],
+    ),
+];
 
- press any key";
+const HELP_KEYS: usize = 19;
+
+fn help_lines(sections: &[(&str, &[(&str, &str)])], p: &Palette) -> Vec<Line<'static>> {
+    let mut out = vec![];
+    for (i, (title, rows)) in sections.iter().enumerate() {
+        if i > 0 {
+            out.push(Line::raw(""));
+        }
+        out.push(Line::styled(
+            format!(" {title}"),
+            Style::new().fg(p.accent).bold(),
+        ));
+        for (keys, what) in rows.iter() {
+            out.push(Line::from(vec![
+                Span::styled(format!("   {keys:<HELP_KEYS$}"), Style::new().fg(p.ink)),
+                Span::styled(what.to_string(), Style::new().fg(p.dim)),
+            ]));
+        }
+    }
+    out
+}
+
+fn draw_help(f: &mut Frame, scroll: &mut u16, p: &Palette) {
     let area = f.area();
-    let lines = text.lines().count() as u16 + 2;
-    let (w, h) = (84.min(area.width), lines.min(area.height));
+    // two columns when they fit side by side, else one that scrolls with j / k
+    let split = 3;
+    let (left, right) = (help_lines(&HELP[..split], p), help_lines(&HELP[split..], p));
+    let col = 3 + HELP_KEYS as u16 + 44;
+    let two = area.width >= col * 2 + 4;
+    let body_h = if two {
+        left.len().max(right.len())
+    } else {
+        left.len() + 1 + right.len()
+    } as u16;
+    let w = if two { col * 2 + 2 } else { col + 2 }.min(area.width);
+    // border, a blank line above and below the body, then the hint
+    let h = (body_h + 5).min(area.height);
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, r);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .title(Line::styled(" ezcode help ", Style::new().fg(p.ink).bold()))
+        .title(Line::styled(" ezcode keys ", Style::new().fg(p.ink).bold()))
         .border_style(Style::new().fg(p.accent))
         .style(Style::new().bg(p.raised).fg(p.dim));
-    f.render_widget(Paragraph::new(text).block(block), r);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let [_, body, _, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let max = body_h.saturating_sub(body.height);
+    *scroll = (*scroll).min(max);
+    let more = if max > 0 {
+        "j / k scroll · any other key closes"
+    } else {
+        "press any key to close"
+    };
+    f.render_widget(
+        Paragraph::new(Line::styled(format!(" {more}"), Style::new().fg(p.mute))),
+        hint,
+    );
+    if two {
+        let [a, b] = Layout::horizontal([Constraint::Length(col), Constraint::Min(1)]).areas(body);
+        f.render_widget(Paragraph::new(left).scroll((*scroll, 0)), a);
+        f.render_widget(Paragraph::new(right).scroll((*scroll, 0)), b);
+    } else {
+        let mut all = left;
+        all.push(Line::raw(""));
+        all.extend(right);
+        f.render_widget(Paragraph::new(all).scroll((*scroll, 0)), body);
+    }
 }
 
 fn md_line(l: &str, in_code: bool, p: &Palette) -> Line<'static> {

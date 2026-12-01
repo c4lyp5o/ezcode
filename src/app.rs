@@ -92,6 +92,7 @@ pub struct App {
     pub open: Option<OpenFile>,
     pub msg: String,
     pub help: bool,
+    pub help_scroll: u16,
     pub view_h: usize,
     pub view_w: usize,
     pub quit: bool,
@@ -185,6 +186,7 @@ impl App {
             open: None,
             msg: String::new(),
             help: false,
+            help_scroll: 0,
             view_h: 20,
             view_w: 80,
             quit: false,
@@ -913,7 +915,16 @@ impl App {
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.help {
-            self.help = false;
+            // j / k scroll a help window taller than the screen; any other key closes it
+            match k.code {
+                KeyCode::Char('j') | KeyCode::Down => self.help_scroll += 1,
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.help_scroll = self.help_scroll.saturating_sub(1)
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => self.help_scroll += 10,
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                _ => self.help = false,
+            }
             return;
         }
         if self.trust_ask.is_some() {
@@ -1004,7 +1015,10 @@ impl App {
                 self.filter.clear();
                 self.select(0);
             }
-            KeyCode::Char('?') => self.help = true,
+            KeyCode::Char('?') => {
+                self.help = true;
+                self.help_scroll = 0;
+            }
             KeyCode::Char('a') => {
                 self.chat.open = true;
                 self.chat.typing = true;

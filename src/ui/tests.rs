@@ -1423,3 +1423,45 @@ fn version_matches_version_md() {
     let expected = format!("Current: v{}", env!("CARGO_PKG_VERSION"));
     assert!(text.contains(&expected), "VERSION.md missing `{expected}`");
 }
+
+#[test]
+fn help_is_spaced_and_scrolls_when_short() {
+    use ratatui::crossterm::event::KeyCode;
+    let d = std::env::temp_dir().join(format!("ezcode-help-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let mut app = App::new(d.clone());
+    app.key(KeyCode::Char('?').into());
+
+    // wide: two columns, everything fits, a blank line between sections
+    let mut t = Terminal::new(TestBackend::new(160, 50)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    let row = |needle: &str| s.lines().position(|l| l.contains(needle)).unwrap();
+    assert_eq!(row("Move around"), row("AI"), "two columns: {s}");
+    assert!(s.contains("press any key to close"), "{s}");
+    let gap = s.lines().nth(row("Review the diff") - 1).unwrap();
+    assert!(
+        !gap.contains("filter") && !gap.contains("search"),
+        "blank line: {s}"
+    );
+
+    // short: one column with a scroll hint; j scrolls, another key closes
+    let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert!(
+        s.contains("j / k scroll") && s.contains("Move around"),
+        "{s}"
+    );
+    for _ in 0..200 {
+        app.key(KeyCode::Char('j').into());
+    }
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert!(s.contains("quit") && !s.contains("Move around"), "{s}");
+    assert!(app.help);
+    app.key(KeyCode::Char('x').into());
+    assert!(!app.help);
+    std::fs::remove_dir_all(&d).ok();
+}
