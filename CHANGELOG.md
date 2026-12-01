@@ -12,6 +12,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Tool outputs escape `<tool_result>` tags, and secret redaction covers merge commits, multi-commit `git log` / `git show` patches, AI review notes and on-screen IDE context.
 
 ### Added
+- Copy-and-paste install commands for Linux and macOS in the README that put `ezcode` in `~/.local/bin` without `sudo`. Releases now also include version-free file names (such as `ezcode-x86_64-unknown-linux-gnu.tar.gz`), so `releases/latest/download/...` always gets the newest version.
 - `Y` stages or unstages the whole file in Diff view, and `X` (pressed twice) discards all changes in the file.
 - `}` and `{` jump to the next and previous unreviewed file in Diff view.
 - AI `git_diff` includes untracked files in the all-changes and unstaged views (while still hiding gitignored and secret-looking files), so `R` (`/review`) reviews brand-new files created by an agent automatically.
