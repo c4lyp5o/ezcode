@@ -97,7 +97,7 @@ impl FileDiff {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Base {
     /// working tree vs HEAD (staged + unstaged + untracked): what an agent changed
     Worktree,
@@ -106,6 +106,8 @@ pub enum Base {
     LastCommit,
     /// working tree vs merge-base with main/master
     Branch,
+    /// any `git diff` range, such as `main...HEAD` or `a..b` (read-only)
+    Compare(String),
 }
 
 impl Base {
@@ -117,17 +119,18 @@ impl Base {
         Base::Branch,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Base::Worktree => "all changes vs HEAD",
-            Base::Staged => "staged",
-            Base::Unstaged => "unstaged",
-            Base::LastCommit => "last commit",
-            Base::Branch => "branch vs main",
+            Base::Worktree => "all changes vs HEAD".into(),
+            Base::Staged => "staged".into(),
+            Base::Unstaged => "unstaged".into(),
+            Base::LastCommit => "last commit".into(),
+            Base::Branch => "branch vs main".into(),
+            Base::Compare(spec) => format!("compare {spec}"),
         }
     }
 
-    fn has_untracked(self) -> bool {
+    fn has_untracked(&self) -> bool {
         matches!(self, Base::Worktree | Base::Unstaged | Base::Branch)
     }
 }
@@ -209,7 +212,7 @@ fn merge_base(root: &Path) -> Option<String> {
 }
 
 /// Raw diff text for the given base (empty when nothing to show).
-pub fn raw_diff(root: &Path, base: Base) -> String {
+pub fn raw_diff(root: &Path, base: &Base) -> String {
     let head = has_rev(root, "HEAD");
     let common = ["diff", "--no-color", "--no-ext-diff", "-M", "-U4"];
     let mut args: Vec<&str> = common.to_vec();
@@ -239,6 +242,7 @@ pub fn raw_diff(root: &Path, base: Base) -> String {
             owned = merge_base(root).unwrap_or_else(|| "HEAD".into());
             args.push(&owned);
         }
+        Base::Compare(spec) => args.push(spec),
     }
     git(root, &args).unwrap_or_default()
 }
@@ -303,6 +307,52 @@ pub fn apply(root: &Path, patch: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Turn user input into a diff range. One ref `R` becomes `R...HEAD` (what a pull
+/// request shows); `A..B` and `A...B` are kept. Every ref must exist.
+pub fn compare_spec(root: &Path, input: &str) -> Result<String, String> {
+    let input = input.trim();
+    let (sides, spec) = if let Some((a, b)) = input.split_once("...") {
+        (vec![a, b], input.to_string())
+    } else if let Some((a, b)) = input.split_once("..") {
+        (vec![a, b], input.to_string())
+    } else {
+        (vec![input], format!("{input}...HEAD"))
+    };
+    if sides.iter().all(|s| s.is_empty()) {
+        return Err("type a branch, tag or commit".into());
+    }
+    for side in sides.iter().filter(|s| !s.is_empty()) {
+        if side.starts_with('-') || side.chars().any(char::is_whitespace) {
+            return Err(format!("invalid ref: {side}"));
+        }
+        if !has_rev(root, &format!("{side}^{{commit}}")) {
+            return Err(format!("unknown ref: {side}"));
+        }
+    }
+    Ok(spec)
+}
+
+/// Local branches, remote branches and tags, for completion.
+pub fn refs(root: &Path) -> Vec<String> {
+    git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )
+    .map(|s| {
+        s.lines()
+            .filter(|l| !l.ends_with("/HEAD"))
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 pub fn untracked(root: &Path) -> Vec<String> {
     git(root, &["ls-files", "--others", "--exclude-standard"])
         .map(|s| s.lines().map(String::from).collect())
@@ -323,7 +373,7 @@ pub fn all_files(root: &Path) -> Vec<String> {
 }
 
 /// Returns (files, fingerprint). The fingerprint changes whenever visible content changes.
-pub fn load(root: &Path, base: Base) -> (Vec<FileDiff>, u64) {
+pub fn load(root: &Path, base: &Base) -> (Vec<FileDiff>, u64) {
     let raw = raw_diff(root, base);
     let mut fp = DefaultHasher::new();
     raw.hash(&mut fp);

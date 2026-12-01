@@ -125,7 +125,22 @@ fn key_hints<'a>(pairs: &[(&'a str, &'a str)], p: &Palette) -> Line<'a> {
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let p = app.palette();
-    let line = if app.filtering {
+    let line = if app.comparing {
+        let (hint, color) = if app.msg.is_empty() {
+            (
+                "   branch, tag or A..B · Tab completes · Enter · Esc".to_string(),
+                p.dim,
+            )
+        } else {
+            (format!("   {}", app.msg), p.warn)
+        };
+        Line::from(vec![
+            Span::styled(" compare ", Style::new().fg(p.accent).bold()),
+            Span::styled(app.compare_input.clone(), Style::new().fg(p.ink)),
+            Span::styled("█", Style::new().fg(p.accent)),
+            Span::styled(hint, Style::new().fg(color)),
+        ])
+    } else if app.filtering {
         Line::from(vec![
             Span::styled(" /", Style::new().fg(p.accent).bold()),
             Span::styled(app.filter.clone(), Style::new().fg(p.ink)),
@@ -159,6 +174,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("y/u/x", "stage/unstage/discard"),
                     ("s", "split"),
                     ("b", "base"),
+                    ("c", "compare"),
                     ("Enter", "open"),
                     ("i", "edit"),
                     ("a", "AI"),
@@ -626,6 +642,7 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    Tab          focus list <-> content
  Diff
    b / B        cycle base: all vs HEAD, staged, unstaged, last commit, branch
+   c            compare to a branch, tag or A..B range (Tab completes)
    s            unified <-> side-by-side
    v            mark file reviewed (resets if the file changes again)
    y / u        stage / unstage the hunk at the top of the view
@@ -645,7 +662,8 @@ fn draw_help(f: &mut Frame, p: &Palette) {
 
  press any key";
     let area = f.area();
-    let (w, h) = (84.min(area.width), 29.min(area.height));
+    let lines = text.lines().count() as u16 + 2;
+    let (w, h) = (84.min(area.width), lines.min(area.height));
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, r);
     let block = Block::bordered()
@@ -1076,6 +1094,68 @@ mod tests {
         }
         assert_eq!(git_out(&d, &["show", ":crlf.txt"]), "a\r\nB\r\n");
         assert_eq!(git_out(&d, &["show", ":new.txt"]), "hi\n");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn compares_against_a_branch_with_completion() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-cmp-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        sh(&d, &["branch", "baseline"]);
+        std::fs::write(d.join("a.txt"), "two\n").unwrap();
+        sh(&d, &["commit", "-qam", "change"]);
+
+        let mut app = App::new(d.clone());
+        assert!(app.files.is_empty(), "clean tree has no worktree diff");
+        let typed = |app: &mut App, s: &str| {
+            for c in s.chars() {
+                app.key(KeyCode::Char(c).into());
+            }
+        };
+
+        app.key(KeyCode::Char('c').into());
+        typed(&mut app, "nope");
+        app.key(KeyCode::Enter.into());
+        assert!(app.comparing, "bad ref keeps the prompt open");
+        assert!(app.msg.contains("unknown ref"), "{}", app.msg);
+        for _ in 0..4 {
+            app.key(KeyCode::Backspace.into());
+        }
+        typed(&mut app, "-x");
+        app.key(KeyCode::Enter.into());
+        assert!(app.msg.contains("invalid ref"), "{}", app.msg);
+        app.key(KeyCode::Backspace.into());
+        app.key(KeyCode::Backspace.into());
+
+        typed(&mut app, "base");
+        app.key(KeyCode::Tab.into());
+        assert_eq!(app.compare_input, "baseline");
+        app.key(KeyCode::Enter.into());
+        assert!(!app.comparing);
+        assert_eq!(
+            app.base(),
+            crate::git::Base::Compare("baseline...HEAD".into())
+        );
+        let f = app.cur_diff().expect("a.txt differs from baseline");
+        assert_eq!((f.path.as_str(), f.adds, f.dels), ("a.txt", 1, 1));
+
+        app.key(KeyCode::Char('y').into());
+        assert!(
+            app.msg.contains("press b"),
+            "compare is read-only: {}",
+            app.msg
+        );
+        let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(screen(&t).contains("compare baseline...HEAD"));
+
+        app.key(KeyCode::Char('b').into());
+        assert_eq!(app.compare, None);
         std::fs::remove_dir_all(&d).ok();
     }
 

@@ -112,7 +112,7 @@ pub fn spawn(
                     .and_then(|a| serde_json::from_str(a).ok())
                     .unwrap_or_else(|| json!({}));
                 let _ = tx.send(Ev::Tool(tools::label(&name, &args)));
-                let out = tools::run(&root, &name, &args, base);
+                let out = tools::run(&root, &name, &args, &base);
                 msgs.push(json!({"role": "tool", "tool_call_id": c["id"], "content": out}));
             }
             if step == MAX_STEPS - 1 {

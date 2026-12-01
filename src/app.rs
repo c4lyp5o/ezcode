@@ -90,6 +90,11 @@ pub struct App {
     last_check: Instant,
     /// (path, hunk header) waiting for a second `x` to confirm discard
     confirm: Option<(String, String)>,
+    /// active compare range (overrides `base_idx` while set)
+    pub compare: Option<String>,
+    pub comparing: bool,
+    pub compare_input: String,
+    refs: Vec<String>,
 }
 
 impl App {
@@ -132,6 +137,10 @@ impl App {
             chat: Chat::new(ai_cfg),
             last_check: Instant::now(),
             confirm: None,
+            compare: None,
+            comparing: false,
+            compare_input: String::new(),
+            refs: vec![],
         };
         a.reload(true);
         a
@@ -155,7 +164,10 @@ impl App {
     }
 
     pub fn base(&self) -> Base {
-        Base::ALL[self.base_idx]
+        match &self.compare {
+            Some(spec) => Base::Compare(spec.clone()),
+            None => Base::ALL[self.base_idx].clone(),
+        }
     }
 
     fn matches(&self, p: &str) -> bool {
@@ -195,7 +207,7 @@ impl App {
 
     /// Re-run git and rebuild state. Without `force`, only when something changed.
     pub fn reload(&mut self, force: bool) {
-        let (mut files, fp) = git::load(&self.root, self.base());
+        let (mut files, fp) = git::load(&self.root, &self.base());
         let all = git::all_files(&self.root);
         if !force && fp == self.fp && all == self.all {
             return;
@@ -468,6 +480,7 @@ impl App {
 
     fn set_base(&mut self, i: usize) {
         self.base_idx = i % Base::ALL.len();
+        self.compare = None;
         self.sel_diff = 0;
         self.reload(true);
         self.select(0);
@@ -798,7 +811,7 @@ impl App {
         if act == HunkAct::Discard && !self.confirmed(&path, &header, "this hunk") {
             return;
         }
-        let raw = git::raw_diff(&self.root, base);
+        let raw = git::raw_diff(&self.root, &base);
         let Some((patch, head)) = git::hunk_patch(&raw, &path, hi) else {
             self.msg = "diff changed — try again".into();
             return;
@@ -864,6 +877,62 @@ impl App {
         self.clamp();
     }
 
+    fn compare_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => self.comparing = false,
+            KeyCode::Backspace => {
+                self.compare_input.pop();
+            }
+            KeyCode::Tab => self.complete_ref(),
+            KeyCode::Enter if self.compare_input.trim().is_empty() => {
+                self.comparing = false;
+                self.set_base(self.base_idx);
+            }
+            KeyCode::Enter => match git::compare_spec(&self.root, &self.compare_input) {
+                Ok(spec) => {
+                    self.comparing = false;
+                    self.compare = Some(spec);
+                    self.sel_diff = 0;
+                    self.reload(true);
+                    self.select(0);
+                    self.msg = format!("diff: {} — b returns to normal bases", self.base().label());
+                }
+                Err(e) => self.msg = e,
+            },
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.compare_input.push(c)
+            }
+            _ => {}
+        }
+    }
+
+    /// Complete the ref being typed (the part after any `..` or `...`).
+    fn complete_ref(&mut self) {
+        let cut = match self.compare_input.find("...") {
+            Some(i) => i + 3,
+            None => self.compare_input.find("..").map_or(0, |i| i + 2),
+        };
+        let typed = self.compare_input[cut..].to_string();
+        let hits: Vec<&String> = self.refs.iter().filter(|r| r.starts_with(&typed)).collect();
+        let Some(first) = hits.first() else {
+            self.msg = format!("no ref starts with {typed}");
+            return;
+        };
+        let common = hits.iter().fold(first.to_string(), |acc, r| {
+            acc.chars()
+                .zip(r.chars())
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect()
+        });
+        self.compare_input.replace_range(cut.., &common);
+        if hits.len() > 1 {
+            let list: Vec<&str> = hits.iter().take(6).map(|s| s.as_str()).collect();
+            let more = if hits.len() > 6 { "  …" } else { "" };
+            self.msg = format!("{}{more}", list.join("  "));
+        }
+    }
+
     fn switch_view(&mut self) {
         self.editing = false;
         self.view = if self.view == View::Diff {
@@ -902,6 +971,10 @@ impl App {
         }
         if self.editing {
             self.edit_key(k);
+            return;
+        }
+        if self.comparing {
+            self.compare_key(k);
             return;
         }
         if self.filtering {
@@ -990,6 +1063,11 @@ impl App {
                 self.msg = "refreshed".into();
             }
             KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
+            KeyCode::Char('c') if self.view == View::Diff && !ctrl => {
+                self.comparing = true;
+                self.compare_input = self.compare.clone().unwrap_or_default();
+                self.refs = git::refs(&self.root);
+            }
             KeyCode::Char('y') if self.view == View::Diff && !ctrl => {
                 self.hunk_action(HunkAct::Stage)
             }

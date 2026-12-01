@@ -11,6 +11,7 @@ Single binary. Runs on Windows, Linux, and macOS.
 
 - **Diff-first view** — opens on all changes vs `HEAD` (staged, unstaged, and untracked). Switch between unified and side-by-side (`s`) with syntax highlighting and intra-line emphasis.
 - **Five diff bases** — cycle with `b` / `B` across all vs `HEAD`, staged, unstaged, last commit, and branch vs main. Mark files reviewed with `v`; marks are kept between sessions (in `.git/ezcode-viewed`) and reset automatically if a file changes again.
+- **Compare branches** — press `c` and type a branch, tag, or commit to see what changed since it (`main` shows `main...HEAD`, like a pull request). Type `A..B` or `A...B` to compare any two refs without checking out. `Tab` completes ref names; `b` returns to the normal bases.
 - **Hunk actions** — stage (`y`), unstage (`u`), or discard (`x`, press twice) the hunk at the top of the view. Line endings are kept exactly. On an untracked file, `y` stages it and `x` deletes it.
 - **Built-in editor** — press `i` to edit at the cursor line. Preserves `CRLF`/`LF` line endings, supports undo/redo (`Ctrl+Z`/`Ctrl+Y`), auto-indent, paste, and mouse cursor placement.
 - **Formatters** — auto-detects Biome, Prettier, `rustfmt`, `gofmt`, `ruff`, `black`, `clang-format`, and `shfmt`, or runs any custom stdin-to-stdout command. Press `Ctrl+F` (or `F`) to format, or enable `format_on_save`.
@@ -60,6 +61,7 @@ Press `?` inside ezcode for the full reference.
 | `]` / `[` | Next / previous file |
 | `Tab` | Switch focus between file list and content |
 | `b` / `B` | Cycle diff base |
+| `c` | Compare against a branch, tag, or `A..B` range |
 | `s` | Toggle unified and side-by-side diff |
 | `v` | Toggle file reviewed |
 | `y` / `u` | Stage / unstage the hunk at the top of the view |

@@ -120,7 +120,7 @@ pub fn label(name: &str, args: &Value) -> String {
     }
 }
 
-pub fn run(root: &Path, name: &str, args_json: &Value, default_base: Base) -> String {
+pub fn run(root: &Path, name: &str, args_json: &Value, default_base: &Base) -> String {
     let s = |k: &str| args_json.get(k).and_then(Value::as_str).map(str::to_string);
     let n = |k: &str| args_json.get(k).and_then(Value::as_u64);
     let out = (|| -> Result<String, String> {
@@ -186,9 +186,9 @@ pub fn run(root: &Path, name: &str, args_json: &Value, default_base: Base) -> St
                     Some("last_commit") => Base::LastCommit,
                     Some("branch") => Base::Branch,
                     Some("worktree") => Base::Worktree,
-                    _ => default_base,
+                    _ => default_base.clone(),
                 };
-                let raw = git::raw_diff(root, base);
+                let raw = git::raw_diff(root, &base);
                 Ok(match s("path") {
                     Some(p) => filter_diff(&raw, &p),
                     None => raw,
@@ -255,21 +255,21 @@ mod tests {
             &root,
             "read_file",
             &json!({"path": "Cargo.toml", "end": 2}),
-            Base::Worktree,
+            &Base::Worktree,
         );
         assert!(ok.contains("[package]"), "{ok}");
         let bad = run(
             &root,
             "read_file",
             &json!({"path": "../../etc/passwd"}),
-            Base::Worktree,
+            &Base::Worktree,
         );
         assert!(bad.starts_with("error"), "{bad}");
         let bad = run(
             &root,
             "git_show",
             &json!({"rev": "--output=x"}),
-            Base::Worktree,
+            &Base::Worktree,
         );
         assert!(bad.starts_with("error"), "{bad}");
     }
@@ -288,12 +288,12 @@ mod tests {
             &root,
             "search",
             &json!({"pattern": "x", "path": ".."}),
-            Base::Worktree,
+            &Base::Worktree,
         );
         assert!(bad.starts_with("error"), "{bad}");
-        let bad = run(&root, "rm_rf", &json!({}), Base::Worktree);
+        let bad = run(&root, "rm_rf", &json!({}), &Base::Worktree);
         assert!(bad.starts_with("error: unknown tool"), "{bad}");
-        let missing = run(&root, "read_file", &json!({}), Base::Worktree);
+        let missing = run(&root, "read_file", &json!({}), &Base::Worktree);
         assert_eq!(missing, "error: missing path");
     }
 

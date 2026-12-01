@@ -6,6 +6,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ### Added
 - Reviewed marks are saved to `.git/ezcode-viewed` and restored on the next launch.
+- Compare against any branch, tag, or commit with `c` (`R` becomes `R...HEAD`; `A..B` and `A...B` are kept), with `Tab` completion of ref names.
 - Stage (`y`), unstage (`u`), and discard (`x`, press twice) the current hunk from the diff view.
 
 ## [0.1.0] - 2026-12-01
