@@ -225,7 +225,8 @@ proposes open the same way.
 | `HTTP 404: …` | The model name is wrong, or `base_url` is missing its last part (often `/v1`). |
 | `request failed: …` | ezcode cannot reach `base_url`. Check the address. For Ollama, check it is running. |
 | `bad response (HTTP …)` | `base_url` is not an OpenAI-compatible API. It must be the part before `/chat/completions`. |
-| `(stopped after 16 tool rounds)` | The model kept calling tools. Ask a narrower question, or use a stronger model. |
+| `(the AI used all 40 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
+| An answer takes too long | Press `Enter` on an empty input while the AI works: it answers with what it has after the current step. |
 | `AI proposed no edits — see the AI panel (A)` | The model answered without edits. Read its reason in the panel (`A`), or use a stronger model. |
 
 ### Other ways to set it
@@ -242,6 +243,7 @@ ezcode reads settings in this order. The first one that is set wins:
 | `api_key` | `EZCODE_API_KEY` or `OPENAI_API_KEY` | none: no `Authorization` header is sent |
 | `model` | `EZCODE_MODEL` | none: the AI stays off |
 | `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files |
+| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `40`: rounds of tool calls before the AI must answer (1 to 200) |
 
 To try a model once without a file:
 
@@ -313,6 +315,7 @@ tab_width = 4
 base_url = https://api.openai.com/v1
 api_key = sk-your-key
 model = gpt-4o-mini
+ai_max_steps = 40
 
 format.ts,tsx,js,jsx,json = biome
 format.css,html,md,yaml = prettier

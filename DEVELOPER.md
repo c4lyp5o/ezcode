@@ -60,7 +60,7 @@ Unit tests live next to the code they test; the screen tests are in `src/ui/test
 | `src/chat.rs` | Chat state, `path:line` links, word wrap |
 | `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |
 | `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` parser, apply-once that keeps CRLF |
-| `src/llm.rs` | The AI loop over `/chat/completions`, up to 16 tool rounds |
+| `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (40) tool rounds, then an answer round |
 | `src/tools.rs` | The AI's read-only tools, kept inside the repository |
 
 ## Branches

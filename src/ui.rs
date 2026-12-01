@@ -1080,7 +1080,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let i = (c.started.elapsed().as_millis() / 100) as usize % frames.len();
         lines.push(Line::styled(
-            format!("{} thinking… Esc/Ctrl-C cancels", frames[i]),
+            format!("{} thinking… Enter answers now · Ctrl-C cancels", frames[i]),
             Style::new().fg(p.warn),
         ));
     } else if !c.refs.is_empty() {

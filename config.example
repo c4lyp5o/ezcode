@@ -6,6 +6,7 @@ tab_width = 4
 base_url = https://api.openai.com/v1
 api_key = sk-your-key
 model = gpt-4o-mini
+ai_max_steps = 40
 
 format.ts,tsx,js,jsx,json = biome
 format.css,html,md,yaml = prettier
