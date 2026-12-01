@@ -4,9 +4,9 @@ Repo guide for AI coding agents working on ezcode.
 
 ## What ezcode is
 
-A diff-first terminal IDE in Rust (`ratatui` + `syntect`). It opens on the git diff so you can review changes from coding agents, edit files with formatters (Biome, Prettier, `rustfmt`, or custom commands), and ask an AI assistant about the repo.
+A code review tool for the terminal, in Rust (`ratatui` and `syntect`). It opens on what changed in a git repository, so you can review a coding agent's work: stage or throw away hunks, leave notes, compare branches, edit and format files, and ask an AI that proposes edits but never writes them.
 
-Runs on Windows, Linux, and macOS as a single binary with zero runtime dependencies.
+One binary with no runtime dependencies, for Windows, Linux and macOS.
 
 ## Branches
 
@@ -18,34 +18,25 @@ Runs on Windows, Linux, and macOS as a single binary with zero runtime dependenc
 
 - **Run checks before finishing:**
   - `cargo fmt --check`
-  - `cargo clippy -- -D warnings`
+  - `cargo clippy --all-targets -- -D warnings`
   - `cargo test`
 - **Keep `Cargo.toml` and `VERSION.md` in sync.** `version_matches_version_md` enforces this.
-- **Keep AI tools strictly read-only** and confined to the repo root (`src/tools.rs`).
+- **Keep AI tools strictly read-only** and confined to the repo root (`src/tools.rs`). The AI may only *propose* edits as text (`src/propose.rs`); ezcode writes one only when the user accepts it with `y`. Gitignored and secret-looking files never reach the AI (`tools::looks_secret`) unless the user sets `ai_read_secrets = true`.
 - **Preserve Windows compatibility.** Never assume Unix-only shells, `/` separators on disk, or LF-only line endings.
 - **Follow the ez house style** for UI changes: dark default with light pair (`src/theme.rs`), one sky-blue accent, no violet/magenta, thin borders and underline selection marks.
 - **No roadmaps, plans, or scratch notes** committed to the repo.
 
 ## Layout
 
-| Path | Role |
-|---|---|
-| `src/main.rs` | Entry point, CLI flags, terminal lifecycle, event loop |
-| `src/app.rs` | App state, keybindings, mouse handling, edit/diff/file/chat orchestration |
-| `src/ui.rs` | `ratatui` layout and rendering for header, sidebar, diff, editor, chat, help |
-| `src/theme.rs` | Dark and light colour tokens (ez house style) |
-| `src/git.rs` | Git diff loading, parser, five diff bases, untracked files, intra-line emphasis |
-| `src/hl.rs` | `syntect` syntax highlighter (dark and light themes) |
-| `src/editor.rs` | Text buffer with CRLF/LF preservation, undo/redo, auto-indent, paste |
-| `src/fmt.rs` | Formatter resolution (Biome, Prettier, rustfmt, custom) and stdin/stdout runner |
-| `src/config.rs` | Cross-platform config loader (OS config dir + repo `.ezcode`) |
-| `src/chat.rs` | Chat panel state, `path:line` reference extraction, word wrapping |
-| `src/llm.rs` | OpenAI-compatible `/chat/completions` agentic tool loop |
-| `src/tools.rs` | Repo-confined read-only tools for the AI loop |
+See [DEVELOPER.md](DEVELOPER.md#code-layout). Update that table when you add or move a module.
 
 ## Writing docs
 
-- Plain words, short sentences, concrete facts.
-- Code blocks must be pasteable whole — no `#` comments inside code blocks.
-- Use neutral examples (`acme`, `my-app`, `example.com`).
-- One fact in one place: `README.md` is the front door, `DEVELOPER.md` covers building and releasing.
+User docs are easy, straightforward and for everyone. The model is [README.md](README.md), above all its **Quick start** and **Connect an AI model** sections. Open it and match it. The same rules as every ez app, such as [ezllm](https://github.com/c4lyp5o/ezllm).
+
+- **Structure**: one section, one job, titled with the task ("Connect an AI model"). What you need, then numbered steps that start with a verb, then what success looks like ("You should see …"), then "Not working?". When setups differ, let the reader pick one up front and skip the rest. Troubleshooting is a table: *you see* / *do this*, with the exact text ezcode shows.
+- **Tone**: talk to "you" in plain words. Explain a term the first time (*hunk*, *view*). Say what a step costs or changes. State a warning as a fact with its reason, right where it matters. No hype, jokes or apologies.
+- **Cadence**: short sentences, one idea each; paragraphs of one to three lines. Say what a block does, then show the block. Each block is one action that pastes whole, with no comments inside. Cut any sentence that does not help with the next step.
+- **Scope**: describe the current version only. Building and releasing go in [DEVELOPER.md](DEVELOPER.md), changes in [CHANGELOG.md](CHANGELOG.md). One fact in one place.
+- **Examples** use neutral names (`acme`, `my-app`, `example.com`, `/home/you`), never anyone's real setup.
+- **Before it ships**: run every command as printed; match keys, labels and messages to the code word for word; check that links resolve.

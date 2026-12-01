@@ -1,0 +1,420 @@
+//! Review notes, the AI fix flow, applied AI edits and their undo.
+
+use super::commit::commit_draft;
+use super::*;
+
+impl App {
+    /// Keep notes on their code: move each to the nearest line with the same text, or
+    /// mark it stale when that text is gone. Notes on removed lines stay as they are.
+    pub(super) fn reanchor_notes(&mut self) {
+        let mut files: HashMap<String, Option<Vec<String>>> = HashMap::new();
+        let mut changed = false;
+        for n in self
+            .notes
+            .iter_mut()
+            .filter(|n| !n.old && !n.code.trim().is_empty())
+        {
+            let lines = files.entry(n.path.clone()).or_insert_with(|| {
+                std::fs::read_to_string(self.root.join(&n.path))
+                    .ok()
+                    .map(|t| {
+                        t.lines()
+                            .map(|l| git::clean(l).trim_end().to_string())
+                            .collect()
+                    })
+            });
+            let want = git::clean(&n.code).trim_end().to_string();
+            let at = (n.line as usize).saturating_sub(1);
+            let found = lines.as_ref().and_then(|ls| {
+                ls.iter()
+                    .enumerate()
+                    .filter(|(_, l)| **l == want)
+                    .min_by_key(|(i, _)| i.abs_diff(at))
+                    .map(|(i, _)| i as u32 + 1)
+            });
+            match found {
+                Some(line) if line != n.line || n.stale => {
+                    n.line = line;
+                    n.stale = false;
+                    changed = true;
+                }
+                None if !n.stale => {
+                    n.stale = true;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if changed && let Err(e) = notes::save(&self.root, &self.notes) {
+            self.msg = format!("could not save notes: {e}");
+        }
+    }
+
+    /// Diff line under the top of the view: (line, old side only, code).
+    pub(super) fn line_at_top(&self) -> Option<(u32, bool, String)> {
+        let f = self.cur_diff()?;
+        let start = self.scroll.min(self.rows.len().saturating_sub(1));
+        let pick = |(h, l): Pos, old_side: bool| {
+            let d = &f.hunks[h].lines[l];
+            match (old_side, d.new, d.old) {
+                (false, Some(n), _) => Some((n, false, d.text.clone())),
+                (_, _, Some(o)) => Some((o, d.new.is_none(), d.text.clone())),
+                _ => None,
+            }
+        };
+        self.rows.get(start..)?.iter().find_map(|r| match r {
+            Row::Line(h, l) => pick((*h, *l), false),
+            Row::Pair(_, Some(b)) => pick(*b, false),
+            Row::Pair(Some(a), None) => pick(*a, true),
+            _ => None,
+        })
+    }
+
+    /// True when a note sits on this diff line of `path`.
+    pub fn noted(&self, path: &str, d: &git::DLine) -> bool {
+        self.notes.iter().filter(|n| !n.stale).any(|n| match d.new {
+            Some(x) => n.same_spot(path, x, false),
+            None => d.old.is_some_and(|o| n.same_spot(path, o, true)),
+        })
+    }
+
+    pub(super) fn start_note(&mut self) {
+        let Some(path) = self.cur_diff().map(|f| f.path.clone()) else {
+            return;
+        };
+        let Some((line, old, code)) = self.line_at_top() else {
+            self.msg = "no diff line here".into();
+            return;
+        };
+        self.note_input = self
+            .notes
+            .iter()
+            .find(|n| n.same_spot(&path, line, old))
+            .map(|n| n.text.clone())
+            .unwrap_or_default();
+        self.noting = Some(Note {
+            path,
+            line,
+            old,
+            code,
+            text: String::new(),
+            ai: false,
+            stale: false,
+        });
+    }
+
+    pub(super) fn note_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Esc => self.noting = None,
+            KeyCode::Backspace => {
+                self.note_input.pop();
+            }
+            KeyCode::Enter => {
+                let Some(mut n) = self.noting.take() else {
+                    return;
+                };
+                self.notes.retain(|x| !x.same_spot(&n.path, n.line, n.old));
+                let text = self.note_input.trim().to_string();
+                self.msg = if text.is_empty() {
+                    format!("removed note on {}:{}", n.path, n.line)
+                } else {
+                    n.text = text;
+                    let m = format!("noted {}:{} — M copies all notes", n.path, n.line);
+                    self.notes.push(n);
+                    m
+                };
+                if let Err(e) = notes::save(&self.root, &self.notes) {
+                    self.msg = format!("could not save notes: {e}");
+                }
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.note_input.push(c)
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn export_notes(&mut self) {
+        if self.notes.is_empty() {
+            self.msg = "no notes yet — m adds one on the line at the top".into();
+            return;
+        }
+        if self.export_armed {
+            self.export_armed = false;
+            self.notes.clear();
+            self.msg = match notes::save(&self.root, &self.notes) {
+                Ok(()) => "cleared all notes".into(),
+                Err(e) => format!("could not save notes: {e}"),
+            };
+            return;
+        }
+        let text = notes::export(&self.notes, &self.base().label(), &self.branch);
+        let file = git::git_dir_file(&self.root, "ezcode-review.md");
+        let saved = file
+            .as_ref()
+            .map(|f| std::fs::write(f, &text).is_ok())
+            .unwrap_or(false);
+        if !cfg!(test) {
+            use std::io::Write;
+            let mut out = std::io::stdout();
+            let _ = out.write_all(notes::osc52(&text).as_bytes());
+            let _ = out.flush();
+        }
+        let n = self.notes.len();
+        self.msg = match (saved, file) {
+            (true, Some(f)) => format!(
+                "copied {n} notes to clipboard and {} — M again clears them",
+                f.display()
+            ),
+            _ => format!("copied {n} notes to clipboard — M again clears them"),
+        };
+        self.export_armed = true;
+    }
+
+    pub(super) fn notes_key(&mut self, k: KeyEvent) {
+        let n = self.notes.len();
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => self.notes_open = false,
+            KeyCode::Char('j') | KeyCode::Down if n > 0 => {
+                self.notes_sel = (self.notes_sel + 1).min(n - 1)
+            }
+            KeyCode::Char('k') | KeyCode::Up => self.notes_sel = self.notes_sel.saturating_sub(1),
+            KeyCode::Char(' ') if n > 0 => {
+                if !self.notes_picked.remove(&self.notes_sel) {
+                    self.notes_picked.insert(self.notes_sel);
+                }
+                self.notes_sel = (self.notes_sel + 1).min(n - 1);
+            }
+            KeyCode::Char('d') if n > 0 => {
+                self.notes.remove(self.notes_sel);
+                self.notes_picked.clear();
+                self.notes_sel = self.notes_sel.min(self.notes.len().saturating_sub(1));
+                if let Err(e) = notes::save(&self.root, &self.notes) {
+                    self.msg = format!("could not save notes: {e}");
+                }
+            }
+            KeyCode::Enter if n > 0 => {
+                let note = self.notes[self.notes_sel].clone();
+                self.notes_open = false;
+                self.jump_to_note(&note);
+            }
+            KeyCode::Char('a') if n > 0 => self.ask_fix(),
+            _ => {}
+        }
+    }
+
+    pub(super) fn jump_to_note(&mut self, note: &Note) {
+        let Some(i) = self
+            .visible_diff()
+            .iter()
+            .position(|&i| self.files[i].path == note.path)
+        else {
+            self.msg = format!("{} is not in this diff", note.path);
+            return;
+        };
+        self.select(i);
+        let Some(f) = self.cur_diff() else { return };
+        let hit = |p: &Option<Pos>| {
+            p.is_some_and(|(h, l)| {
+                let d = &f.hunks[h].lines[l];
+                if note.old {
+                    d.new.is_none() && d.old == Some(note.line)
+                } else {
+                    d.new == Some(note.line)
+                }
+            })
+        };
+        if let Some(r) = self.rows.iter().position(|r| match r {
+            Row::Line(h, l) => hit(&Some((*h, *l))),
+            Row::Pair(a, b) => hit(a) || hit(b),
+            _ => false,
+        }) {
+            self.scroll = r;
+            self.clamp();
+        }
+    }
+
+    /// Send the picked notes (or the selected one) to the AI and ask for edit blocks.
+    pub(super) fn ask_fix(&mut self) {
+        if self.chat.busy {
+            self.msg = "AI is working — Ctrl-C cancels".into();
+            return;
+        }
+        let mut idx: Vec<usize> = self.notes_picked.iter().copied().collect();
+        if idx.is_empty() {
+            idx.push(self.notes_sel);
+        }
+        idx.sort_unstable();
+        let sent: Vec<Note> = idx
+            .iter()
+            .filter_map(|&i| self.notes.get(i).cloned())
+            .collect();
+        let shown = format!("fix {} review note(s)", sent.len());
+        self.notes_open = false;
+        self.notes_picked.clear();
+        self.fixing = Some(sent.clone());
+        self.chat_request(shown, propose::prompt(&sent));
+        if !self.chat.busy {
+            self.fixing = None;
+        } else {
+            self.msg = "AI is reading the code — its edits will show here for y / n".into();
+        }
+    }
+
+    /// When an AI run ends: queue any edit blocks for y / n, and turn `@@@ NOTE`
+    /// lines into AI notes (only for normal chat, not note fixes).
+    pub(super) fn finish_fix(&mut self, ok: bool) {
+        let sent = self.fixing.take();
+        let text = std::mem::take(&mut self.run_text);
+        if std::mem::take(&mut self.drafting) {
+            match (ok, commit_draft(&text)) {
+                (true, Some(draft)) if self.committing => {
+                    self.commit_input = draft;
+                    self.msg = "AI draft ready — edit it, then Ctrl+S commits".into();
+                }
+                (true, None) => self.msg = "AI gave no message — see the AI panel (A)".into(),
+                _ => {}
+            }
+            return;
+        }
+        if !ok {
+            return;
+        }
+        let root = self.root.clone();
+        self.proposals = propose::parse(&text)
+            .into_iter()
+            .filter(|p| tools::safe_path(&root, &p.path).is_ok_and(|f| f.is_file()))
+            .map(|p| {
+                let note = sent
+                    .as_ref()
+                    .and_then(|s| p.note.and_then(|i| s.get(i).cloned()));
+                (p, note)
+            })
+            .collect();
+        let added = if sent.is_none() {
+            self.add_ai_notes(&text)
+        } else {
+            0
+        };
+        let edits = self.proposals.len();
+        if edits > 0 {
+            self.msg = format!("AI proposed {edits} edit(s) — y applies, n skips");
+        } else if added > 0 {
+            self.msg = format!("AI added {added} note(s) — L to pick what it should fix");
+        } else if sent.is_some() {
+            self.msg = "AI proposed no edits — see the AI panel (A)".into();
+        }
+    }
+
+    pub(super) fn add_ai_notes(&mut self, text: &str) -> usize {
+        let mut added = 0;
+        for (path, line, msg) in notes::parse_ai(text) {
+            let Ok(full) = tools::safe_path(&self.root, &path) else {
+                continue;
+            };
+            // one note per line: a second finding on the same line joins the first
+            if let Some(n) = self
+                .notes
+                .iter_mut()
+                .find(|n| n.same_spot(&path, line, false))
+            {
+                if !n.text.contains(&msg) {
+                    n.text = format!("{} · {msg}", n.text);
+                    added += 1;
+                }
+                continue;
+            }
+            let code = std::fs::read_to_string(&full)
+                .ok()
+                .and_then(|t| t.lines().nth(line as usize - 1).map(str::to_string))
+                .unwrap_or_default();
+            self.notes.push(Note {
+                path,
+                line,
+                old: false,
+                code,
+                text: msg,
+                ai: true,
+                stale: false,
+            });
+            added += 1;
+        }
+        if added > 0
+            && let Err(e) = notes::save(&self.root, &self.notes)
+        {
+            self.msg = format!("could not save notes: {e}");
+        }
+        added
+    }
+
+    pub(super) fn proposal_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('y') => {
+                let (p, note) = self.proposals.remove(0);
+                self.msg = match self.apply_proposal(&p) {
+                    Ok((before, after)) => {
+                        if self.ai_undo.len() >= 10 {
+                            self.ai_undo.remove(0);
+                        }
+                        self.ai_undo
+                            .push((p.path.clone(), before, after, note.clone()));
+                        if let Some(n) = note {
+                            self.notes.retain(|x| x.path != n.path || x.text != n.text);
+                            if let Err(e) = notes::save(&self.root, &self.notes) {
+                                self.msg = format!("could not save notes: {e}");
+                            }
+                        }
+                        self.reload_keep_scroll();
+                        format!("applied edit to {} — U undoes it", p.path)
+                    }
+                    Err(e) => e,
+                };
+            }
+            KeyCode::Char('n') => {
+                self.proposals.remove(0);
+            }
+            KeyCode::Esc => self.proposals.clear(),
+            _ => {}
+        }
+    }
+
+    /// Undo the last applied AI edit, if the file has not changed since.
+    pub(super) fn undo_ai_edit(&mut self) {
+        let Some((path, before, after, note)) = self.ai_undo.pop() else {
+            self.msg = "no AI edit to undo".into();
+            return;
+        };
+        let full = self.root.join(&path);
+        let now = std::fs::read_to_string(&full).unwrap_or_default();
+        if now != after {
+            self.msg = format!("{path} changed after the AI edit — not undone, so nothing is lost");
+            return;
+        }
+        if let Err(e) = std::fs::write(&full, before) {
+            self.msg = format!("could not write {path}: {e}");
+            return;
+        }
+        if let Some(n) = note {
+            self.notes.push(n);
+            if let Err(e) = notes::save(&self.root, &self.notes) {
+                self.msg = format!("could not save notes: {e}");
+                return;
+            }
+        }
+        self.reload_keep_scroll();
+        self.msg = format!("undid the AI edit to {path}");
+    }
+
+    /// Write one AI edit; returns the file's text before and after.
+    pub(super) fn apply_proposal(&self, p: &Proposal) -> Result<(String, String), String> {
+        if self.is_dirty() && self.open.as_ref().is_some_and(|o| o.path == p.path) {
+            return Err(format!("{} has unsaved edits — save first", p.path));
+        }
+        let full = tools::safe_path(&self.root, &p.path)?;
+        let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+        let content = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", p.path))?;
+        let updated = propose::apply_to(&content, p)?;
+        std::fs::write(&full, &updated).map_err(|e| format!("could not write {}: {e}", p.path))?;
+        Ok((content, updated))
+    }
+}

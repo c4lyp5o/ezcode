@@ -1,11 +1,14 @@
 use crate::chat::{self, Chat, Item};
-use crate::config::AppConfig;
+use crate::config::{self, AppConfig};
 use crate::editor::EditorBuf;
 use crate::fmt;
 use crate::git::{self, Base, FileDiff, Kind, Seg};
 use crate::hl::Highlighter;
 use crate::llm::{self, Ev};
+use crate::notes::{self, Note};
+use crate::propose::{self, Proposal};
 use crate::theme::{Palette, ThemeMode};
+use crate::tools;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
@@ -14,6 +17,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime};
+
+mod commit;
+mod compare;
+mod hunks;
+mod review;
+mod search;
+mod trust;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -34,6 +44,13 @@ pub enum Row {
     Line(usize, usize),
     Pair(Option<Pos>, Option<Pos>),
     Msg(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HunkAct {
+    Stage,
+    Unstage,
+    Discard,
 }
 
 pub struct OpenFile {
@@ -81,6 +98,57 @@ pub struct App {
     pub hl: Highlighter,
     pub chat: Chat,
     last_check: Instant,
+    /// (path, hunk header) waiting for a second `x` to confirm discard
+    confirm: Option<(String, String)>,
+    /// active compare range (overrides `base_idx` while set)
+    pub compare: Option<String>,
+    pub comparing: bool,
+    pub compare_input: String,
+    refs: Vec<String>,
+    pub notes: Vec<Note>,
+    /// note being written (text lives in `note_input`)
+    pub noting: Option<Note>,
+    pub note_input: String,
+    /// set after `M` exports, so a second `M` clears the notes
+    export_armed: bool,
+    pub notes_open: bool,
+    pub notes_sel: usize,
+    pub notes_picked: HashSet<usize>,
+    /// notes sent to the AI for a fix, while it works
+    fixing: Option<Vec<Note>>,
+    /// all assistant text of the current AI run, scanned for edits and notes when it ends
+    run_text: String,
+    /// AI edits waiting for y / n; the first one is shown
+    pub proposals: Vec<(Proposal, Option<Note>)>,
+    /// repository program waiting for y / n before it runs; true = save after
+    pub trust_ask: Option<(String, bool)>,
+    /// "not now": skip the repository's formatter for this session
+    trust_skip: bool,
+    trust_session: bool,
+    /// where trust is saved (`None` keeps it for this session only)
+    pub trust_path: Option<PathBuf>,
+    /// commit box: open, message being written, staged summary, AI drafting
+    pub committing: bool,
+    pub commit_input: String,
+    pub commit_stat: String,
+    pub drafting: bool,
+    /// active search in the content; while set, n / N move between matches
+    pub search: String,
+    pub searching: bool,
+    pub search_input: String,
+    /// applied AI edits, newest last, for `U`: (path, before, after, note it resolved)
+    ai_undo: Vec<(String, String, String, Option<Note>)>,
+    /// line mode: pick single lines of one hunk to stage, unstage or discard
+    pub line_mode: bool,
+    pub line_hunk: usize,
+    pub line_cursor: usize,
+    pub line_picked: HashSet<usize>,
+}
+
+enum Gate {
+    Run,
+    Ask(String),
+    Skip,
 }
 
 impl App {
@@ -88,6 +156,8 @@ impl App {
         let cfg = AppConfig::load(&root);
         let ai_cfg = cfg.ai.clone();
         let theme = cfg.theme;
+        let viewed = git::load_viewed(&root);
+        let saved_notes = notes::load(&root);
         let mut a = App {
             branch: git::branch_name(&root),
             cfg,
@@ -108,7 +178,7 @@ impl App {
             scroll: 0,
             hscroll: 0,
             split: false,
-            viewed: HashMap::new(),
+            viewed,
             all: vec![],
             filter: String::new(),
             filtering: false,
@@ -121,7 +191,39 @@ impl App {
             hl: Highlighter::new(),
             chat: Chat::new(ai_cfg),
             last_check: Instant::now(),
+            confirm: None,
+            compare: None,
+            comparing: false,
+            compare_input: String::new(),
+            refs: vec![],
+            notes: vec![],
+            noting: None,
+            note_input: String::new(),
+            export_armed: false,
+            notes_open: false,
+            notes_sel: 0,
+            notes_picked: HashSet::new(),
+            fixing: None,
+            run_text: String::new(),
+            proposals: vec![],
+            trust_ask: None,
+            trust_skip: false,
+            trust_session: false,
+            trust_path: config::trust_file(),
+            committing: false,
+            commit_input: String::new(),
+            commit_stat: String::new(),
+            drafting: false,
+            search: String::new(),
+            searching: false,
+            search_input: String::new(),
+            ai_undo: vec![],
+            line_mode: false,
+            line_hunk: 0,
+            line_cursor: 0,
+            line_picked: HashSet::new(),
         };
+        a.notes = saved_notes;
         a.reload(true);
         a
     }
@@ -144,7 +246,10 @@ impl App {
     }
 
     pub fn base(&self) -> Base {
-        Base::ALL[self.base_idx]
+        match &self.compare {
+            Some(spec) => Base::Compare(spec.clone()),
+            None => Base::ALL[self.base_idx].clone(),
+        }
     }
 
     fn matches(&self, p: &str) -> bool {
@@ -184,7 +289,7 @@ impl App {
 
     /// Re-run git and rebuild state. Without `force`, only when something changed.
     pub fn reload(&mut self, force: bool) {
-        let (mut files, fp) = git::load(&self.root, self.base());
+        let (mut files, fp) = git::load(&self.root, &self.base());
         let all = git::all_files(&self.root);
         if !force && fp == self.fp && all == self.all {
             return;
@@ -210,12 +315,17 @@ impl App {
         let same =
             keep.is_some_and(|(p, h)| self.cur_diff().is_some_and(|f| f.path == p && f.hash == h));
         self.build_rows();
+        if !same {
+            self.line_mode = false;
+            self.line_picked.clear();
+        }
         if !same && self.view == View::Diff {
             self.scroll = 0;
         }
         if self.view == View::Files && !self.is_dirty() {
             self.load_open(true);
         }
+        self.reanchor_notes();
         self.clamp();
     }
 
@@ -457,6 +567,7 @@ impl App {
 
     fn set_base(&mut self, i: usize) {
         self.base_idx = i % Base::ALL.len();
+        self.compare = None;
         self.sel_diff = 0;
         self.reload(true);
         self.select(0);
@@ -546,6 +657,17 @@ impl App {
             }
             None => return false,
         };
+        match self.gate(&path) {
+            Gate::Run => {}
+            Gate::Skip => {
+                self.msg = "skipped the repository's formatter: not trusted this session".into();
+                return false;
+            }
+            Gate::Ask(what) => {
+                self.trust_ask = Some((what, false));
+                return false;
+            }
+        }
         match fmt::format_buffer(&self.root, &path, &content, &self.cfg) {
             Ok((formatted, tool)) => {
                 if let Some(o) = &mut self.open {
@@ -564,8 +686,23 @@ impl App {
     }
 
     pub fn save_open(&mut self) {
-        if self.cfg.format_on_save && self.open.as_ref().is_some_and(|o| !o.binary) {
-            let _ = self.format_open();
+        if self.cfg.format_on_save
+            && let Some(path) = self
+                .open
+                .as_ref()
+                .filter(|o| !o.binary)
+                .map(|o| o.path.clone())
+        {
+            match self.gate(&path) {
+                Gate::Ask(what) => {
+                    self.trust_ask = Some((what, true));
+                    return;
+                }
+                Gate::Skip => {}
+                Gate::Run => {
+                    let _ = self.format_open();
+                }
+            }
         }
         let Some(o) = &mut self.open else { return };
         if o.binary {
@@ -739,6 +876,9 @@ impl App {
                 self.select(k);
             }
         }
+        if let Err(e) = git::save_viewed(&self.root, &self.viewed) {
+            self.msg = format!("could not save reviewed marks: {e}");
+        }
     }
 
     fn switch_view(&mut self) {
@@ -765,9 +905,19 @@ impl App {
 
     pub fn key(&mut self, k: KeyEvent) {
         self.msg.clear();
+        if k.code != KeyCode::Char('x') {
+            self.confirm = None;
+        }
+        if k.code != KeyCode::Char('M') {
+            self.export_armed = false;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if self.help {
             self.help = false;
+            return;
+        }
+        if self.trust_ask.is_some() {
+            self.trust_key(k);
             return;
         }
         if self.chat.typing {
@@ -776,6 +926,34 @@ impl App {
         }
         if self.editing {
             self.edit_key(k);
+            return;
+        }
+        if self.committing {
+            self.commit_key(k);
+            return;
+        }
+        if !self.proposals.is_empty() {
+            self.proposal_key(k);
+            return;
+        }
+        if self.notes_open {
+            self.notes_key(k);
+            return;
+        }
+        if self.comparing {
+            self.compare_key(k);
+            return;
+        }
+        if self.searching {
+            self.search_key(k);
+            return;
+        }
+        if self.line_mode && self.view == View::Diff {
+            self.line_key(k);
+            return;
+        }
+        if self.noting.is_some() {
+            self.note_key(k);
             return;
         }
         if self.filtering {
@@ -813,6 +991,14 @@ impl App {
             KeyCode::Char('F') if self.view == View::Files => {
                 self.format_open();
             }
+            KeyCode::Esc if !self.search.is_empty() => {
+                self.search.clear();
+                self.msg = "search cleared — n / p move between hunks again".into();
+            }
+            KeyCode::Char('S') => {
+                self.searching = true;
+                self.search_input = self.search.clone();
+            }
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter.clear();
                 self.select(0);
@@ -848,9 +1034,17 @@ impl App {
             KeyCode::Char('b') => self.set_base(self.base_idx + 1),
             KeyCode::Char('B') => self.set_base(self.base_idx + Base::ALL.len() - 1),
             KeyCode::Char('s') if self.view == View::Diff => {
+                let keep = self.cur_hunk();
                 self.split = !self.split;
                 self.build_rows();
-                self.scroll = 0;
+                self.scroll = keep
+                    .and_then(|h| {
+                        self.rows
+                            .iter()
+                            .position(|r| matches!(r, Row::Hunk(x) if *x == h))
+                    })
+                    .unwrap_or(0);
+                self.clamp();
                 self.msg = if self.split {
                     "side-by-side".into()
                 } else {
@@ -864,8 +1058,33 @@ impl App {
                 self.msg = "refreshed".into();
             }
             KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
+            KeyCode::Char('C') => self.open_commit(),
+            KeyCode::Char('U') => self.undo_ai_edit(),
+            KeyCode::Char('V') if self.view == View::Diff => self.start_line_mode(),
+            KeyCode::Char('m') if self.view == View::Diff && !ctrl => self.start_note(),
+            KeyCode::Char('M') if self.view == View::Diff => self.export_notes(),
+            KeyCode::Char('L') if self.view == View::Diff => {
+                self.notes_open = true;
+                self.notes_sel = self.notes_sel.min(self.notes.len().saturating_sub(1));
+            }
+            KeyCode::Char('c') if self.view == View::Diff && !ctrl => {
+                self.comparing = true;
+                self.compare_input = self.compare.clone().unwrap_or_default();
+                self.refs = git::refs(&self.root);
+            }
+            KeyCode::Char('y') if self.view == View::Diff && !ctrl => {
+                self.hunk_action(HunkAct::Stage)
+            }
+            KeyCode::Char('u') if self.view == View::Diff && !ctrl => {
+                self.hunk_action(HunkAct::Unstage)
+            }
+            KeyCode::Char('x') if self.view == View::Diff && !ctrl => {
+                self.hunk_action(HunkAct::Discard)
+            }
             KeyCode::Char(']') | KeyCode::Char('J') => self.select_delta(1),
             KeyCode::Char('[') | KeyCode::Char('K') => self.select_delta(-1),
+            KeyCode::Char('n') if !self.search.is_empty() => self.jump_match(true, false),
+            KeyCode::Char('N') if !self.search.is_empty() => self.jump_match(false, false),
             KeyCode::Char('n') => self.jump_change(true),
             KeyCode::Char('p') | KeyCode::Char('N') => self.jump_change(false),
             KeyCode::Enter => {
@@ -1028,6 +1247,8 @@ impl App {
 
     /// Describe what the user is looking at, attached to each question.
     fn chat_context(&self) -> String {
+        let allow = self.chat.cfg.as_ref().is_some_and(|c| c.read_secrets);
+        let hidden = |p: &str| !allow && tools::looks_secret(p);
         let mut s = String::from("\n\n[IDE context]\n");
         let list: Vec<String> = self
             .files
@@ -1044,6 +1265,13 @@ impl App {
         match self.view {
             View::Diff => {
                 let Some(f) = self.cur_diff() else { return s };
+                if hidden(&f.path) {
+                    s.push_str(&format!(
+                        "User is viewing {} (contents hidden: looks like a secret)\n",
+                        f.path
+                    ));
+                    return s;
+                }
                 s.push_str(&format!("User is viewing the diff of {}", f.path));
                 if let Some(n) = self.cursor_line() {
                     s.push_str(&format!(", cursor near new line {n}"));
@@ -1069,6 +1297,13 @@ impl App {
             }
             View::Files => {
                 if let Some(o) = &self.open {
+                    if hidden(&o.path) {
+                        s.push_str(&format!(
+                            "User is reading {} (contents hidden: looks like a secret)\n",
+                            o.path
+                        ));
+                        return s;
+                    }
                     let end = (self.scroll + self.view_h).min(o.lines.len());
                     s.push_str(&format!(
                         "User is reading {} lines {}-{}:\n",
@@ -1096,11 +1331,19 @@ impl App {
                 self.chat.refs.clear();
                 return;
             }
-            "/review" => "Review the current changes. Use git_diff and read surrounding code where needed. Report real bugs, regressions, missed edge cases and risky changes, most severe first, each with a path:line reference. Say so plainly if it looks fine.".to_string(),
+            "/review" => "Review the current changes. Use git_diff and read surrounding code where needed. Report real bugs, regressions, missed edge cases and risky changes, most severe first. Put each finding on its own line as `@@@ NOTE path:line short description` (path:line in the new file) so the user can pick which ones you fix. Say so plainly if it looks fine.".to_string(),
             "/explain" => "Explain what the change I'm looking at does and why it likely was made, then point out anything suspicious. Keep it short.".to_string(),
             "/summary" => "Summarize all current changes in plain words: what was done, grouped by intent, and which files matter most.".to_string(),
             _ => text.clone(),
         };
+        self.chat_request(text, prompt);
+    }
+
+    /// Send `prompt` to the AI; the chat shows `text` as the user's message.
+    fn chat_request(&mut self, text: String, prompt: String) {
+        if !self.chat.busy {
+            self.run_text.clear();
+        }
         let Some(cfg) = self.chat.cfg.clone() else {
             self.chat.items.push(Item::Info(llm::setup_help()));
             return;
@@ -1121,6 +1364,7 @@ impl App {
             );
         }
         msgs.push(json!({"role": "user", "content": format!("{prompt}{}", self.chat_context())}));
+        llm::compact(&mut msgs);
         self.chat.items.push(Item::User(text));
         self.chat.refs.clear();
         self.chat.scroll = 0;
@@ -1144,20 +1388,40 @@ impl App {
         let evs: Vec<Ev> = rx.try_iter().collect();
         for ev in evs {
             match ev {
+                Ev::Delta(piece) => match self.chat.items.last_mut() {
+                    Some(Item::Assistant(t)) if self.chat.live => t.push_str(&piece),
+                    _ => {
+                        self.chat.items.push(Item::Assistant(piece));
+                        self.chat.live = true;
+                    }
+                },
                 Ev::Text(t) => {
+                    self.run_text.push_str(&t);
+                    self.run_text.push('\n');
                     self.chat.refs = chat::extract_refs(&t, &self.all);
-                    self.chat.items.push(Item::Assistant(t));
+                    match self.chat.items.last_mut() {
+                        Some(Item::Assistant(last)) if self.chat.live => *last = t,
+                        _ => self.chat.items.push(Item::Assistant(t)),
+                    }
+                    self.chat.live = false;
                 }
-                Ev::Tool(l) => self.chat.items.push(Item::Tool(l)),
+                Ev::Tool(l) => {
+                    self.chat.live = false;
+                    self.chat.items.push(Item::Tool(l));
+                }
                 Ev::Done(m) => {
                     self.chat.msgs = m;
+                    self.chat.live = false;
                     self.chat.busy = false;
                     self.chat.rx = None;
+                    self.finish_fix(true);
                 }
                 Ev::Err(e) => {
+                    self.chat.live = false;
                     self.chat.items.push(Item::Error(e));
                     self.chat.busy = false;
                     self.chat.rx = None;
+                    self.finish_fix(false);
                 }
             }
         }

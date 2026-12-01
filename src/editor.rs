@@ -359,4 +359,64 @@ mod tests {
         assert_eq!(buf.lines[1], "    let b = 2;");
         assert_eq!(buf.lines[2], "    let c = 3;");
     }
+
+    #[test]
+    fn round_trips_without_trailing_newline_and_empty() {
+        let buf = EditorBuf::from_bytes(b"a\nb");
+        assert!(!buf.crlf && !buf.trailing_nl);
+        assert_eq!(buf.to_text(), "a\nb");
+        let empty = EditorBuf::from_bytes(b"");
+        assert_eq!(empty.lines, vec![String::new()]);
+        assert_eq!(empty.to_text(), "");
+    }
+
+    #[test]
+    fn backspace_and_delete_join_lines_and_respect_multibyte() {
+        let mut buf = EditorBuf::from_bytes("héllo\nworld\n".as_bytes());
+        buf.col = 2;
+        buf.backspace();
+        assert_eq!(buf.lines[0], "hllo");
+        buf.row = 1;
+        buf.col = 0;
+        buf.backspace();
+        assert_eq!(buf.lines, vec!["hlloworld".to_string()]);
+        assert_eq!((buf.row, buf.col), (0, 4));
+        buf.move_end();
+        buf.delete();
+        assert_eq!(buf.lines, vec!["hlloworld".to_string()]);
+        buf.move_home();
+        buf.backspace();
+        assert_eq!(buf.lines[0], "hlloworld");
+    }
+
+    #[test]
+    fn word_motion_and_tab_columns() {
+        let mut buf = EditorBuf::from_bytes(b"foo_bar  baz");
+        buf.move_end();
+        buf.move_word_left();
+        assert_eq!(buf.col, 9);
+        buf.move_word_left();
+        assert_eq!(buf.col, 0);
+        buf.move_word_right();
+        assert_eq!(buf.col, 9);
+
+        let mut tabbed = EditorBuf::from_bytes(b"\tx");
+        tabbed.col = 2;
+        assert_eq!(tabbed.visual_col(), 5);
+        assert_eq!(tabbed.char_col_from_visual(0, 4), 1);
+        assert_eq!(tabbed.char_col_from_visual(0, 99), 2);
+    }
+
+    #[test]
+    fn replace_all_is_undoable_and_skips_no_ops() {
+        let mut buf = EditorBuf::from_bytes(b"x = 1\n");
+        buf.replace_all("x = 1\n");
+        assert!(!buf.dirty);
+        assert!(!buf.undo());
+        buf.replace_all("x = 1\ny = 2\n");
+        assert!(buf.dirty);
+        assert_eq!(buf.lines.len(), 2);
+        assert!(buf.undo());
+        assert_eq!(buf.lines, vec!["x = 1".to_string()]);
+    }
 }

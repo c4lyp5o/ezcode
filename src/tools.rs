@@ -67,7 +67,7 @@ fn trunc(mut s: String) -> String {
 }
 
 /// Resolve a repo-relative path, refusing anything that escapes the repository.
-fn safe_path(root: &Path, p: &str) -> Result<PathBuf, String> {
+pub fn safe_path(root: &Path, p: &str) -> Result<PathBuf, String> {
     let trimmed = p.trim_start_matches("./").trim_start_matches(".\\");
     let full = root.join(trimmed);
     let canon = full
@@ -120,7 +120,76 @@ pub fn label(name: &str, args: &Value) -> String {
     }
 }
 
-pub fn run(root: &Path, name: &str, args_json: &Value, default_base: Base) -> String {
+/// Names that usually hold keys or passwords. Examples and templates are allowed.
+pub fn looks_secret(path: &str) -> bool {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    if name.starts_with(".env") {
+        return ![".env.example", ".env.sample", ".env.template"].contains(&name.as_str());
+    }
+    let exact = [
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        "credentials.json",
+        ".git-credentials",
+    ];
+    let keys = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
+    let ext = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"];
+    exact.contains(&name.as_str())
+        || keys.contains(&name.as_str())
+        || ext.iter().any(|e| name.ends_with(e))
+}
+
+fn is_ignored(root: &Path, rel: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["check-ignore", "-q", "--no-index", "--", rel])
+        .stdin(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+const HIDDEN: &str = "is ignored by git or looks like a secret, so ezcode does not send it to the AI \
+(the user can allow it with ai_read_secrets = true)";
+
+/// Replace the diff of every secret-looking file with one line saying it is hidden.
+fn redact_diff(raw: &str) -> String {
+    let mut out = String::new();
+    let mut hide = false;
+    for line in raw.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let path = rest.trim_end().rsplit_once(" b/").map_or(rest, |x| x.1);
+            hide = looks_secret(path);
+            if hide {
+                out.push_str(&format!("diff --git {}: {HIDDEN}\n", rest.trim_end()));
+            }
+        }
+        if !hide {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub fn run(root: &Path, name: &str, args_json: &Value, default_base: &Base) -> String {
+    run_with(root, name, args_json, default_base, false)
+}
+
+/// Run one AI tool. Unless `allow_secrets`, gitignored and secret-looking files are
+/// refused, left out of search results, and hidden in diffs.
+pub fn run_with(
+    root: &Path,
+    name: &str,
+    args_json: &Value,
+    default_base: &Base,
+    allow_secrets: bool,
+) -> String {
     let s = |k: &str| args_json.get(k).and_then(Value::as_str).map(str::to_string);
     let n = |k: &str| args_json.get(k).and_then(Value::as_u64);
     let out = (|| -> Result<String, String> {
@@ -128,6 +197,10 @@ pub fn run(root: &Path, name: &str, args_json: &Value, default_base: Base) -> St
             "read_file" => {
                 let path = s("path").ok_or("missing path")?;
                 let full = safe_path(root, &path)?;
+                let rel_path = rel(root, &full);
+                if !allow_secrets && (looks_secret(&rel_path) || is_ignored(root, &rel_path)) {
+                    return Err(format!("{rel_path} {HIDDEN}"));
+                }
                 let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
                 if bytes.contains(&0) {
                     return Err("binary file".into());
@@ -177,7 +250,15 @@ pub fn run(root: &Path, name: &str, args_json: &Value, default_base: Base) -> St
                     gargs.extend(["--", &p]);
                 }
                 let out = run_git(root, &gargs);
-                Ok(out.lines().take(120).collect::<Vec<_>>().join("\n"))
+                let keep = |l: &&str| {
+                    allow_secrets || l.split_once(':').is_none_or(|(p, _)| !looks_secret(p))
+                };
+                Ok(out
+                    .lines()
+                    .filter(keep)
+                    .take(120)
+                    .collect::<Vec<_>>()
+                    .join("\n"))
             }
             "git_diff" => {
                 let base = match s("base").as_deref() {
@@ -186,12 +267,17 @@ pub fn run(root: &Path, name: &str, args_json: &Value, default_base: Base) -> St
                     Some("last_commit") => Base::LastCommit,
                     Some("branch") => Base::Branch,
                     Some("worktree") => Base::Worktree,
-                    _ => default_base,
+                    _ => default_base.clone(),
                 };
-                let raw = git::raw_diff(root, base);
-                Ok(match s("path") {
+                let raw = git::raw_diff(root, &base);
+                let out = match s("path") {
                     Some(p) => filter_diff(&raw, &p),
                     None => raw,
+                };
+                Ok(if allow_secrets {
+                    out
+                } else {
+                    redact_diff(&out)
                 })
             }
             "git_log" => {
@@ -213,7 +299,12 @@ pub fn run(root: &Path, name: &str, args_json: &Value, default_base: Base) -> St
                 if let Some(p) = &p {
                     a.extend(["--", p]);
                 }
-                Ok(run_git(root, &a))
+                let out = run_git(root, &a);
+                Ok(if allow_secrets {
+                    out
+                } else {
+                    redact_diff(&out)
+                })
             }
             _ => Err(format!("unknown tool {name}")),
         }
@@ -255,22 +346,139 @@ mod tests {
             &root,
             "read_file",
             &json!({"path": "Cargo.toml", "end": 2}),
-            Base::Worktree,
+            &Base::Worktree,
         );
         assert!(ok.contains("[package]"), "{ok}");
         let bad = run(
             &root,
             "read_file",
             &json!({"path": "../../etc/passwd"}),
-            Base::Worktree,
+            &Base::Worktree,
         );
         assert!(bad.starts_with("error"), "{bad}");
         let bad = run(
             &root,
             "git_show",
             &json!({"rev": "--output=x"}),
-            Base::Worktree,
+            &Base::Worktree,
         );
         assert!(bad.starts_with("error"), "{bad}");
+    }
+
+    #[test]
+    fn filter_diff_keeps_only_requested_file() {
+        let raw = "diff --git a/a.rs b/a.rs\n+a\ndiff --git a/b.rs b/b.rs\n+b\n";
+        assert_eq!(filter_diff(raw, "./b.rs"), "diff --git a/b.rs b/b.rs\n+b\n");
+        assert!(filter_diff(raw, "c.rs").starts_with("no diff for c.rs"));
+    }
+
+    #[test]
+    fn search_path_is_confined_and_unknown_tools_error() {
+        let root = std::env::current_dir().unwrap();
+        let bad = run(
+            &root,
+            "search",
+            &json!({"pattern": "x", "path": ".."}),
+            &Base::Worktree,
+        );
+        assert!(bad.starts_with("error"), "{bad}");
+        let bad = run(&root, "rm_rf", &json!({}), &Base::Worktree);
+        assert!(bad.starts_with("error: unknown tool"), "{bad}");
+        let missing = run(&root, "read_file", &json!({}), &Base::Worktree);
+        assert_eq!(missing, "error: missing path");
+    }
+
+    #[test]
+    fn trunc_caps_output_and_marks_empty() {
+        assert_eq!(trunc("  \n".into()), "(no output)");
+        let long = trunc("x".repeat(MAX_OUT + 10));
+        assert!(long.ends_with("…[truncated]"));
+        assert!(long.len() < MAX_OUT + 20);
+    }
+
+    #[test]
+    fn secrets_and_ignored_files_stay_away_from_the_ai() {
+        for p in [
+            ".env",
+            "app/.env.local",
+            "certs/server.pem",
+            "id_ed25519",
+            ".npmrc",
+            "x.KEY",
+        ] {
+            assert!(looks_secret(p), "{p}");
+        }
+        for p in [
+            ".env.example",
+            "src/env.rs",
+            "id_ed25519.pub",
+            "keys.md",
+            "README.md",
+        ] {
+            assert!(!looks_secret(p), "{p}");
+        }
+
+        let d = std::env::temp_dir().join(format!("ezcode-sec-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(d.join(".gitignore"), "local.txt\n").unwrap();
+        std::fs::write(d.join(".env"), "TOKEN=SECRET123\n").unwrap();
+        std::fs::write(d.join(".env.example"), "TOKEN=\n").unwrap();
+        std::fs::write(d.join("local.txt"), "mine\n").unwrap();
+        std::fs::write(d.join("a.rs"), "// uses TOKEN\n").unwrap();
+        git(&["add", ".gitignore", ".env", ".env.example", "a.rs"]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(d.join(".env"), "TOKEN=SECRET456\n").unwrap();
+
+        let read = |p: &str, allow: bool| {
+            run_with(&d, "read_file", &json!({"path": p}), &Base::Worktree, allow)
+        };
+        assert!(
+            read(".env", false).contains("does not send it"),
+            "{}",
+            read(".env", false)
+        );
+        assert!(read("local.txt", false).contains("ignored by git"));
+        assert!(read(".env.example", false).contains("TOKEN="));
+        assert!(read("a.rs", false).contains("uses TOKEN"));
+        assert!(
+            read(".env", true).contains("SECRET456"),
+            "the switch allows it"
+        );
+
+        let found = run_with(
+            &d,
+            "search",
+            &json!({"pattern": "TOKEN"}),
+            &Base::Worktree,
+            false,
+        );
+        assert!(
+            found.contains("a.rs") && !found.contains("SECRET"),
+            "{found}"
+        );
+        let diff = run_with(&d, "git_diff", &json!({}), &Base::Worktree, false);
+        assert!(diff.contains(".env") && !diff.contains("SECRET"), "{diff}");
+        let show = run_with(
+            &d,
+            "git_show",
+            &json!({"rev": "HEAD"}),
+            &Base::Worktree,
+            false,
+        );
+        assert!(
+            show.contains("a.rs") && !show.contains("SECRET123"),
+            "{show}"
+        );
+        std::fs::remove_dir_all(&d).ok();
     }
 }

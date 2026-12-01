@@ -20,7 +20,9 @@ pub fn setup_help() -> String {
 }
 
 pub enum Ev {
-    /// intermediate or final assistant text
+    /// a piece of assistant text as it streams in
+    Delta(String),
+    /// the whole assistant text of one reply (replaces the streamed pieces)
     Text(String),
     /// a tool call being executed (short label)
     Tool(String),
@@ -29,11 +31,58 @@ pub enum Ev {
     Err(String),
 }
 
+/// Old tool output longer than this is cut to a preview when the history is re-sent.
+const OLD_TOOL_KEEP: usize = 1_200;
+/// Drop the oldest turns while the history is larger than this many characters.
+const HISTORY_MAX: usize = 120_000;
+
+/// Make the history cheaper to re-send. Before the newest user message, tool output is
+/// cut to a preview and `[IDE context]` blocks are removed. Then, while it is still too
+/// big, the oldest whole turns (a user message and everything after it, up to the next
+/// one) are dropped, so tool results always stay with the call that asked for them.
+pub fn compact(msgs: &mut Vec<Value>) {
+    let Some(last_user) = msgs.iter().rposition(|m| m["role"] == "user") else {
+        return;
+    };
+    for m in &mut msgs[..last_user] {
+        let Some(text) = m["content"].as_str() else {
+            continue;
+        };
+        let cut = match m["role"].as_str() {
+            Some("tool") if text.chars().count() > OLD_TOOL_KEEP => {
+                let keep: String = text.chars().take(OLD_TOOL_KEEP).collect();
+                Some(format!(
+                    "{keep}\n…[older tool output trimmed; call the tool again if you need it]"
+                ))
+            }
+            Some("user") => text
+                .find("\n\n[IDE context]")
+                .map(|i| format!("{}\n\n[IDE context trimmed]", &text[..i])),
+            _ => None,
+        };
+        if let Some(c) = cut {
+            m["content"] = json!(c);
+        }
+    }
+    let size = |ms: &[Value]| ms.iter().map(|m| m.to_string().len()).sum::<usize>();
+    let first = usize::from(msgs.first().is_some_and(|m| m["role"] == "system"));
+    while size(msgs) > HISTORY_MAX {
+        let users: Vec<usize> = (first..msgs.len())
+            .filter(|&i| msgs[i]["role"] == "user")
+            .collect();
+        let (Some(&a), Some(&b)) = (users.first(), users.get(1)) else {
+            break;
+        };
+        msgs.drain(a..b);
+    }
+}
+
 pub fn system_prompt(repo: &str, branch: &str) -> String {
     format!(
         "You are the AI assistant inside ezcode, a terminal IDE for reading code. The user mostly reviews changes made by coding agents, so the diff matters most. \
 Repository: {repo} (branch {branch}). You have read-only tools (read_file, list_files, search, git_diff, git_log, git_show); use them to verify before claiming things, \
-rather than guessing. You cannot modify files. Be concise and concrete. Cite code as `path:line` (repo-relative) so the user can jump to it. \
+rather than guessing. You cannot modify files, but you can propose edits: write each as a block of `@@@ EDIT <path>`, the exact existing lines (must appear once in the file), `@@@ WITH`, the replacement lines, then `@@@ END`. The user sees each block as a diff and applies it or not. \
+To flag an issue for the user's review list, write `@@@ NOTE path:line short description` on its own line. Be concise and concrete. Cite code as `path:line` (repo-relative) so the user can jump to it. \
 Each user message may end with an [IDE context] block describing what the user is currently looking at."
     )
 }
@@ -58,7 +107,7 @@ pub fn spawn(
                 let _ = tx.send(Ev::Err("cancelled".into()));
                 return;
             }
-            let body = json!({"model": cfg.model, "messages": msgs, "tools": tools::specs()});
+            let body = json!({"model": cfg.model, "messages": msgs, "tools": tools::specs(), "stream": true});
             let mut req = agent.post(&url).header("Content-Type", "application/json");
             if !cfg.api_key.is_empty() {
                 req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
@@ -70,23 +119,13 @@ pub fn spawn(
                     return;
                 }
             };
-            let status = resp.status().as_u16();
-            let v: Value = match resp.body_mut().read_json() {
-                Ok(v) => v,
+            let msg = match read_reply(&mut resp, &tx, &cancel) {
+                Ok(m) => m,
                 Err(e) => {
-                    let _ = tx.send(Ev::Err(format!("bad response (HTTP {status}): {e}")));
+                    let _ = tx.send(Ev::Err(e));
                     return;
                 }
             };
-            if status >= 400 {
-                let m = v["error"]["message"]
-                    .as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| v.to_string());
-                let _ = tx.send(Ev::Err(format!("HTTP {status}: {m}")));
-                return;
-            }
-            let msg = v["choices"][0]["message"].clone();
             if msg.is_null() {
                 let _ = tx.send(Ev::Err("empty response from model".into()));
                 return;
@@ -112,7 +151,7 @@ pub fn spawn(
                     .and_then(|a| serde_json::from_str(a).ok())
                     .unwrap_or_else(|| json!({}));
                 let _ = tx.send(Ev::Tool(tools::label(&name, &args)));
-                let out = tools::run(&root, &name, &args, base);
+                let out = tools::run_with(&root, &name, &args, &base, cfg.read_secrets);
                 msgs.push(json!({"role": "tool", "tool_call_id": c["id"], "content": out}));
             }
             if step == MAX_STEPS - 1 {
@@ -122,4 +161,166 @@ pub fn spawn(
             }
         }
     });
+}
+
+/// Read one model reply. Streams `text/event-stream` answers piece by piece (sending
+/// `Ev::Delta`), and falls back to a plain JSON body for servers that do not stream.
+/// Returns the assistant message with any tool calls put back together.
+fn read_reply(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> Result<Value, String> {
+    let status = resp.status().as_u16();
+    let streaming = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("text/event-stream"));
+    if status >= 400 || !streaming {
+        let v: Value = resp
+            .body_mut()
+            .read_json()
+            .map_err(|e| format!("bad response (HTTP {status}): {e}"))?;
+        if status >= 400 {
+            let m = v["error"]["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| v.to_string());
+            return Err(format!("HTTP {status}: {m}"));
+        }
+        return Ok(v["choices"][0]["message"].clone());
+    }
+    let mut content = String::new();
+    let mut calls: Vec<Value> = vec![];
+    let reader = std::io::BufReader::new(resp.body_mut().as_reader());
+    for line in std::io::BufRead::lines(reader) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let line = line.map_err(|e| format!("stream broke off: {e}"))?;
+        let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            continue;
+        };
+        if let Some(m) = v["error"]["message"].as_str() {
+            return Err(format!("stream error: {m}"));
+        }
+        merge_delta(&v["choices"][0]["delta"], &mut content, &mut calls, tx);
+    }
+    let mut msg = json!({"role": "assistant", "content": content});
+    if !calls.is_empty() {
+        msg["tool_calls"] = Value::Array(calls);
+    }
+    Ok(msg)
+}
+
+/// Add one streamed delta: text goes to `content` (and the UI), tool-call pieces are
+/// joined by their `index`.
+fn merge_delta(d: &Value, content: &mut String, calls: &mut Vec<Value>, tx: &Sender<Ev>) {
+    if let Some(c) = d["content"].as_str().filter(|c| !c.is_empty()) {
+        content.push_str(c);
+        let _ = tx.send(Ev::Delta(c.to_string()));
+    }
+    for tc in d["tool_calls"].as_array().into_iter().flatten() {
+        let i = tc["index"].as_u64().map_or(calls.len(), |i| i as usize);
+        while calls.len() <= i {
+            calls.push(
+                json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}}),
+            );
+        }
+        let call = &mut calls[i];
+        if let Some(id) = tc["id"].as_str() {
+            call["id"] = json!(id);
+        }
+        for key in ["name", "arguments"] {
+            if let Some(piece) = tc["function"][key].as_str() {
+                let joined = format!("{}{piece}", call["function"][key].as_str().unwrap_or(""));
+                call["function"][key] = json!(joined);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_streamed_text_and_tool_call_pieces() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (mut content, mut calls) = (String::new(), vec![]);
+        for d in [
+            json!({"content": "Let me "}),
+            json!({"content": "look."}),
+            json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_", "arguments": "{\"pa"}}]}),
+            json!({"tool_calls": [{"index": 0, "function": {"name": "file", "arguments": "th\":\"a.rs\"}"}}]}),
+            json!({"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "git_log", "arguments": "{}"}}]}),
+            json!({"role": "assistant"}),
+        ] {
+            merge_delta(&d, &mut content, &mut calls, &tx);
+        }
+        assert_eq!(content, "Let me look.");
+        let pieces: Vec<String> = rx
+            .try_iter()
+            .map(|e| match e {
+                Ev::Delta(s) => s,
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(pieces, vec!["Let me ", "look."]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "c1");
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"path\":\"a.rs\"}");
+        assert_eq!(calls[1]["function"]["name"], "git_log");
+    }
+
+    #[test]
+    fn compact_trims_old_tool_output_and_context_and_keeps_pairs() {
+        let big = "x".repeat(5_000);
+        let mut msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": format!("first\n\n[IDE context]\n{big}")}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": big}),
+            json!({"role": "assistant", "content": "done"}),
+            json!({"role": "user", "content": format!("second\n\n[IDE context]\n{big}")}),
+        ];
+        compact(&mut msgs);
+        assert_eq!(msgs[1]["content"], "first\n\n[IDE context trimmed]");
+        let tool = msgs[3]["content"].as_str().unwrap();
+        assert!(tool.len() < 1_400 && tool.ends_with("call the tool again if you need it]"));
+        assert!(
+            msgs[5]["content"].as_str().unwrap().len() > 5_000,
+            "newest message untouched"
+        );
+
+        let mut many = vec![json!({"role": "system", "content": "sys"})];
+        for i in 0..40 {
+            many.push(json!({"role": "user", "content": format!("q{i}")}));
+            many.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}")}]}));
+            many.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "y".repeat(1_000)}));
+            many.push(json!({"role": "assistant", "content": "z".repeat(4_000)}));
+        }
+        compact(&mut many);
+        let total: usize = many.iter().map(|m| m.to_string().len()).sum();
+        assert!(total <= HISTORY_MAX, "{total}");
+        assert_eq!(many[0]["role"], "system");
+        assert_eq!(many[1]["role"], "user", "starts on a whole turn");
+        assert_eq!(many.last().unwrap()["content"], "z".repeat(4_000));
+        for (i, m) in many.iter().enumerate() {
+            if m["role"] == "tool" {
+                assert!(
+                    many[i - 1]["tool_calls"].is_array(),
+                    "tool result kept with its call"
+                );
+            }
+        }
+    }
 }

@@ -180,6 +180,31 @@ pub fn resolve(root: &Path, rel_path: &str, cfg: &AppConfig) -> Formatter {
 
 /// Format `content` using the resolved formatter for `rel_path`.
 /// Returns `Ok((formatted_text, formatter_name))` or `Err(message)`.
+/// What the repository itself would make ezcode run to format `rel_path`, if anything:
+/// a custom command from the repository's `.ezcode`, or a program inside the repository.
+/// Commands from your global config and formatters on your `PATH` return `None`.
+pub fn repo_program(root: &Path, rel_path: &str, cfg: &AppConfig) -> Option<String> {
+    match resolve(root, rel_path, cfg) {
+        Formatter::Custom(cmd) => {
+            let ext = ext_of(rel_path);
+            let key = [ext.as_str(), "*", "default"]
+                .into_iter()
+                .find(|k| cfg.formatters.contains_key(*k))?;
+            cfg.repo_formatters
+                .contains(key)
+                .then(|| format!("{cmd}   (from the repository's .ezcode)"))
+        }
+        Formatter::Preset(name) => {
+            let bin = find_bin(root, name)?;
+            bin.starts_with(root.join("node_modules")).then(|| {
+                let rel = bin.strip_prefix(root).unwrap_or(&bin);
+                format!("{}   (inside the repository)", rel.display())
+            })
+        }
+        Formatter::None => None,
+    }
+}
+
 pub fn format_buffer(
     root: &Path,
     rel_path: &str,
@@ -313,5 +338,39 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn repo_program_flags_only_repo_controlled_formatters() {
+        let root = std::env::temp_dir().join(format!("ezcode-rp-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.formatters.insert("txt".into(), "tr a-z A-Z".into());
+        cfg.formatters.insert("sql".into(), "sql-formatter".into());
+        cfg.repo_formatters.insert("txt".into());
+        let txt = repo_program(&root, "notes.txt", &cfg).expect("repo command asks");
+        assert!(
+            txt.starts_with("tr a-z A-Z") && txt.contains(".ezcode"),
+            "{txt}"
+        );
+        assert_eq!(
+            repo_program(&root, "q.sql", &cfg),
+            None,
+            "global command never asks"
+        );
+        assert_eq!(repo_program(&root, "x.unknown", &cfg), None);
+
+        let bin = if cfg!(windows) {
+            "prettier.cmd"
+        } else {
+            "prettier"
+        };
+        std::fs::write(root.join("node_modules/.bin").join(bin), "").unwrap();
+        let css = repo_program(&root, "a.css", &cfg).expect("repo program asks");
+        assert!(
+            css.contains("node_modules") && css.contains("inside the repository"),
+            "{css}"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }

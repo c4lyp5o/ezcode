@@ -97,7 +97,7 @@ impl FileDiff {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Base {
     /// working tree vs HEAD (staged + unstaged + untracked): what an agent changed
     Worktree,
@@ -106,6 +106,8 @@ pub enum Base {
     LastCommit,
     /// working tree vs merge-base with main/master
     Branch,
+    /// any `git diff` range, such as `main...HEAD` or `a..b` (read-only)
+    Compare(String),
 }
 
 impl Base {
@@ -117,17 +119,18 @@ impl Base {
         Base::Branch,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Base::Worktree => "all changes vs HEAD",
-            Base::Staged => "staged",
-            Base::Unstaged => "unstaged",
-            Base::LastCommit => "last commit",
-            Base::Branch => "branch vs main",
+            Base::Worktree => "all changes vs HEAD".into(),
+            Base::Staged => "staged".into(),
+            Base::Unstaged => "unstaged".into(),
+            Base::LastCommit => "last commit".into(),
+            Base::Branch => "branch vs main".into(),
+            Base::Compare(spec) => format!("compare {spec}"),
         }
     }
 
-    fn has_untracked(self) -> bool {
+    fn has_untracked(&self) -> bool {
         matches!(self, Base::Worktree | Base::Unstaged | Base::Branch)
     }
 }
@@ -153,6 +156,44 @@ pub fn toplevel(dir: &Path) -> Option<std::path::PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(|s| s.trim().into())
 }
 
+/// File inside the git dir (for ezcode state), so it never shows up as a change.
+pub fn git_dir_file(root: &Path, name: &str) -> Option<std::path::PathBuf> {
+    git(root, &["rev-parse", "--absolute-git-dir"])
+        .map(|s| std::path::PathBuf::from(s.trim()).join(name))
+}
+
+fn viewed_file(root: &Path) -> Option<std::path::PathBuf> {
+    git_dir_file(root, "ezcode-viewed")
+}
+
+/// Load reviewed marks saved as `<hash> <path>` lines. Missing or bad lines are skipped.
+pub fn load_viewed(root: &Path) -> std::collections::HashMap<String, u64> {
+    let Some(text) = viewed_file(root).and_then(|f| std::fs::read_to_string(f).ok()) else {
+        return Default::default();
+    };
+    text.lines()
+        .filter_map(|l| {
+            let (h, p) = l.trim_end_matches('\r').split_once(' ')?;
+            Some((p.to_string(), h.parse().ok()?))
+        })
+        .filter(|(p, _): &(String, u64)| !p.is_empty())
+        .collect()
+}
+
+pub fn save_viewed(
+    root: &Path,
+    viewed: &std::collections::HashMap<String, u64>,
+) -> std::io::Result<()> {
+    let file = viewed_file(root).ok_or_else(|| std::io::Error::other("no git dir"))?;
+    let mut lines: Vec<String> = viewed.iter().map(|(p, h)| format!("{h} {p}")).collect();
+    lines.sort();
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    std::fs::write(file, text)
+}
+
 pub fn branch_name(root: &Path) -> String {
     git(root, &["rev-parse", "--abbrev-ref", "HEAD"])
         .map(|s| s.trim().to_string())
@@ -175,7 +216,7 @@ fn merge_base(root: &Path) -> Option<String> {
 }
 
 /// Raw diff text for the given base (empty when nothing to show).
-pub fn raw_diff(root: &Path, base: Base) -> String {
+pub fn raw_diff(root: &Path, base: &Base) -> String {
     let head = has_rev(root, "HEAD");
     let common = ["diff", "--no-color", "--no-ext-diff", "-M", "-U4"];
     let mut args: Vec<&str> = common.to_vec();
@@ -205,8 +246,234 @@ pub fn raw_diff(root: &Path, base: Base) -> String {
             owned = merge_base(root).unwrap_or_else(|| "HEAD".into());
             args.push(&owned);
         }
+        Base::Compare(spec) => args.push(spec),
     }
     git(root, &args).unwrap_or_default()
+}
+
+/// Build a patch holding only hunk `idx` of `path` from raw `git diff` output.
+/// Line endings are kept exactly. Returns the patch and that hunk's `@@` header.
+pub fn hunk_patch(raw: &str, path: &str, idx: usize) -> Option<(String, String)> {
+    let mut sections: Vec<String> = vec![];
+    for line in raw.split_inclusive('\n') {
+        if line.starts_with("diff --git ") || sections.is_empty() {
+            sections.push(String::new());
+        }
+        sections.last_mut()?.push_str(line);
+    }
+    let section = sections
+        .into_iter()
+        .find(|s| parse_diff(s).first().is_some_and(|f| f.path == path))?;
+    let mut header = String::new();
+    let mut hunks: Vec<String> = vec![];
+    for line in section.split_inclusive('\n') {
+        if line.starts_with("@@") {
+            hunks.push(String::new());
+        }
+        match hunks.last_mut() {
+            Some(h) => h.push_str(line),
+            None => header.push_str(line),
+        }
+    }
+    let hunk = hunks.get(idx)?;
+    let head = hunk.lines().next().unwrap_or("").trim_end().to_string();
+    Some((format!("{header}{hunk}"), head))
+}
+
+/// Keep only the picked lines of a one-hunk patch from `hunk_patch`. `picked` holds
+/// indexes into the hunk's lines (as `parse_diff` numbers them).
+///
+/// For staging (`reverse == false`) an unpicked `-` line becomes context and an unpicked
+/// `+` line is dropped. For discarding or unstaging, applied with `-R`, it is the other
+/// way round. Line endings are kept. `None` if no picked line is a change.
+pub fn partial_hunk(
+    patch: &str,
+    picked: &std::collections::HashSet<usize>,
+    reverse: bool,
+) -> Option<String> {
+    let at = patch.find("\n@@")? + 1;
+    let (head, hunk) = patch.split_at(at);
+    let mut lines = hunk.split_inclusive('\n');
+    let header = lines.next()?;
+    let (old_start, new_start) = parse_range(header);
+    let tail = header.splitn(3, "@@").nth(2).unwrap_or("\n");
+    let (mut body, mut old_n, mut new_n, mut changes) = (String::new(), 0u32, 0u32, 0);
+    let (mut idx, mut kept_last) = (0usize, false);
+    for l in lines {
+        let (kind, rest) = match l.chars().next() {
+            Some('\\') => {
+                if kept_last {
+                    body.push_str(l);
+                }
+                continue;
+            }
+            Some(c @ ('+' | '-' | ' ')) => (c, &l[1..]),
+            _ => (' ', l),
+        };
+        let pick = picked.contains(&idx);
+        idx += 1;
+        let out = match (kind, pick, reverse) {
+            (' ', _, _) => Some(' '),
+            ('+', true, _) | ('-', true, _) => {
+                changes += 1;
+                Some(kind)
+            }
+            ('-', false, false) | ('+', false, true) => Some(' '),
+            _ => None,
+        };
+        kept_last = out.is_some();
+        if let Some(c) = out {
+            body.push(c);
+            body.push_str(rest);
+            match c {
+                '-' => old_n += 1,
+                '+' => new_n += 1,
+                _ => {
+                    old_n += 1;
+                    new_n += 1;
+                }
+            }
+        }
+    }
+    (changes > 0)
+        .then(|| format!("{head}@@ -{old_start},{old_n} +{new_start},{new_n} @@{tail}{body}"))
+}
+
+/// Run `git apply` with `patch` on stdin.
+pub fn apply(root: &Path, patch: &str, args: &[&str]) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["apply", "--whitespace=nowarn"])
+        .args(args)
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git apply failed: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("git apply: no stdin")?
+        .write_all(patch.as_bytes())
+        .map_err(|e| format!("git apply failed: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git apply failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(err.lines().next().unwrap_or("git apply failed").to_string())
+    }
+}
+
+/// Turn user input into a diff range. One ref `R` becomes `R...HEAD` (what a pull
+/// request shows); `A..B` and `A...B` are kept. Every ref must exist.
+pub fn compare_spec(root: &Path, input: &str) -> Result<String, String> {
+    let input = input.trim();
+    let (sides, spec) = if let Some((a, b)) = input.split_once("...") {
+        (vec![a, b], input.to_string())
+    } else if let Some((a, b)) = input.split_once("..") {
+        (vec![a, b], input.to_string())
+    } else {
+        (vec![input], format!("{input}...HEAD"))
+    };
+    if sides.iter().all(|s| s.is_empty()) {
+        return Err("type a branch, tag or commit".into());
+    }
+    for side in sides.iter().filter(|s| !s.is_empty()) {
+        if side.starts_with('-') || side.chars().any(char::is_whitespace) {
+            return Err(format!("invalid ref: {side}"));
+        }
+        if !has_rev(root, &format!("{side}^{{commit}}")) {
+            return Err(format!("unknown ref: {side}"));
+        }
+    }
+    Ok(spec)
+}
+
+/// Local branches, remote branches and tags, for completion.
+pub fn refs(root: &Path) -> Vec<String> {
+    git(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )
+    .map(|s| {
+        s.lines()
+            .filter(|l| !l.ends_with("/HEAD"))
+            .map(String::from)
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// True when the index differs from HEAD (there is something to commit).
+pub fn has_staged(root: &Path) -> bool {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "--cached", "--quiet"])
+        .stdin(std::process::Stdio::null())
+        .status();
+    out.is_ok_and(|s| s.code() == Some(1))
+}
+
+/// One line such as "2 files changed, 5 insertions(+), 1 deletion(-)".
+pub fn staged_stat(root: &Path) -> String {
+    let base = if has_rev(root, "HEAD") {
+        "HEAD"
+    } else {
+        EMPTY_TREE
+    };
+    git(root, &["diff", "--cached", "--shortstat", base])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// `git commit -F -` with `message` on stdin. Hooks run as usual.
+/// Returns "<short hash> <subject>" of the new commit.
+pub fn commit(root: &Path, message: &str) -> Result<String, String> {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["commit", "-q", "-F", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git commit failed: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or("git commit: no stdin")?
+        .write_all(message.as_bytes())
+        .map_err(|e| format!("git commit failed: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git commit failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let out_s = String::from_utf8_lossy(&out.stdout);
+        let line = err
+            .lines()
+            .chain(out_s.lines())
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("git commit failed");
+        return Err(line.trim().to_string());
+    }
+    Ok(git(root, &["log", "-1", "--format=%h %s"])
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default())
 }
 
 pub fn untracked(root: &Path) -> Vec<String> {
@@ -229,7 +496,7 @@ pub fn all_files(root: &Path) -> Vec<String> {
 }
 
 /// Returns (files, fingerprint). The fingerprint changes whenever visible content changes.
-pub fn load(root: &Path, base: Base) -> (Vec<FileDiff>, u64) {
+pub fn load(root: &Path, base: &Base) -> (Vec<FileDiff>, u64) {
     let raw = raw_diff(root, base);
     let mut fp = DefaultHasher::new();
     raw.hash(&mut fp);
@@ -447,5 +714,81 @@ mod tests {
         assert_eq!(l[2].new, Some(2));
         assert_eq!(l[1].emph, Some((8, 9)));
         assert_eq!(f[1].status, Status::Added);
+    }
+
+    #[test]
+    fn parses_rename_delete_and_binary() {
+        let d = "diff --git a/old.rs b/new.rs\nsimilarity index 90%\nrename from old.rs\nrename to new.rs\n\
+diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n\
+diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
+        let f = parse_diff(d);
+        assert_eq!(f.len(), 3);
+        assert_eq!(f[0].status, Status::Renamed);
+        assert_eq!(f[0].path, "new.rs");
+        assert_eq!(f[0].old_path.as_deref(), Some("old.rs"));
+        assert_eq!(f[1].status, Status::Deleted);
+        assert_eq!(f[1].path, "gone.txt");
+        assert_eq!((f[1].adds, f[1].dels), (0, 1));
+        assert!(f[2].binary);
+        assert!(f[2].hunks.is_empty());
+    }
+
+    #[test]
+    fn skips_no_newline_marker_and_expands_tabs() {
+        let d = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -5 +5 @@\n-old\n\\ No newline at end of file\n+\tnew\r\n";
+        let f = parse_diff(d);
+        let l = &f[0].hunks[0].lines;
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[0].old, l[1].new), (Some(5), Some(5)));
+        assert_eq!(l[1].text, "    new");
+        assert_eq!(l[0].emph, None, "fully rewritten lines get no emphasis");
+    }
+
+    #[test]
+    fn hunk_patch_picks_one_hunk_and_keeps_crlf() {
+        let raw = "diff --git a/x.txt b/x.txt\nindex 1..2 100644\n--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-a\r\n+b\r\n@@ -9 +9 @@\n-c\r\n+d\r\n\
+diff --git a/y.txt b/y.txt\n--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-e\n+f\n";
+        let (p, h) = hunk_patch(raw, "x.txt", 1).unwrap();
+        assert_eq!(h, "@@ -9 +9 @@");
+        assert_eq!(
+            p,
+            "diff --git a/x.txt b/x.txt\nindex 1..2 100644\n--- a/x.txt\n+++ b/x.txt\n@@ -9 +9 @@\n-c\r\n+d\r\n"
+        );
+        let (p, _) = hunk_patch(raw, "y.txt", 0).unwrap();
+        assert!(p.starts_with("diff --git a/y.txt") && p.ends_with("+f\n"));
+        assert!(hunk_patch(raw, "x.txt", 2).is_none());
+        assert!(hunk_patch(raw, "z.txt", 0).is_none());
+    }
+
+    #[test]
+    fn partial_hunk_keeps_only_picked_lines() {
+        let p = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn\n-a\r\n+A\r\n b\r\n-c\r\n+C\r\n";
+        let pick: std::collections::HashSet<usize> = [0, 1].into();
+        assert_eq!(
+            partial_hunk(p, &pick, false).unwrap(),
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn\n-a\r\n+A\r\n b\r\n c\r\n"
+        );
+        let pick: std::collections::HashSet<usize> = [3, 4].into();
+        assert_eq!(
+            partial_hunk(p, &pick, true).unwrap(),
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@ fn\n A\r\n b\r\n-c\r\n+C\r\n"
+        );
+        let pick: std::collections::HashSet<usize> = [1].into();
+        assert_eq!(
+            partial_hunk(p, &pick, false).unwrap(),
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,4 @@ fn\n a\r\n+A\r\n b\r\n c\r\n"
+        );
+        assert!(
+            partial_hunk(p, &[2].into(), false).is_none(),
+            "context only"
+        );
+    }
+
+    #[test]
+    fn hash_changes_with_content() {
+        let a = parse_diff(D);
+        let b = parse_diff(&D.replace("let a = 2;", "let a = 3;"));
+        assert_ne!(a[0].hash, b[0].hash);
+        assert_eq!(a[1].hash, b[1].hash);
     }
 }

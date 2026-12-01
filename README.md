@@ -1,102 +1,308 @@
 # ezcode
 
+ezcode is a code review tool that runs in your terminal. It opens on what changed in your
+git repository, so you can read what a coding agent did, keep the good parts and throw away
+the rest. You can also edit and format files, and ask an AI about the code.
+
+It is one program with nothing else to install, for Windows, Linux and macOS.
+
 [![test](https://github.com/c4lyp5o/ezcode/actions/workflows/test.yml/badge.svg)](https://github.com/c4lyp5o/ezcode/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A diff-first terminal IDE in Rust. Opens on the git diff so you can review coding agent changes, edit files with formatters, and ask an AI assistant about the repository.
-
-Single binary. Runs on Windows, Linux, and macOS.
-
 ## What it does
 
-- **Diff-first view** — opens on all changes vs `HEAD` (staged, unstaged, and untracked). Switch between unified and side-by-side (`s`) with syntax highlighting and intra-line emphasis.
-- **Five diff bases** — cycle with `b` / `B` across all vs `HEAD`, staged, unstaged, last commit, and branch vs main. Mark files reviewed with `v`; marks reset automatically if a file changes again.
-- **Built-in editor** — press `i` to edit at the cursor line. Preserves `CRLF`/`LF` line endings, supports undo/redo (`Ctrl+Z`/`Ctrl+Y`), auto-indent, paste, and mouse cursor placement.
-- **Formatters** — auto-detects Biome, Prettier, `rustfmt`, `gofmt`, `ruff`, `black`, `clang-format`, and `shfmt`, or runs any custom stdin-to-stdout command. Press `Ctrl+F` (or `F`) to format, or enable `format_on_save`.
-- **AI assistant** — press `a` for an OpenAI-compatible chat panel with a read-only agentic tool loop (`read_file`, `list_files`, `search`, `git_diff`, `git_log`, `git_show`). Jump to `path:line` references with `1`–`9`.
-- **Dark and light themes** — dark by default; press `t` to switch to light.
+- **Opens on the changes.** Every change since your last commit, staged or not, and new
+  files too. `s` shows old and new side by side.
+- **Keep or throw away each change.** `y` stages a block of changed lines, `x` throws it
+  away. `V` lets you pick single lines. Line endings stay exactly as they were.
+- **Commits without leaving.** `C` commits what you staged. `Tab` asks the AI to draft the
+  message from the staged changes, and you edit it first.
+- **Remembers what you reviewed.** `v` marks a file reviewed. The mark stays after you
+  quit, and clears if the file changes again.
+- **Compares branches.** `c` shows what changed since another branch, tag or commit, like
+  a pull request. No checkout needed.
+- **Notes for your agent.** `m` leaves a note on a line. `M` copies all notes as one
+  prompt to paste into your coding agent.
+- **An AI that proposes, not writes.** Connect a model and it can review the changes,
+  write notes and propose edits. Each edit opens as a small diff, and nothing is written
+  until you press `y`.
+- **Edits and formats.** `i` edits the file at that line. `Ctrl+F` formats it with Biome,
+  Prettier, `rustfmt` or your own command.
+- **Dark and light.** Dark by default; `t` switches.
 
 ## Quick start
 
-### Windows
+### 1. Install
 
-Download `ezcode-vX.Y.Z-x86_64-pc-windows-msvc.zip` from [Releases](https://github.com/c4lyp5o/ezcode/releases), extract `ezcode.exe` onto your `PATH`, and run it inside any git repository:
+You need `git`. Pick one:
 
-```powershell
-ezcode
-```
+- **[With Cargo](#with-cargo)**: any system with Rust 1.88 or newer.
+- **[From a release](#from-a-release)**: no Rust needed.
 
-Or install from source with Cargo:
+#### With Cargo
 
-```powershell
-cargo install --git https://github.com/c4lyp5o/ezcode
-ezcode
-```
-
-### Linux and macOS
-
-Download the archive for your platform from [Releases](https://github.com/c4lyp5o/ezcode/releases) or install with Cargo:
+This builds ezcode and puts it in Cargo's folder, `~/.cargo/bin` (on Windows,
+`%USERPROFILE%\.cargo\bin`). The Rust installer adds that folder to your `PATH`.
 
 ```bash
 cargo install --git https://github.com/c4lyp5o/ezcode
+```
+
+#### From a release
+
+Each release on the [Releases page](https://github.com/c4lyp5o/ezcode/releases) has one
+file per system, and `SHA256SUMS` to check them:
+
+| System | File |
+|---|---|
+| Windows | `ezcode-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+| Windows on Arm | `ezcode-vX.Y.Z-aarch64-pc-windows-msvc.zip` |
+| Linux | `ezcode-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
+| macOS, Apple silicon | `ezcode-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `ezcode-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+
+Unpack it and put `ezcode` (`ezcode.exe` on Windows) in a folder on your `PATH`.
+
+### 2. Open a repository
+
+Go to a git repository and start ezcode:
+
+```bash
+cd /home/you/my-app
 ezcode
 ```
 
-Open a specific directory:
+You should see the changed files on the left and the first file's changes on the right.
+The header shows how many files changed.
+
+No changes yet? The right side says `No changes in this view`. Press `c` and type a branch
+name to see that branch's changes instead.
+
+Press `?` for every key, and `q` to quit.
+
+### 3. Connect an AI model
+
+This is optional. Everything else works without it. See
+[Connect an AI model](#connect-an-ai-model).
+
+### Not working?
+
+| You see | Do this |
+|---|---|
+| `ezcode: /home/you/my-app is not inside a git repository` | Start ezcode inside a git repository, or run `git init` there first. |
+| `command not found: ezcode`, or `not recognized` on Windows | The install folder is not on your `PATH`. Add `~/.cargo/bin`, or the folder you put `ezcode` in. |
+
+## Review an agent's changes
+
+A *hunk* is one block of changed lines, with a few unchanged lines around it. The hunk at
+the top of the screen is the one keys act on. ezcode marks it with a bar on the left and
+`▶` on its first line, and the title shows which one it is, such as `hunk 2/3`.
+
+1. Start ezcode in the repository the agent worked in.
+2. Read the changes. `n` and `p` jump to the next and previous hunk. `]` and `[` jump to
+   the next and previous file. `S` searches the file you are reading.
+3. Keep or throw away each hunk. `y` stages it. `x` throws it away: press it twice,
+   because this cannot be undone. To keep only part of a hunk, press `V`, pick lines with
+   `j` / `k` and `Space`, then press `y` or `x`.
+4. Press `v` when a file is done. ezcode marks it reviewed and moves to the next file you
+   have not reviewed.
+5. Press `m` where you want something changed, and type a note. Notes follow their code
+   when lines move. If the code is gone, the note is marked `stale`.
+6. Send your notes. `M` copies them as one prompt for your coding agent. Or press `L`,
+   pick notes with `Space`, and press `a` to have ezcode's AI propose fixes.
+
+7. Press `C` to commit what you staged. Type a message, or press `Tab` for an AI draft
+   you can edit. `Enter` starts a new line and `Ctrl+S` commits. Your git hooks run as
+   usual.
+
+### Choose what to compare
+
+ezcode compares against your last commit unless you pick something else. `b` and `B`
+cycle through these:
+
+| View | What it shows |
+|---|---|
+| all changes vs HEAD (the default) | Staged, unstaged and new files |
+| staged | What `git commit` would commit now |
+| unstaged | Changes you have not staged, and new files |
+| last commit | What your last commit changed |
+| branch vs main | Everything since your branch left `origin/main`, `origin/master`, `main` or `master`, the first one found |
+
+`y` and `x` work in the first and the unstaged view. `u` unstages a hunk in the staged
+view.
+
+To compare against anything else, press `c` and type a branch, tag or commit. `Tab`
+completes the name.
+
+- `main` shows `main...HEAD`: what your branch added since it left `main`, as a pull
+  request would.
+- `A..B` or `A...B` compares two refs, without a checkout.
+
+`b` brings back the views above. You cannot stage or throw away changes in a compare.
+
+## Connect an AI model
+
+The AI panel, review notes and AI fixes need a model. ezcode talks to any server that
+speaks the OpenAI Chat Completions API. Without one, everything else still works.
+
+You need three things:
+
+- **Base URL**: the address of the API, the part before `/chat/completions`.
+- **API key**: from your provider. A local server may not need one.
+- **Model**: the model's name, exactly as your provider writes it. The model must support
+  tool calls.
+
+Find yours here:
+
+| Provider | `base_url` | `api_key` | `model`, for example |
+|---|---|---|---|
+| OpenAI | `https://api.openai.com/v1` | your OpenAI key | `gpt-4o-mini` |
+| OpenRouter | `https://openrouter.ai/api/v1` | your OpenRouter key | `openai/gpt-4o-mini` |
+| [ezllm](https://github.com/c4lyp5o/ezllm) | `http://127.0.0.1:20129/v1` | your ezllm key | `myprovider/model-name` |
+| Ollama, on your computer | `http://localhost:11434/v1` | leave it out | `qwen2.5-coder` |
+
+The AI reads your code with its tools and sends what it reads to this address. For code
+that must stay on your computer, use a local server such as Ollama.
+
+ezcode keeps secrets out of it. The AI cannot read files that git ignores, or files that
+usually hold keys: `.env` (but not `.env.example`), `*.pem`, `*.key`, private SSH keys,
+`.npmrc`, `.netrc` and `credentials.json`. Their diffs and search results are hidden too.
+
+### 1. Write the config file
+
+Pick your system.
+
+**Linux and macOS.** This makes the file and lets only you read it. Put your own values in
+the three lines first.
 
 ```bash
-ezcode /path/to/my-app
+mkdir -p ~/.config/ezcode
+cat > ~/.config/ezcode/config <<'EOF'
+base_url = https://api.openai.com/v1
+api_key = sk-your-key
+model = gpt-4o-mini
+EOF
+chmod 600 ~/.config/ezcode/config
 ```
 
-## Key bindings
+**Windows.** Run this in PowerShell. Put your own values in first.
 
-Press `?` inside ezcode for the full reference.
+```powershell
+New-Item -ItemType Directory -Force "$env:APPDATA\ezcode" | Out-Null
+Set-Content "$env:APPDATA\ezcode\config" "base_url = https://api.openai.com/v1`napi_key = sk-your-key`nmodel = gpt-4o-mini"
+```
 
-| Key | Action |
+For Ollama, leave out the `api_key` line.
+
+### 2. Check it
+
+Start ezcode inside any git repository and press `a`.
+
+```bash
+ezcode
+```
+
+The panel title shows `AI · gpt-4o-mini`, with your model's name. Type `hi` and press
+`Enter`.
+
+You should see the model's answer. Press `Esc` to leave the input.
+
+### 3. Try a review
+
+Press `R`. The AI reads the changes and adds each finding to your notes. Press `L` to see
+them, `Space` to pick the ones to fix, and `a` to ask for edits. Each edit opens as a small
+diff: `y` applies it, `n` skips it. `U` undoes the last edit you applied.
+
+You can also ask for a change in the chat, such as "add a `--json` flag". Edits the AI
+proposes open the same way.
+
+### Not working?
+
+| You see | Do this |
 |---|---|
-| `j` / `k`, `↑` / `↓` | Scroll content or move selection in the file list |
-| `n` / `p` | Next / previous hunk (diff) or changed block (file) |
-| `]` / `[` | Next / previous file |
-| `Tab` | Switch focus between file list and content |
-| `b` / `B` | Cycle diff base |
-| `s` | Toggle unified and side-by-side diff |
-| `v` | Toggle file reviewed |
-| `f` | Switch between Diff and Files view |
-| `Enter` | Open the file at the current diff line |
-| `i` | Enter Edit mode (`Esc` leaves Edit mode) |
-| `Ctrl+S` | Save file |
-| `Ctrl+F` / `F` | Format current file |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / redo in Edit mode |
-| `a` / `A` | Ask AI / toggle AI panel |
-| `e` / `R` | Explain current diff / review all changes |
-| `1`–`9` | Jump to `path:line` reference in the AI response |
-| `t` | Toggle dark and light theme |
-| `/` | Filter file list |
-| `q` / `Q` | Quit (`Q` quits without saving) |
+| Panel title `AI · not configured` | `model` is missing. Check the file is where step 1 puts it and has a `model = …` line. |
+| `HTTP 401: …` | The API key is wrong or missing. |
+| `HTTP 404: …` | The model name is wrong, or `base_url` is missing its last part (often `/v1`). |
+| `request failed: …` | ezcode cannot reach `base_url`. Check the address. For Ollama, check it is running. |
+| `bad response (HTTP …)` | `base_url` is not an OpenAI-compatible API. It must be the part before `/chat/completions`. |
+| `(stopped after 16 tool rounds)` | The model kept calling tools. Ask a narrower question, or use a stronger model. |
+| `AI proposed no edits — see the AI panel (A)` | The model answered without edits. Read its reason in the panel (`A`), or use a stronger model. |
 
-## Formatters
+### Other ways to set it
 
-ezcode resolves formatters in this order:
+ezcode reads settings in this order. The first one that is set wins:
 
-1. Extension rule in config (`format.ts = biome` or a custom command).
-2. Project config in the repository (`biome.json` / `biome.jsonc` before `.prettierrc*` / `prettier.config.*`).
-3. Local `node_modules/.bin/biome` or `node_modules/.bin/prettier` (including `.cmd` shims on Windows).
-4. Language defaults on `PATH`: `rustfmt`, `gofmt`, `ruff`, `black`, `clang-format`, `shfmt`.
+1. Environment variables.
+2. `.ezcode` or `.ezcode.conf` in the repository's top folder, for one repository.
+3. The global config file from step 1.
 
-Custom commands receive the buffer on stdin and write the formatted result to stdout. Placeholders `{file}`, `{rel}`, and `{root}` are expanded.
+| Setting | Environment variable | Default |
+|---|---|---|
+| `base_url` | `EZCODE_BASE_URL` or `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
+| `api_key` | `EZCODE_API_KEY` or `OPENAI_API_KEY` | none: no `Authorization` header is sent |
+| `model` | `EZCODE_MODEL` | none: the AI stays off |
+| `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files |
 
-## Configuration
+To try a model once without a file:
 
-ezcode loads a global config file and then merges any repo-local override.
+```bash
+EZCODE_MODEL=gpt-4o-mini EZCODE_API_KEY=sk-your-key ezcode
+```
 
-| Platform | Global config path |
+If you commit a repository's `.ezcode`, everyone who clones it can read it. Keep keys in
+the global file or an environment variable.
+
+### How it works
+
+Each message goes to `base_url` + `/chat/completions`, with a short note about what you
+are looking at. The answer appears in the panel as the model writes it. Servers that do
+not stream still work: the answer then appears when it is done. The AI can read files, search and read git history, only inside the
+repository. It cannot write files. It proposes edits as text, and ezcode writes one only
+when you press `y`.
+
+## Edit and format a file
+
+`Enter` opens the file at the line on screen. `i` opens it and starts editing there.
+`Esc` stops editing, and `Ctrl+S` saves. ezcode keeps each file's line endings, CRLF or LF.
+
+`Ctrl+F` (or `F`) formats the file. ezcode picks the formatter like this, and the first
+match wins:
+
+1. A rule in your config, such as `format.ts = biome` or your own command.
+2. The repository's own setup: `biome.json` or `biome.jsonc`, then `.prettierrc*` or
+   `prettier.config.*`.
+3. Biome or Prettier in the repository's `node_modules/.bin`.
+4. A formatter for the language on your `PATH`: `rustfmt`, `gofmt`, `ruff`, `black`,
+   `clang-format` or `shfmt`.
+
+Your own command gets the file's text on its input and must print the formatted text.
+`{file}`, `{rel}` and `{root}` in it become the file's full path, its path inside the
+repository, and the repository's folder.
+
+A formatter can come from the repository itself: a command in its `.ezcode`, or a program
+in its `node_modules/.bin`. That would run the repository's code as you, so ezcode shows
+what it would run and asks first:
+
+- `y` trusts the repository. ezcode remembers it, and asks again if the repository's
+  `.ezcode` changes.
+- `n` skips formatting until you quit. A save still goes ahead, without formatting.
+
+Formatters on your `PATH`, and commands in your global config, never ask.
+
+## Settings
+
+ezcode reads a global file, then the repository's own file. Settings in the repository's
+file win.
+
+| System | Global file |
 |---|---|
-| Windows | `%APPDATA%\ezcode\config` (or `%USERPROFILE%\.config\ezcode\config`) |
-| macOS | `~/.config/ezcode/config` (or `~/Library/Application Support/ezcode/config`) |
-| Linux | `$XDG_CONFIG_HOME/ezcode/config` or `~/.config/ezcode/config` |
-| Per-repo | `.ezcode` or `.ezcode.conf` in the repository root |
+| Linux | `~/.config/ezcode/config`, or `$XDG_CONFIG_HOME/ezcode/config` if that is set |
+| macOS | `~/.config/ezcode/config`, or `~/Library/Application Support/ezcode/config` |
+| Windows | `%APPDATA%\ezcode\config`, or `%USERPROFILE%\.config\ezcode\config` |
+| One repository | `.ezcode` or `.ezcode.conf` in the repository's top folder |
 
-See [`config.example`](config.example) for a complete template:
+Each line is `name = value`. Lines that start with `#` are ignored.
+[`config.example`](config.example) has them all:
 
 ```ini
 theme = dark
@@ -111,19 +317,79 @@ model = gpt-4o-mini
 format.ts,tsx,js,jsx,json = biome
 format.css,html,md,yaml = prettier
 format.rs = rustfmt
+format.go = gofmt
 format.py = ruff
 format.sql = sql-formatter --language postgresql
 ```
 
-Environment variables override config files: `EZCODE_BASE_URL`, `EZCODE_API_KEY` (or `OPENAI_API_KEY`), `EZCODE_MODEL`, `EZCODE_THEME`, `EZCODE_FORMAT_ON_SAVE`, and `EZCODE_TAB_WIDTH`.
+| Setting | Environment variable | What it does |
+|---|---|---|
+| `theme` | `EZCODE_THEME` | `dark` (default) or `light` |
+| `format_on_save` | `EZCODE_FORMAT_ON_SAVE` | `true` formats each file when you save it |
+| `tab_width` | `EZCODE_TAB_WIDTH` | Spaces that `Tab` inserts in the editor |
+| `format.<ext>` | none | The formatter for those extensions: a name above, or your own command |
+| `base_url`, `api_key`, `model` | see [Connect an AI model](#connect-an-ai-model) | The AI model |
 
-## Docs
+An environment variable wins over both files.
 
-| File | Contents |
+## Files ezcode keeps
+
+ezcode keeps its own state in the repository's git folder, so git never shows it as a
+change. Delete a file to reset it.
+
+| File | What it holds |
 |---|---|
-| [DEVELOPER.md](DEVELOPER.md) | Building, testing, layout, and release flow |
-| [CHANGELOG.md](CHANGELOG.md) | Release history |
-| [VERSION.md](VERSION.md) | Current version and release notes |
-| [AGENTS.md](AGENTS.md) | Guide for AI coding agents |
-| [LICENSE](LICENSE) | MIT license |
+| `.git/ezcode-viewed` | Which files you marked reviewed |
+| `.git/ezcode-notes.json` | Your notes, and the AI's |
+| `.git/ezcode-review.md` | The notes you last copied with `M` |
 
+The list of repositories you trusted to run a formatter is `trusted-repos`, next to your
+global config file. Delete a line to stop trusting that repository.
+
+## Keys
+
+Press `?` inside ezcode for this list.
+
+| Key | What it does |
+|---|---|
+| `j` / `k`, `↑` / `↓` | Scroll, or move in the file list |
+| `n` / `p` | Next / previous hunk, or changed block in a file |
+| `]` / `[` | Next / previous file |
+| `S` | Search this file; then `n` / `N` go to the next / previous match, `Esc` clears |
+| `Tab` | Switch between the file list and the content |
+| `b` / `B` | Next / previous view (what to compare against) |
+| `c` | Compare against a branch, tag or `A..B` range |
+| `s` | Switch between one column and side by side |
+| `v` | Mark the file reviewed, or unmark it |
+| `y` / `u` | Stage / unstage the hunk at the top |
+| `x` | Throw away the hunk at the top (press twice; cannot be undone) |
+| `V` | Line mode: `Space` picks lines, then `y` / `u` / `x` act on just those; `Esc` leaves |
+| `m` / `M` | Note on the line at the top / copy all notes |
+| `L` | Notes list: `Space` pick, `a` ask the AI to fix, `Enter` go to, `d` delete |
+| `C` | Commit what you staged (`Tab` AI draft, `Ctrl+S` commit, `Esc` cancel) |
+| `U` | Undo the last AI edit you applied, if the file has not changed since |
+| `f` | Switch between the changes and all files |
+| `Enter` | Open the file at the line on screen |
+| `i` | Edit at the line on screen (`Esc` stops) |
+| `Ctrl+S` | Save |
+| `Ctrl+F` / `F` | Format the file |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo while editing |
+| `a` / `A` | Ask the AI / show or hide the AI panel |
+| `e` / `R` | AI explains this change / AI reviews all changes |
+| `1`–`9` | Go to a `path:line` the AI mentioned |
+| `t` | Switch dark and light |
+| `/` | Filter the file list |
+| `q` / `Q` | Quit (`Q` quits without saving) |
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [DEVELOPER.md](DEVELOPER.md) | Building, testing, code layout and releases |
+| [CHANGELOG.md](CHANGELOG.md) | Detailed change history |
+| [VERSION.md](VERSION.md) | Current version and release history |
+| [AGENTS.md](AGENTS.md) | Rules for AI agents and maintainers |
+
+## License
+
+[MIT](LICENSE)

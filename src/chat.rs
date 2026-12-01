@@ -21,6 +21,8 @@ pub struct Chat {
     /// conversation sent to the model (system + turns + tool traffic)
     pub msgs: Vec<Value>,
     pub busy: bool,
+    /// the last item is an assistant message still streaming in
+    pub live: bool,
     pub rx: Option<Receiver<Ev>>,
     pub cancel: Arc<AtomicBool>,
     /// lines scrolled up from the bottom
@@ -41,6 +43,7 @@ impl Chat {
             items: vec![],
             msgs: vec![],
             busy: false,
+            live: false,
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             scroll: 0,
@@ -135,5 +138,24 @@ mod tests {
         let w = wrap("aaa bbb ccc dddddddddddd", 8);
         assert!(w.iter().all(|l| l.chars().count() <= 8), "{w:?}");
         assert_eq!(w.concat().replace(' ', ""), "aaabbbcccdddddddddddd");
+    }
+
+    #[test]
+    fn refs_dedupe_strip_dot_slash_and_cap_at_nine() {
+        let files = vec!["a.rs".to_string()];
+        let r = extract_refs("./a.rs:1 a.rs:1 (a.rs:2)", &files);
+        assert_eq!(r, vec![("a.rs".into(), 1), ("a.rs".into(), 2)]);
+        let many: String = (1..=12).map(|n| format!("a.rs:{n} ")).collect();
+        assert_eq!(extract_refs(&many, &files).len(), 9);
+    }
+
+    #[test]
+    fn wrap_keeps_indent_and_blank_lines() {
+        let w = wrap("    alpha beta gamma\n\nz", 12);
+        assert!(w.iter().all(|l| l.chars().count() <= 12), "{w:?}");
+        assert!(w[1].starts_with("    "), "{w:?}");
+        assert!(w.contains(&String::new()));
+        assert_eq!(w.last().unwrap(), "z");
+        assert_eq!(wrap("", 20), vec![String::new()]);
     }
 }

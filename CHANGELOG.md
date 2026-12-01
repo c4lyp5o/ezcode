@@ -4,6 +4,38 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-01
+
+### Added
+- Line mode (`V`): pick single `+` / `-` lines of a hunk with `Space`, then stage, unstage or discard only those. Line endings are kept.
+- `U` undoes the last applied AI edit (up to 10) and brings back the note it resolved. It refuses if the file changed since, so later work is never lost.
+- Notes follow their code: after a refresh, a note moves to the nearest line with the same text, or is marked `stale` when that text is gone (and the AI is told to find it by the quoted code).
+- Secrets stay away from the AI: it cannot read gitignored files or files such as `.env`, `*.pem`, `*.key` and private SSH keys, and their diffs, search results and on-screen contents are hidden from it. `ai_read_secrets = true` allows them.
+- The hunk that `y`, `u`, `x` and `m` act on is marked with a bar and `▶`, and the title shows `hunk 2/3`. The discard confirm names the hunk.
+- Search with `S`: finds text in the diff or file you are reading. `n` / `N` move between matches (wrapping round) and `Esc` clears; matching lines get an accent line number. Case is ignored unless you type a capital letter.
+- AI answers stream into the panel as the model writes them. Servers that do not stream still work.
+- Commit from ezcode: `C` opens a commit box for what you staged; `Tab` has the AI draft the message from the staged diff; `Ctrl+S` commits with your git hooks.
+- ezcode asks before running a formatter that comes from the repository (a command in its `.ezcode`, or a program in its `node_modules/.bin`). `y` trusts the repository until its `.ezcode` changes; `n` skips formatting for the session. Trust is saved in `trusted-repos` next to the global config.
+- Reviewed marks are saved to `.git/ezcode-viewed` and restored on the next launch.
+- AI review (`R`) adds each finding as an AI note in the notes list; edits proposed in any chat reply open the `y` / `n` popup.
+- Notes list (`L`): pick notes and press `a` to have the AI propose edits; each edit is shown as a diff and applied only on `y`.
+- Review notes: `m` adds a note on a diff line, `M` copies all notes as a Markdown prompt for a coding agent (clipboard via OSC 52 and `.git/ezcode-review.md`). Notes are saved between sessions.
+- Compare against any branch, tag, or commit with `c` (`R` becomes `R...HEAD`; `A..B` and `A...B` are kept), with `Tab` completion of ref names.
+- Stage (`y`), unstage (`u`), and discard (`x`, press twice) the current hunk from the diff view.
+
+### Fixed
+- `s` (side by side) keeps the hunk you were on instead of jumping to the top.
+- A second AI finding on the same line joins the first note instead of being dropped.
+- When the AI proposes edits, the footer says so instead of keeping "AI is reading the code".
+- An empty setting such as `model =` now counts as not set, so the AI stays off instead of sending requests with no model.
+- The "No changes in this view" message now shows on a clean repository; before, it was drawn into a box with no height.
+- The footer drops key hints that do not fit, and always keeps `? help` and `q quit`.
+
+### Changed
+- Long chats stay fast and cheap: before each request, older tool output is cut to a preview, older `[IDE context]` blocks are removed, and the oldest whole turns are dropped past about 120,000 characters.
+- README rewritten in the ez docs style: plain words, task sections with numbered steps, "You should see" checks and *you see* / *do this* tables, including a step-by-step **Connect an AI model** section.
+- DEVELOPER.md: Rust 1.88 or newer is required (it said 1.85), and the clippy command matches CI (`--all-targets`).
+
 ## [0.1.0] - 2026-12-01
 
 ### Added
