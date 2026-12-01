@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, Paragraph, Wrap};
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let p = app.palette();
@@ -124,9 +124,24 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn key_hints<'a>(pairs: &[(&'a str, &'a str)], p: &Palette) -> Line<'a> {
+/// Key hints that fit in `width`. The last `pinned` pairs (help, quit) always show;
+/// the others are kept in order while they fit.
+fn key_hints<'a>(pairs: &[(&'a str, &'a str)], pinned: usize, width: u16, p: &Palette) -> Line<'a> {
+    let len = |(k, l): &(&str, &str)| k.chars().count() + 1 + l.chars().count() + 2;
+    let split = pairs.len().saturating_sub(pinned);
+    let mut room =
+        (width as usize).saturating_sub(1 + pairs[split..].iter().map(len).sum::<usize>());
+    let mut shown: Vec<(&str, &str)> = vec![];
+    for pair in &pairs[..split] {
+        if len(pair) > room {
+            break;
+        }
+        room -= len(pair);
+        shown.push(*pair);
+    }
+    shown.extend_from_slice(&pairs[split..]);
     let mut out = vec![Span::raw(" ")];
-    for (i, (k, label)) in pairs.iter().enumerate() {
+    for (i, (k, label)) in shown.iter().enumerate() {
         if i > 0 {
             out.push(Span::styled("  ", Style::new().fg(p.mute)));
         }
@@ -183,6 +198,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("Ctrl-Z", "undo"),
                 ("Ctrl-Y", "redo"),
             ],
+            0,
+            area.width,
             p,
         )
     } else {
@@ -193,22 +210,22 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         match app.view {
             View::Diff => key_hints(
                 &[
-                    ("j/k", "scroll"),
                     ("n/p", "hunk"),
                     ("[/]", "file"),
+                    ("y/x", "stage/discard"),
                     ("v", "reviewed"),
-                    ("y/u/x", "stage/unstage/discard"),
-                    ("m/M/L", "notes"),
+                    ("m", "note"),
+                    ("b/c", "view/compare"),
+                    ("L", "notes"),
                     ("s", "split"),
-                    ("b", "base"),
-                    ("c", "compare"),
-                    ("Enter", "open"),
                     ("i", "edit"),
                     ("a", "AI"),
                     ("t", theme_lbl),
                     ("?", "help"),
                     ("q", "quit"),
                 ],
+                2,
+                area.width,
                 p,
             ),
             View::Files => key_hints(
@@ -225,6 +242,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("?", "help"),
                     ("q", "quit"),
                 ],
+                2,
+                area.width,
                 p,
             ),
         }
@@ -396,15 +415,23 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
     }
     if app.content_len() == 0 {
         let m = if app.view == View::Diff {
-            "No changes for this diff base. Press b to switch base, f for files."
+            "No changes in this view. b switches view, c compares a branch, f shows all files."
         } else {
             "No file"
         };
+        let rows = 3.min(inner.height);
+        let r = Rect::new(
+            inner.x,
+            inner.y + (inner.height - rows) / 2,
+            inner.width,
+            rows,
+        );
         f.render_widget(
             Paragraph::new(m)
                 .style(Style::new().fg(p.mute).bg(p.surface))
-                .alignment(Alignment::Center),
-            inner.inner(Margin::new(0, inner.height / 2)),
+                .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true }),
+            r,
         );
     }
 }
@@ -1478,6 +1505,27 @@ mod tests {
         let s = screen(&t);
         assert!(s.contains("AI a.txt:2") && s.contains("shouting"), "{s}");
         assert_eq!(crate::notes::load(&d).len(), 1, "AI notes are saved");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn clean_repo_says_so_and_footer_fits() {
+        let d = std::env::temp_dir().join(format!("ezcode-cl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        let mut app = App::new(d.clone());
+        for (w, h) in [(100, 12), (60, 11), (200, 30)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| draw(f, &mut app)).unwrap();
+            let s = screen(&t);
+            assert!(s.contains("No changes in this view"), "{w}x{h}\n{s}");
+            let foot = s.lines().last().unwrap().trim_end();
+            assert!(foot.ends_with("? help  q quit"), "{w}x{h}: {foot:?}");
+            assert!(foot.contains("n/p hunk"), "{w}x{h}: {foot:?}");
+        }
         std::fs::remove_dir_all(&d).ok();
     }
 
