@@ -35,15 +35,22 @@ cargo test
 
 The tests need no network and no API key. They make temporary git repositories, draw the
 screen with `ratatui`'s `TestBackend`, and stand in for the AI with a small local server.
-Tests live next to the code they test.
+Unit tests live next to the code they test; the screen tests are in `src/ui/tests.rs`.
 
 ## Code layout
 
 | Path | What it does |
 |---|---|
 | `src/main.rs` | Command-line flags (`-h`, `-V`), terminal setup, event loop |
-| `src/app.rs` | App state, keys and mouse, auto-refresh, hunk actions, notes and AI flows |
-| `src/ui.rs` | Layout and drawing for every pane and popup, and the screen tests |
+| `src/app.rs` | App state, keys and mouse, auto-refresh, editor, chat |
+| `src/app/hunks.rs` | Hunk and line actions: stage, unstage, discard; the hunk keys act on |
+| `src/app/review.rs` | Notes, the AI fix flow, applied AI edits and `U` undo |
+| `src/app/commit.rs` | Commit box and AI-drafted message |
+| `src/app/search.rs` | Search in the diff or file |
+| `src/app/compare.rs` | Compare against a ref, with completion |
+| `src/app/trust.rs` | Asking before a repository's formatter runs |
+| `src/ui.rs` | Layout and drawing for every pane and popup |
+| `src/ui/tests.rs` | Screen tests on temporary repositories, with a fake AI server |
 | `src/theme.rs` | Dark (default) and light colours |
 | `src/git.rs` | Git commands, diff parser, views and compare, hunk patches for `git apply` |
 | `src/hl.rs` | Syntax highlighting with `syntect` |
