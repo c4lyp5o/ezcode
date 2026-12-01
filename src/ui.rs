@@ -495,6 +495,12 @@ fn content_title(app: &App, p: &Palette) -> Line<'static> {
                 if app.split {
                     s.push(Span::styled("split ", Style::new().fg(p.mute)));
                 }
+                if let Some(h) = app.cur_hunk() {
+                    s.push(Span::styled(
+                        format!("· hunk {}/{} ", h + 1, fd.hunks.len()),
+                        Style::new().fg(p.accent),
+                    ));
+                }
                 Line::from(s)
             }
             None => Line::styled(" Diff ", Style::new().fg(p.dim)),
@@ -596,16 +602,24 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
         return vec![];
     };
     let hits: std::collections::HashSet<usize> = app.search_rows().into_iter().collect();
+    let active = app.cur_hunk();
     let mut out = vec![];
     for (i, row) in app.rows.iter().enumerate().skip(app.scroll).take(h) {
         let num_fg = if hits.contains(&i) { p.accent } else { p.mute };
+        let row_hunk = match row {
+            Row::Hunk(h) | Row::Line(h, _) => Some(*h),
+            Row::Pair(a, b) => a.or(*b).map(|(h, _)| h),
+            Row::Msg(_) => None,
+        };
+        let on = row_hunk.is_some() && row_hunk == active;
         out.push(match row {
             Row::Msg(m) => Line::styled(format!(" {m}"), Style::new().fg(p.mute).bg(p.surface)),
             Row::Hunk(hi) => {
                 let t = &fd.hunks[*hi].header;
-                let mut s = format!(" {t}");
+                let mut s = format!("{}{t}", if on { '▶' } else { ' ' });
                 s.push_str(&" ".repeat(w.saturating_sub(s.chars().count())));
-                Line::styled(s, Style::new().fg(p.accent).bg(p.hunk_bg))
+                let style = Style::new().fg(p.accent).bg(p.hunk_bg);
+                Line::styled(s, if on { style.bold() } else { style })
             }
             Row::Line(hi, li) => {
                 let l = &fd.hunks[*hi].lines[*li];
@@ -632,7 +646,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                     (bg, ebg),
                     p.dim,
                 ));
-                Line::from(v)
+                Line::from(with_bar(v, on, p))
             }
             Row::Pair(a, b) => {
                 let half = w.saturating_sub(1) / 2;
@@ -647,7 +661,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                     num_fg,
                     p,
                 ));
-                Line::from(v)
+                Line::from(with_bar(v, on, p))
             }
         });
     }
@@ -660,6 +674,17 @@ fn note_mark(on: bool, bg: Color, p: &Palette) -> Span<'static> {
     } else {
         Span::styled(" ", Style::new().bg(bg))
     }
+}
+
+/// Mark a row of the hunk that keys act on: its leading blank becomes an accent bar.
+fn with_bar(mut v: Vec<Span<'static>>, on: bool, p: &Palette) -> Vec<Span<'static>> {
+    let Some(first) = v.first_mut().filter(|s| on && s.content.starts_with(' ')) else {
+        return v;
+    };
+    let style = first.style;
+    first.content = first.content[1..].to_string().into();
+    v.insert(0, Span::styled("▎", style.fg(p.accent)));
+    v
 }
 
 fn side(
@@ -1935,6 +1960,53 @@ mod tests {
             app.open.as_ref().unwrap().buf.row,
             17,
             "i edits at the match"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn marks_the_hunk_that_keys_act_on() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-mk-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        let orig: String = (1..=20).map(|n| format!("l{n}\n")).collect();
+        std::fs::write(d.join("a.txt"), &orig).unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(
+            d.join("a.txt"),
+            orig.replace("l2\n", "X\n").replace("l18\n", "Y\n"),
+        )
+        .unwrap();
+        let mut app = App::new(d.clone());
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("hunk 1/2"), "{s}");
+        let marked: Vec<&str> = s.lines().filter(|l| l.contains('▎')).collect();
+        assert!(marked.iter().any(|l| l.contains("+ X")), "{s}");
+        assert!(
+            !marked.iter().any(|l| l.contains("+ Y")),
+            "only the active hunk: {s}"
+        );
+        assert!(s.contains("▶@@ -1,6"), "{s}");
+
+        app.key(KeyCode::Char('n').into());
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("hunk 2/2"), "{s}");
+        app.key(KeyCode::Char('x').into());
+        assert!(app.msg.contains("discard hunk 2/2 of a.txt"), "{}", app.msg);
+
+        app.key(KeyCode::Char('s').into());
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(
+            s.lines().any(|l| l.contains('▎') && l.contains('Y')),
+            "split view too\n{s}\nscroll={} hunk={:?}",
+            app.scroll,
+            app.cur_hunk()
         );
         std::fs::remove_dir_all(&d).ok();
     }

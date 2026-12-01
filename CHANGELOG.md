@@ -5,6 +5,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ## [Unreleased]
 
 ### Added
+- The hunk that `y`, `u`, `x` and `m` act on is marked with a bar and `▶`, and the title shows `hunk 2/3`. The discard confirm names the hunk.
 - Search with `S`: finds text in the diff or file you are reading. `n` / `N` move between matches (wrapping round) and `Esc` clears; matching lines get an accent line number. Case is ignored unless you type a capital letter.
 - AI answers stream into the panel as the model writes them. Servers that do not stream still work.
 - Commit from ezcode: `C` opens a commit box for what you staged; `Tab` has the AI draft the message from the staged diff; `Ctrl+S` commits with your git hooks.
@@ -17,6 +18,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Stage (`y`), unstage (`u`), and discard (`x`, press twice) the current hunk from the diff view.
 
 ### Fixed
+- `s` (side by side) keeps the hunk you were on instead of jumping to the top.
 - A second AI finding on the same line joins the first note instead of being dropped.
 - When the AI proposes edits, the footer says so instead of keeping "AI is reading the code".
 - An empty setting such as `model =` now counts as not set, so the AI stays off instead of sending requests with no model.

@@ -95,7 +95,8 @@ This is optional. Everything else works without it. See
 ## Review an agent's changes
 
 A *hunk* is one block of changed lines, with a few unchanged lines around it. The hunk at
-the top of the screen is the one keys act on.
+the top of the screen is the one keys act on. ezcode marks it with a bar on the left and
+`▶` on its first line, and the title shows which one it is, such as `hunk 2/3`.
 
 1. Start ezcode in the repository the agent worked in.
 2. Read the changes. `n` and `p` jump to the next and previous hunk. `]` and `[` jump to

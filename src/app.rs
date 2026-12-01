@@ -858,7 +858,7 @@ impl App {
     }
 
     /// Hunk under the top of the diff view (same rule as `open_at_cursor`).
-    fn cur_hunk(&self) -> Option<usize> {
+    pub fn cur_hunk(&self) -> Option<usize> {
         let start = self.scroll.min(self.rows.len().saturating_sub(1));
         self.rows.get(start..)?.iter().find_map(|r| match r {
             Row::Hunk(h) | Row::Line(h, _) => Some(*h),
@@ -897,7 +897,8 @@ impl App {
         };
         let header = f.hunks[hi].header.trim_end().to_string();
         let total = f.hunks.len();
-        if act == HunkAct::Discard && !self.confirmed(&path, &header, "this hunk") {
+        let what = format!("hunk {}/{total} of {path}", hi + 1);
+        if act == HunkAct::Discard && !self.confirmed(&path, &header, &what) {
             return;
         }
         let raw = git::raw_diff(&self.root, &base);
@@ -1723,9 +1724,17 @@ then a blank line and a short body only if it helps explain why. Follow the styl
             KeyCode::Char('b') => self.set_base(self.base_idx + 1),
             KeyCode::Char('B') => self.set_base(self.base_idx + Base::ALL.len() - 1),
             KeyCode::Char('s') if self.view == View::Diff => {
+                let keep = self.cur_hunk();
                 self.split = !self.split;
                 self.build_rows();
-                self.scroll = 0;
+                self.scroll = keep
+                    .and_then(|h| {
+                        self.rows
+                            .iter()
+                            .position(|r| matches!(r, Row::Hunk(x) if *x == h))
+                    })
+                    .unwrap_or(0);
+                self.clamp();
                 self.msg = if self.split {
                     "side-by-side".into()
                 } else {
