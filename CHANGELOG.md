@@ -15,6 +15,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - The AI has an `outline` tool (functions, types, classes and headings with line numbers) and `read_file` takes several `ranges` at once, so it finds and reads code in fewer rounds.
 
 ### Fixed
+- An AI edit whose old lines differ from the file only in trailing spaces or indentation now applies (still only when it matches exactly one place), re-indented to fit the file.
 - A slow model's long answer is no longer cut off after 4 minutes. ezcode now fails only when the server cannot be reached (15 s), never starts answering (5 min), or sends nothing for 3 minutes.
 - A busy or failing server (408, 429, 5xx) or a network error no longer ends the run: ezcode retries 3 times (1, 3, 8 s, or the server's `Retry-After` up to 60 s) and shows each retry in the panel.
 
