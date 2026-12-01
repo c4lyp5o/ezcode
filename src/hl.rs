@@ -93,3 +93,35 @@ impl Highlighter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn highlights_every_line_and_keeps_text() {
+        let h = Highlighter::new();
+        let src = ["fn main() {", "", "    let x = 1;", "}"];
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let out = h.lines("src/main.rs", &src, mode);
+            assert_eq!(out.len(), src.len());
+            for (segs, line) in out.iter().zip(src) {
+                let text: String = segs.iter().map(|(_, t)| t.as_str()).collect();
+                assert_eq!(text, line);
+            }
+            assert!(
+                out[0].len() > 1,
+                "rust keywords should get their own segment"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_extension_falls_back_to_plain_text() {
+        let h = Highlighter::new();
+        let out = h.lines("notes.zzz", &["just text"], ThemeMode::Dark);
+        assert_eq!(out.len(), 1);
+        let text: String = out[0].iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(text, "just text");
+    }
+}

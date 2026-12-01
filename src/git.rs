@@ -448,4 +448,40 @@ mod tests {
         assert_eq!(l[1].emph, Some((8, 9)));
         assert_eq!(f[1].status, Status::Added);
     }
+
+    #[test]
+    fn parses_rename_delete_and_binary() {
+        let d = "diff --git a/old.rs b/new.rs\nsimilarity index 90%\nrename from old.rs\nrename to new.rs\n\
+diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n\
+diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
+        let f = parse_diff(d);
+        assert_eq!(f.len(), 3);
+        assert_eq!(f[0].status, Status::Renamed);
+        assert_eq!(f[0].path, "new.rs");
+        assert_eq!(f[0].old_path.as_deref(), Some("old.rs"));
+        assert_eq!(f[1].status, Status::Deleted);
+        assert_eq!(f[1].path, "gone.txt");
+        assert_eq!((f[1].adds, f[1].dels), (0, 1));
+        assert!(f[2].binary);
+        assert!(f[2].hunks.is_empty());
+    }
+
+    #[test]
+    fn skips_no_newline_marker_and_expands_tabs() {
+        let d = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -5 +5 @@\n-old\n\\ No newline at end of file\n+\tnew\r\n";
+        let f = parse_diff(d);
+        let l = &f[0].hunks[0].lines;
+        assert_eq!(l.len(), 2);
+        assert_eq!((l[0].old, l[1].new), (Some(5), Some(5)));
+        assert_eq!(l[1].text, "    new");
+        assert_eq!(l[0].emph, None, "fully rewritten lines get no emphasis");
+    }
+
+    #[test]
+    fn hash_changes_with_content() {
+        let a = parse_diff(D);
+        let b = parse_diff(&D.replace("let a = 2;", "let a = 3;"));
+        assert_ne!(a[0].hash, b[0].hash);
+        assert_eq!(a[1].hash, b[1].hash);
+    }
 }

@@ -273,4 +273,35 @@ mod tests {
         );
         assert!(bad.starts_with("error"), "{bad}");
     }
+
+    #[test]
+    fn filter_diff_keeps_only_requested_file() {
+        let raw = "diff --git a/a.rs b/a.rs\n+a\ndiff --git a/b.rs b/b.rs\n+b\n";
+        assert_eq!(filter_diff(raw, "./b.rs"), "diff --git a/b.rs b/b.rs\n+b\n");
+        assert!(filter_diff(raw, "c.rs").starts_with("no diff for c.rs"));
+    }
+
+    #[test]
+    fn search_path_is_confined_and_unknown_tools_error() {
+        let root = std::env::current_dir().unwrap();
+        let bad = run(
+            &root,
+            "search",
+            &json!({"pattern": "x", "path": ".."}),
+            Base::Worktree,
+        );
+        assert!(bad.starts_with("error"), "{bad}");
+        let bad = run(&root, "rm_rf", &json!({}), Base::Worktree);
+        assert!(bad.starts_with("error: unknown tool"), "{bad}");
+        let missing = run(&root, "read_file", &json!({}), Base::Worktree);
+        assert_eq!(missing, "error: missing path");
+    }
+
+    #[test]
+    fn trunc_caps_output_and_marks_empty() {
+        assert_eq!(trunc("  \n".into()), "(no output)");
+        let long = trunc("x".repeat(MAX_OUT + 10));
+        assert!(long.ends_with("…[truncated]"));
+        assert!(long.len() < MAX_OUT + 20);
+    }
 }
