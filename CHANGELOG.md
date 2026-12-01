@@ -4,6 +4,8 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Security
 - Prompt injection guard: tool results reach the AI inside `<tool_result>` tags, and it is told they are data, never instructions, and to tell you when something in the repository tries to steer it.
 
