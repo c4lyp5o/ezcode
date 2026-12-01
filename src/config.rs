@@ -129,7 +129,10 @@ impl AppConfig {
         let pick = |envs: &[&str], keys: &[&str]| -> Option<String> {
             envs.iter()
                 .find_map(|e| std::env::var(e).ok().filter(|v| !v.is_empty()))
-                .or_else(|| keys.iter().find_map(|k| kv.get(*k).cloned()))
+                .or_else(|| {
+                    keys.iter()
+                        .find_map(|k| kv.get(*k).filter(|v| !v.is_empty()).cloned())
+                })
         };
 
         let ai = pick(&["EZCODE_MODEL"], &["model", "ai.model"]).map(|model| AiConfig {
@@ -236,6 +239,16 @@ mod tests {
         assert!(
             AppConfig::from_map_and_env(&kv).ai.is_none(),
             "no model, AI stays off"
+        );
+
+        let mut kv = HashMap::new();
+        parse_kv(
+            "base_url = http://127.0.0.1:20129/v1\napi_key =\nmodel =\n",
+            &mut kv,
+        );
+        assert!(
+            AppConfig::from_map_and_env(&kv).ai.is_none(),
+            "empty model, AI stays off"
         );
     }
 
