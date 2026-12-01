@@ -1,11 +1,12 @@
 # Version
 
-Current: v0.2.1
+Current: v0.3.0
 
 `Cargo.toml` is the single source of truth for the crate version. A unit test checks that `VERSION.md` matches `Cargo.toml`, and the publish workflow checks both against the git tag.
 
 ## History
 
+- `v0.3.0` — A sturdier AI harness. Retries busy servers and never cuts off a long answer. An `outline` tool and multi-range reads find code in fewer rounds. Per-task budgets, a cost line after each run, an optional `model_fast`, a prompt injection guard, and AI edits that survive whitespace differences. A live eval suite measures the review (5/5 planted bugs found, 0 false alarms on the reference model).
 - `v0.2.1` — The AI always answers: 40 tool rounds by default (`ai_max_steps`), a forced answer round, `Enter` to answer now, and a halfway reminder, so a repo review finishes in minutes instead of stopping with nothing. Renamed secret files stay hidden from the AI. Windows paths use one kind of slash.
 - `v0.2.0` — Review flow and an AI that proposes but never writes. Stage, unstage or discard hunks and single lines; compare branches; search; commit with an AI-drafted message. Review notes for coding agents, AI review notes and AI fixes you approve with `y` (and undo with `U`). Streaming answers, secrets kept from the AI, and a prompt before a repository's formatter runs.
 - `v0.1.0` — Initial release. Diff-first terminal IDE with syntax highlighting, five diff bases, built-in editor, Prettier/Biome/custom formatters, read-only AI agent loop, and dark/light themes.

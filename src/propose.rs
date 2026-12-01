@@ -85,20 +85,69 @@ pub fn parse(text: &str) -> Vec<Proposal> {
 /// Apply one proposal to file content. The old text must appear exactly once.
 /// Line endings follow the file, so CRLF files stay CRLF.
 pub fn apply_to(content: &str, p: &Proposal) -> Result<String, String> {
+    let crlf = content.contains("\r\n");
     let fix = |s: &str| {
         let s = s.replace("\r\n", "\n");
-        if content.contains("\r\n") {
-            s.replace('\n', "\r\n")
-        } else {
-            s
-        }
+        if crlf { s.replace('\n', "\r\n") } else { s }
     };
     let (old, new) = (fix(&p.old), fix(&p.new));
     match content.matches(&old).count() {
-        1 => Ok(content.replacen(&old, &new, 1)),
-        0 => Err(format!("{}: the lines to replace were not found", p.path)),
-        n => Err(format!("{}: the lines to replace appear {n} times", p.path)),
+        1 => return Ok(content.replacen(&old, &new, 1)),
+        0 => {}
+        n => return Err(format!("{}: the lines to replace appear {n} times", p.path)),
     }
+    // models often get trailing spaces or indentation slightly wrong: match line by line,
+    // first ignoring trailing whitespace, then indentation, still requiring one match
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = content
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let want: Vec<&str> = p.old.lines().collect();
+    let new_lines: Vec<&str> = p.new.lines().collect();
+    if want.is_empty() {
+        return Err(format!("{}: the lines to replace were not found", p.path));
+    }
+    for loose in [false, true] {
+        let same = |a: &str, b: &str| {
+            if loose {
+                a.trim() == b.trim()
+            } else {
+                a.trim_end() == b.trim_end()
+            }
+        };
+        let starts: Vec<usize> = (0..lines.len().saturating_sub(want.len() - 1))
+            .filter(|&i| want.iter().enumerate().all(|(k, w)| same(lines[i + k], w)))
+            .collect();
+        match starts.as_slice() {
+            [] => continue,
+            [at] => {
+                let indent = |l: &str| l.len() - l.trim_start().len();
+                let first = want.iter().position(|w| !w.trim().is_empty()).unwrap_or(0);
+                let have = &lines[at + first][..indent(lines[at + first])];
+                let had = &want[first][..indent(want[first])];
+                let body: Vec<String> = new_lines
+                    .iter()
+                    .map(|l| match (loose, l.strip_prefix(had)) {
+                        (true, Some(rest)) => format!("{have}{rest}"),
+                        _ => l.to_string(),
+                    })
+                    .collect();
+                let mut out: Vec<String> = lines[..*at].iter().map(|l| l.to_string()).collect();
+                out.extend(body);
+                out.extend(lines[at + want.len()..].iter().map(|l| l.to_string()));
+                return Ok(out.join(eol));
+            }
+            many => {
+                return Err(format!(
+                    "{}: the lines to replace appear {} times",
+                    p.path,
+                    many.len()
+                ));
+            }
+        }
+    }
+    Err(format!("{}: the lines to replace were not found", p.path))
 }
 
 #[cfg(test)]
@@ -150,5 +199,34 @@ mod tests {
         };
         let s = prompt(&[n.clone(), n]);
         assert!(s.contains("#1 `a.rs:3`: rename\n   > let x;\n#2 "), "{s}");
+    }
+
+    #[test]
+    fn applies_despite_trailing_spaces_or_indentation() {
+        let p = |old: &str, new: &str| Proposal {
+            path: "a.rs".into(),
+            note: None,
+            old: old.into(),
+            new: new.into(),
+        };
+        let file = "fn a() {\r\n\tlet x = 1;   \r\n\tx\r\n}\r\n";
+        // trailing spaces differ
+        let out = apply_to(file, &p("\tlet x = 1;\n\tx", "\tlet x = 2;\n\tx")).unwrap();
+        assert_eq!(out, "fn a() {\r\n\tlet x = 2;\r\n\tx\r\n}\r\n");
+        // indentation differs: the model used spaces, the file uses a tab
+        let out = apply_to(file, &p("    let x = 1;\n    x", "    let y = 1;\n    y")).unwrap();
+        assert_eq!(out, "fn a() {\r\n\tlet y = 1;\r\n\ty\r\n}\r\n");
+        // still refuses when the loose match is not unique
+        let twice = "a\n  b\na\n  b\n";
+        assert!(
+            apply_to(twice, &p("a\nb", "c"))
+                .unwrap_err()
+                .contains("2 times")
+        );
+        assert!(
+            apply_to(file, &p("nothing like it", "x"))
+                .unwrap_err()
+                .contains("not found")
+        );
     }
 }

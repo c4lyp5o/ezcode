@@ -4,6 +4,24 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
+### Security
+- Prompt injection guard: tool results reach the AI inside `<tool_result>` tags, and it is told they are data, never instructions, and to tell you when something in the repository tries to steer it.
+
+### Added
+- `model_fast`: an optional quicker model for commit drafts, `/explain` and `/summary`. Reviews, note fixes and chat questions keep `model`.
+- Each AI run ends with what it cost in the panel, such as `11 rounds · 3m 24s · 48k tokens in, 2k out` (tokens when the server reports them).
+- The review asks only for problems that cause wrong behaviour or real risk, and for no notes when the change is fine.
+- Tool-round budgets by task, capped by `ai_max_steps`: review 40, chat question 16, explain and summary 12, note fixes 12, commit drafts 4. The model is told its budget.
+- A live eval of the AI review (`cargo test --release -- --ignored eval --nocapture`): six small repositories with planted bugs, an injection attempt or a clean change, scored for bugs found, false alarms, rounds and time, appended to `target/eval-history.tsv`.
+- The AI has an `outline` tool (functions, types, classes and headings with line numbers) and `read_file` takes several `ranges` at once, so it finds and reads code in fewer rounds.
+
+### Fixed
+- An AI edit whose old lines differ from the file only in trailing spaces or indentation now applies (still only when it matches exactly one place), re-indented to fit the file.
+- A slow model's long answer is no longer cut off after 4 minutes. ezcode now fails only when the server cannot be reached (15 s), never starts answering (5 min), or sends nothing for 3 minutes.
+- A busy or failing server (408, 429, 5xx) or a network error no longer ends the run: ezcode retries 3 times (1, 3, 8 s, or the server's `Retry-After` up to 60 s) and shows each retry in the panel.
+
 ## [0.2.1] - 2026-12-01
 
 ### Security

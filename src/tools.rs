@@ -13,8 +13,15 @@ pub fn specs() -> Value {
     json!([
         f(
             "read_file",
-            "Read a file from the repository with line numbers. Returns at most 400 lines; use start/end to page.",
-            json!({"path":{"type":"string"},"start":{"type":"integer","description":"1-based first line"},"end":{"type":"integer","description":"1-based last line"}}),
+            "Read a file from the repository with line numbers. Returns at most 400 lines; use start/end to page, or ranges to read several parts at once.",
+            json!({"path":{"type":"string"},"start":{"type":"integer","description":"1-based first line"},"end":{"type":"integer","description":"1-based last line"},
+                "ranges":{"type":"array","description":"several [start, end] line ranges, e.g. [[10,40],[200,230]]","items":{"type":"array","items":{"type":"integer"}}}}),
+            json!(["path"])
+        ),
+        f(
+            "outline",
+            "List a file's definitions (functions, types, classes; headings in Markdown) with line numbers. Use it to find what to read before read_file.",
+            json!({"path":{"type":"string"}}),
             json!(["path"])
         ),
         f(
@@ -111,6 +118,7 @@ pub fn label(name: &str, args: &Value) -> String {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
     match name {
         "read_file" => format!("read {}", s("path")),
+        "outline" => format!("outline {}", s("path")),
         "list_files" => format!("list files {}", s("contains")),
         "search" => format!("search {}", s("pattern")),
         "git_diff" => format!("diff {} {}", s("base"), s("path")),
@@ -142,6 +150,152 @@ pub fn looks_secret(path: &str) -> bool {
     exact.contains(&name.as_str())
         || keys.contains(&name.as_str())
         || ext.iter().any(|e| name.ends_with(e))
+}
+
+/// Read a repository text file for the AI: confined to the repository, and refused when
+/// it is ignored, secret-looking or binary. Returns (repo-relative path, text).
+fn open_text(root: &Path, path: &str, allow_secrets: bool) -> Result<(String, String), String> {
+    let full = safe_path(root, path)?;
+    let rel_path = rel(root, &full);
+    if !allow_secrets && (looks_secret(&rel_path) || is_ignored(root, &rel_path)) {
+        return Err(format!("{rel_path} {HIDDEN}"));
+    }
+    let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+    if bytes.contains(&0) {
+        return Err("binary file".into());
+    }
+    Ok((rel_path, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// Definitions in a file, found with simple per-language line rules (no parser), as
+/// (1-based line, trimmed text). Good enough to know where to read.
+pub fn outline(path: &str, text: &str) -> Vec<(usize, String)> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    let strip = |mut s: &str, words: &[&str]| {
+        while let Some(w) = words.iter().find(|w| s.starts_with(**w)) {
+            s = s[w.len()..].trim_start();
+        }
+        s.to_string()
+    };
+    let starts = |s: &str, words: &[&str]| words.iter().any(|w| s.starts_with(w));
+    let is_def = |line: &str| -> bool {
+        let t = line.trim_start();
+        let top = line.len() == t.len();
+        match ext.as_str() {
+            "rs" => {
+                let s = strip(
+                    t,
+                    &[
+                        "pub(crate) ",
+                        "pub(super) ",
+                        "pub ",
+                        "async ",
+                        "unsafe ",
+                        "const ",
+                        "extern \"C\" ",
+                    ],
+                );
+                starts(
+                    &s,
+                    &[
+                        "fn ",
+                        "struct ",
+                        "enum ",
+                        "trait ",
+                        "impl ",
+                        "impl<",
+                        "mod ",
+                        "type ",
+                        "macro_rules!",
+                    ],
+                )
+            }
+            "py" => starts(t, &["def ", "async def ", "class "]),
+            "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" => {
+                let s = strip(
+                    t,
+                    &["export ", "default ", "declare ", "abstract ", "async "],
+                );
+                starts(
+                    &s,
+                    &[
+                        "function ",
+                        "function*",
+                        "class ",
+                        "interface ",
+                        "type ",
+                        "enum ",
+                    ],
+                ) || (starts(&s, &["const ", "let "])
+                    && (s.contains("=>") || s.contains("= function")))
+            }
+            "go" => starts(t, &["func ", "type "]),
+            "rb" => starts(t, &["def ", "class ", "module "]),
+            "java" | "kt" | "kts" | "cs" | "swift" | "scala" => {
+                let s = strip(
+                    t,
+                    &[
+                        "public ",
+                        "private ",
+                        "protected ",
+                        "internal ",
+                        "static ",
+                        "final ",
+                        "abstract ",
+                        "sealed ",
+                        "open ",
+                        "override ",
+                        "data ",
+                        "async ",
+                        "suspend ",
+                    ],
+                );
+                starts(
+                    &s,
+                    &[
+                        "class ",
+                        "interface ",
+                        "enum ",
+                        "struct ",
+                        "record ",
+                        "object ",
+                        "fun ",
+                        "func ",
+                        "def ",
+                    ],
+                ) || (s.contains('(')
+                    && s.trim_end().ends_with('{')
+                    && !starts(
+                        &s,
+                        &[
+                            "if ", "for ", "while ", "switch ", "catch ", "return ", "else",
+                        ],
+                    ))
+            }
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => {
+                top && t.contains('(')
+                    && !t.trim_end().ends_with(';')
+                    && !starts(
+                        t,
+                        &[
+                            "#", "//", "/*", "*", "return", "if", "for", "while", "switch", "else",
+                            "}",
+                        ],
+                    )
+                    || starts(
+                        t,
+                        &["struct ", "class ", "enum ", "typedef struct", "namespace "],
+                    )
+            }
+            "md" | "markdown" => t.starts_with('#'),
+            _ => false,
+        }
+    };
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| is_def(l))
+        .map(|(i, l)| (i + 1, l.trim().trim_end_matches('{').trim_end().to_string()))
+        .collect()
 }
 
 fn is_ignored(root: &Path, rel: &str) -> bool {
@@ -196,24 +350,55 @@ pub fn run_with(
     let n = |k: &str| args_json.get(k).and_then(Value::as_u64);
     let out = (|| -> Result<String, String> {
         match name {
+            "outline" => {
+                let path = s("path").ok_or("missing path")?;
+                let (rel_path, text) = open_text(root, &path, allow_secrets)?;
+                let found = outline(&rel_path, &text);
+                if found.is_empty() {
+                    return Ok(format!(
+                        "{rel_path}: no definitions found; use search or read_file"
+                    ));
+                }
+                let total = found.len();
+                let mut out = format!("{rel_path} outline ({} lines)\n", text.lines().count());
+                for (n, l) in found.into_iter().take(300) {
+                    out.push_str(&format!("{n:>5}| {l}\n"));
+                }
+                if total > 300 {
+                    out.push_str(&format!("…{} more definitions\n", total - 300));
+                }
+                Ok(out)
+            }
             "read_file" => {
                 let path = s("path").ok_or("missing path")?;
-                let full = safe_path(root, &path)?;
-                let rel_path = rel(root, &full);
-                if !allow_secrets && (looks_secret(&rel_path) || is_ignored(root, &rel_path)) {
-                    return Err(format!("{rel_path} {HIDDEN}"));
-                }
-                let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
-                if bytes.contains(&0) {
-                    return Err("binary file".into());
-                }
-                let text = String::from_utf8_lossy(&bytes);
+                let (rel_path, text) = open_text(root, &path, allow_secrets)?;
                 let lines: Vec<&str> = text.lines().collect();
+                if let Some(rs) = args_json.get("ranges").and_then(Value::as_array) {
+                    let mut out = format!("{rel_path} ({} lines)\n", lines.len());
+                    let mut budget = 400usize;
+                    for r in rs {
+                        let a = r.get(0).and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+                        let b = r.get(1).and_then(Value::as_u64).map_or(a, |b| b as usize);
+                        let b = b.min(lines.len()).min(a + budget.saturating_sub(1));
+                        if budget == 0 || a > b {
+                            continue;
+                        }
+                        out.push_str(&format!("--- lines {a}-{b}\n"));
+                        for (i, l) in lines.iter().enumerate().take(b).skip(a - 1) {
+                            out.push_str(&format!("{:>5}| {l}\n", i + 1));
+                        }
+                        budget -= b + 1 - a;
+                    }
+                    if budget == 0 {
+                        out.push_str("…400-line limit reached; ask for fewer or smaller ranges\n");
+                    }
+                    return Ok(out);
+                }
                 let start = n("start").unwrap_or(1).max(1) as usize;
                 let end = (n("end").map(|e| e as usize).unwrap_or(start + 399))
                     .min(start + 399)
                     .min(lines.len());
-                let mut out = format!("{} ({} lines)\n", rel(root, &full), lines.len());
+                let mut out = format!("{rel_path} ({} lines)\n", lines.len());
                 for (i, l) in lines.iter().enumerate().take(end).skip(start - 1) {
                     out.push_str(&format!("{:>5}| {l}\n", i + 1));
                 }
@@ -529,5 +714,57 @@ mod tests {
             "{found}"
         );
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn outline_finds_definitions_per_language() {
+        let rs = "use x;\npub struct App {\n    a: u8,\n}\nimpl App {\n    pub(crate) fn new() -> Self {\n        let f = 1;\n    }\n}\nasync fn go() {}\n";
+        let lines: Vec<usize> = outline("src/a.rs", rs)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(lines, vec![2, 5, 6, 10]);
+        let py =
+            "import os\nclass A:\n    def run(self):\n        x = 1\nasync def main():\n    pass\n";
+        assert_eq!(outline("a.py", py).len(), 3);
+        let ts = "export default function App() {\nconst add = (a, b) => a + b;\nlet n = 1;\nexport interface P {}\n";
+        assert_eq!(outline("a.ts", ts).len(), 3);
+        let md = "# Title\ntext\n## Part\n";
+        assert_eq!(
+            outline("README.md", md),
+            vec![(1, "# Title".into()), (3, "## Part".into())]
+        );
+        assert!(outline("data.csv", "a,b\n").is_empty());
+    }
+
+    #[test]
+    fn outline_tool_and_read_ranges() {
+        let root = std::env::current_dir().unwrap();
+        let o = run(
+            &root,
+            "outline",
+            &json!({"path": "src/tools.rs"}),
+            &Base::Worktree,
+        );
+        assert!(
+            o.contains("pub fn outline(") && o.contains("fn open_text("),
+            "{o}"
+        );
+        let r = run(
+            &root,
+            "read_file",
+            &json!({"path": "Cargo.toml", "ranges": [[1, 2], [5, 5]]}),
+            &Base::Worktree,
+        );
+        assert!(
+            r.contains("--- lines 1-2") && r.contains("--- lines 5-5"),
+            "{r}"
+        );
+        assert!(
+            r.contains("    1| [package]") && !r.contains("    3| "),
+            "{r}"
+        );
+        let bad = run(&root, "outline", &json!({"path": "../x"}), &Base::Worktree);
+        assert!(bad.starts_with("error"), "{bad}");
     }
 }

@@ -2,6 +2,8 @@ mod app;
 mod chat;
 mod config;
 mod editor;
+#[cfg(test)]
+mod eval;
 mod fmt;
 mod git;
 mod hl;
