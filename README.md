@@ -223,7 +223,8 @@ proposes open the same way.
 | Panel title `AI · not configured` | `model` is missing. Check the file is where step 1 puts it and has a `model = …` line. |
 | `HTTP 401: …` | The API key is wrong or missing. |
 | `HTTP 404: …` | The model name is wrong, or `base_url` is missing its last part (often `/v1`). |
-| `request failed: …` | ezcode cannot reach `base_url`. Check the address. For Ollama, check it is running. |
+| `request failed: …` | ezcode cannot reach `base_url`, even after 3 retries. Check the address. For Ollama, check it is running. |
+| `⚙ retrying in 3s (HTTP 502)` | The server is busy or failing for a moment. ezcode tries 3 more times on its own; `Ctrl-C` stops it. |
 | `bad response (HTTP …)` | `base_url` is not an OpenAI-compatible API. It must be the part before `/chat/completions`. |
 | `(the AI used all 40 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
 | An answer takes too long | Press `Enter` on an empty input while the AI works: it answers with what it has after the current step. |

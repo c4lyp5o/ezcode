@@ -469,8 +469,10 @@ fn fake_llm_rec(
                     break;
                 }
             }
+            // a content type such as "502|application/json" answers with that status
+            let (code, ctype) = ctype.split_once('|').unwrap_or(("200", ctype));
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let text = String::from_utf8_lossy(&req).into_owned();
@@ -1302,6 +1304,65 @@ fn ai_is_reminded_to_wrap_up_midway() {
         last["tool_choice"].is_null(),
         "a reminder, not a stop: tools stay on"
     );
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn busy_server_is_retried_and_other_errors_are_not() {
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-rt-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let run = |replies: Vec<(&'static str, String)>| {
+        let (url, seen) = fake_llm_rec(replies);
+        let cfg = crate::config::AiConfig {
+            base_url: url,
+            api_key: String::new(),
+            model: "test".into(),
+            read_secrets: false,
+            max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+        crate::llm::spawn(
+            cfg,
+            d.clone(),
+            crate::git::Base::Worktree,
+            msgs,
+            tx,
+            Default::default(),
+            Default::default(),
+        );
+        let mut evs = vec![];
+        for ev in rx.iter() {
+            let end = matches!(ev, crate::llm::Ev::Done(_) | crate::llm::Ev::Err(_));
+            evs.push(match ev {
+                crate::llm::Ev::Tool(t) => format!("tool:{t}"),
+                crate::llm::Ev::Text(t) => format!("text:{t}"),
+                crate::llm::Ev::Err(e) => format!("err:{e}"),
+                _ => continue,
+            });
+            if end {
+                break;
+            }
+        }
+        (evs, seen.lock().unwrap().len())
+    };
+    let busy = r#"{"error":{"message":"all combo endpoints are in cooldown"}}"#.to_string();
+
+    let (evs, n) = run(vec![
+        ("502|application/json", busy.clone()),
+        sse(&[json!({"content": "Hello."})]),
+    ]);
+    assert_eq!(n, 2, "retried once");
+    assert_eq!(evs, vec!["tool:retrying in 1s (HTTP 502)", "text:Hello."]);
+
+    let (evs, n) = run(vec![(
+        "400|application/json",
+        r#"{"error":{"message":"bad model"}}"#.into(),
+    )]);
+    assert_eq!(n, 1, "a client error is not retried");
+    assert_eq!(evs, vec!["err:HTTP 400: bad model"]);
     std::fs::remove_dir_all(&d).ok();
 }
 

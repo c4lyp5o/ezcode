@@ -103,8 +103,12 @@ pub fn spawn(
     wrap: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
+        // no cap on the whole answer: a slow model may stream for many minutes. Fail only
+        // when the server cannot be reached, never starts answering, or goes silent.
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(240)))
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(300)))
+            .timeout_per_read(Some(Duration::from_secs(180)))
             .http_status_as_error(false)
             .build()
             .into();
@@ -129,14 +133,10 @@ pub fn spawn(
             if last {
                 body["tool_choice"] = json!("none");
             }
-            let mut req = agent.post(&url).header("Content-Type", "application/json");
-            if !cfg.api_key.is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
-            }
-            let mut resp = match req.send_json(&body) {
+            let mut resp = match send_with_retry(&agent, &url, &cfg, &body, &tx, &cancel) {
                 Ok(r) => r,
                 Err(e) => {
-                    let _ = tx.send(Ev::Err(format!("request failed: {e}")));
+                    let _ = tx.send(Ev::Err(e));
                     return;
                 }
             };
@@ -195,6 +195,63 @@ pub fn spawn(
             }
         }
     });
+}
+
+/// Seconds to wait before each retry, unless the server sends `Retry-After`.
+const RETRY_WAITS: [u64; 3] = [1, 3, 8];
+
+fn retryable(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// `Retry-After` in seconds, capped so a long cooldown does not freeze the panel.
+fn retry_after(resp: &ureq::http::Response<ureq::Body>) -> Option<u64> {
+    let v = resp.headers().get("retry-after")?.to_str().ok()?;
+    v.trim().parse::<u64>().ok().map(|s| s.min(60))
+}
+
+/// Wait `secs`, but give up early when the user cancels.
+fn wait(secs: u64, cancel: &AtomicBool) -> Result<(), String> {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
+    while std::time::Instant::now() < until {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// Send one request, retrying busy or failing servers (408, 429, 5xx) and network errors
+/// a few times. Each retry shows a line in the panel. Other answers are returned as they
+/// are, so `read_reply` reports them.
+fn send_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    cfg: &Config,
+    body: &Value,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    // each attempt but the last has a wait to use before trying again
+    for next in RETRY_WAITS.iter().copied().map(Some).chain([None]) {
+        let mut req = agent.post(url).header("Content-Type", "application/json");
+        if !cfg.api_key.is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
+        }
+        let (why, secs) = match (req.send_json(body), next) {
+            (Ok(resp), Some(w)) if retryable(resp.status().as_u16()) => {
+                let secs = retry_after(&resp).unwrap_or(w);
+                (format!("HTTP {}", resp.status().as_u16()), secs)
+            }
+            (Ok(resp), _) => return Ok(resp),
+            (Err(e), Some(w)) => (e.to_string(), w),
+            (Err(e), None) => return Err(format!("request failed: {e}")),
+        };
+        let _ = tx.send(Ev::Tool(format!("retrying in {secs}s ({why})")));
+        wait(secs, cancel)?;
+    }
+    Err("request failed".into())
 }
 
 /// Told to the model when it must answer: its tool rounds are used up, or the user
