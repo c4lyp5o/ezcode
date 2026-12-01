@@ -39,14 +39,15 @@ Unit tests live next to the code they test; the screen tests are in `src/ui/test
 
 ## Measure the AI
 
-This runs the AI review on five small repositories with planted bugs, using the model in
+This runs the AI review on six small repositories (planted bugs, an injection attempt and
+a clean change), using the model in
 your config. It costs a few requests, so normal `cargo test` and CI skip it.
 
 ```bash
 cargo test --release -- --ignored eval --nocapture
 ```
 
-You should see a table of cases, then a line such as `found 4/4 planted bugs, 0 false
+You should see a table of cases, then a line such as `found 5/5 planted bugs, 0 false
 alarm(s)`. Each run is added to `target/eval-history.tsv`. Run it before and after you
 change a prompt or a tool, and compare.
 
