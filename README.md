@@ -210,7 +210,7 @@ You should see the model's answer. Press `Esc` to leave the input.
 
 Press `R`. The AI reads the changes and adds each finding to your notes. Press `L` to see
 them, `Space` to pick the ones to fix, and `a` to ask for edits. Each edit opens as a small
-diff: `y` applies it, `n` skips it.
+diff: `y` applies it, `n` skips it. `U` undoes the last edit you applied.
 
 You can also ask for a change in the chat, such as "add a `--json` flag". Edits the AI
 proposes open the same way.
@@ -365,6 +365,7 @@ Press `?` inside ezcode for this list.
 | `m` / `M` | Note on the line at the top / copy all notes |
 | `L` | Notes list: `Space` pick, `a` ask the AI to fix, `Enter` go to, `d` delete |
 | `C` | Commit what you staged (`Tab` AI draft, `Ctrl+S` commit, `Esc` cancel) |
+| `U` | Undo the last AI edit you applied, if the file has not changed since |
 | `f` | Switch between the changes and all files |
 | `Enter` | Open the file at the line on screen |
 | `i` | Edit at the line on screen (`Esc` stops) |

@@ -129,6 +129,8 @@ pub struct App {
     pub search: String,
     pub searching: bool,
     pub search_input: String,
+    /// applied AI edits, newest last, for `U`: (path, before, after, note it resolved)
+    ai_undo: Vec<(String, String, String, Option<Note>)>,
 }
 
 enum Gate {
@@ -203,6 +205,7 @@ impl App {
             search: String::new(),
             searching: false,
             search_input: String::new(),
+            ai_undo: vec![],
         };
         a.notes = saved_notes;
         a.reload(true);
@@ -1427,7 +1430,12 @@ then a blank line and a short body only if it helps explain why. Follow the styl
             KeyCode::Char('y') => {
                 let (p, note) = self.proposals.remove(0);
                 self.msg = match self.apply_proposal(&p) {
-                    Ok(()) => {
+                    Ok((before, after)) => {
+                        if self.ai_undo.len() >= 10 {
+                            self.ai_undo.remove(0);
+                        }
+                        self.ai_undo
+                            .push((p.path.clone(), before, after, note.clone()));
                         if let Some(n) = note {
                             self.notes.retain(|x| x.path != n.path || x.text != n.text);
                             if let Err(e) = notes::save(&self.root, &self.notes) {
@@ -1435,7 +1443,7 @@ then a blank line and a short body only if it helps explain why. Follow the styl
                             }
                         }
                         self.reload_keep_scroll();
-                        format!("applied edit to {}", p.path)
+                        format!("applied edit to {} — U undoes it", p.path)
                     }
                     Err(e) => e,
                 };
@@ -1448,7 +1456,35 @@ then a blank line and a short body only if it helps explain why. Follow the styl
         }
     }
 
-    fn apply_proposal(&self, p: &Proposal) -> Result<(), String> {
+    /// Undo the last applied AI edit, if the file has not changed since.
+    fn undo_ai_edit(&mut self) {
+        let Some((path, before, after, note)) = self.ai_undo.pop() else {
+            self.msg = "no AI edit to undo".into();
+            return;
+        };
+        let full = self.root.join(&path);
+        let now = std::fs::read_to_string(&full).unwrap_or_default();
+        if now != after {
+            self.msg = format!("{path} changed after the AI edit — not undone, so nothing is lost");
+            return;
+        }
+        if let Err(e) = std::fs::write(&full, before) {
+            self.msg = format!("could not write {path}: {e}");
+            return;
+        }
+        if let Some(n) = note {
+            self.notes.push(n);
+            if let Err(e) = notes::save(&self.root, &self.notes) {
+                self.msg = format!("could not save notes: {e}");
+                return;
+            }
+        }
+        self.reload_keep_scroll();
+        self.msg = format!("undid the AI edit to {path}");
+    }
+
+    /// Write one AI edit; returns the file's text before and after.
+    fn apply_proposal(&self, p: &Proposal) -> Result<(String, String), String> {
         if self.is_dirty() && self.open.as_ref().is_some_and(|o| o.path == p.path) {
             return Err(format!("{} has unsaved edits — save first", p.path));
         }
@@ -1456,7 +1492,8 @@ then a blank line and a short body only if it helps explain why. Follow the styl
         let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
         let content = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", p.path))?;
         let updated = propose::apply_to(&content, p)?;
-        std::fs::write(&full, updated).map_err(|e| format!("could not write {}: {e}", p.path))
+        std::fs::write(&full, &updated).map_err(|e| format!("could not write {}: {e}", p.path))?;
+        Ok((content, updated))
     }
 
     fn search_key(&mut self, k: KeyEvent) {
@@ -1798,6 +1835,7 @@ then a blank line and a short body only if it helps explain why. Follow the styl
             }
             KeyCode::Char('v') if self.view == View::Diff => self.toggle_viewed(),
             KeyCode::Char('C') => self.open_commit(),
+            KeyCode::Char('U') => self.undo_ai_edit(),
             KeyCode::Char('m') if self.view == View::Diff && !ctrl => self.start_note(),
             KeyCode::Char('M') if self.view == View::Diff => self.export_notes(),
             KeyCode::Char('L') if self.view == View::Diff => {

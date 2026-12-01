@@ -919,6 +919,7 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    m / M        note on the line at the top / copy all notes for your agent
    L            notes list: pick notes, a asks the AI for edits you accept with y
    C            commit what you staged (Tab: AI draft · Ctrl+S: commit)
+   U            undo the last AI edit you applied (if the file has not changed since)
                 (R review adds AI notes; edits proposed in chat also ask y / n)
    Enter        open file at cursor line   i  open & edit at cursor line
  Editing & Formatting (Prettier, Biome, rustfmt, gofmt, ruff, custom)
@@ -2062,6 +2063,66 @@ mod tests {
             (app.notes[0].line, app.notes[0].stale),
             (1, false),
             "back when the code returns"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn undoes_an_applied_ai_edit_only_when_safe() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-un-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.txt"), "one\nTWO\n").unwrap();
+        let mut app = App::new(d.clone());
+        let note = crate::notes::Note {
+            path: "a.txt".into(),
+            line: 2,
+            old: false,
+            code: "TWO".into(),
+            text: "lower it".into(),
+            ai: true,
+            stale: false,
+        };
+        app.notes = vec![note.clone()];
+        let edit = |old: &str, new: &str| crate::propose::Proposal {
+            path: "a.txt".into(),
+            note: Some(0),
+            old: old.into(),
+            new: new.into(),
+        };
+
+        app.key(KeyCode::Char('U').into());
+        assert!(app.msg.contains("no AI edit"), "{}", app.msg);
+        app.proposals = vec![(edit("TWO", "two"), Some(note.clone()))];
+        app.key(KeyCode::Char('y').into());
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert!(
+            app.notes.is_empty() && app.msg.contains("U undoes"),
+            "{}",
+            app.msg
+        );
+        app.key(KeyCode::Char('U').into());
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "one\nTWO\n"
+        );
+        assert_eq!(app.notes.len(), 1, "the note comes back");
+
+        app.proposals = vec![(edit("TWO", "two"), Some(note))];
+        app.key(KeyCode::Char('y').into());
+        std::fs::write(d.join("a.txt"), "one\ntwo\nmore\n").unwrap();
+        app.key(KeyCode::Char('U').into());
+        assert!(app.msg.contains("not undone"), "{}", app.msg);
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "one\ntwo\nmore\n"
         );
         std::fs::remove_dir_all(&d).ok();
     }
