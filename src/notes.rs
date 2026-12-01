@@ -10,6 +10,8 @@ pub struct Note {
     pub old: bool,
     pub code: String,
     pub text: String,
+    /// written by the AI (from `@@@ NOTE` lines), not by the user
+    pub ai: bool,
 }
 
 impl Note {
@@ -35,6 +37,7 @@ pub fn load(root: &Path) -> Vec<Note> {
                         old: n["old"].as_bool().unwrap_or(false),
                         code: n["code"].as_str().unwrap_or("").to_string(),
                         text: n["text"].as_str()?.to_string(),
+                        ai: n["ai"].as_bool().unwrap_or(false),
                     })
                 })
                 .collect()
@@ -47,9 +50,24 @@ pub fn save(root: &Path, notes: &[Note]) -> std::io::Result<()> {
         .ok_or_else(|| std::io::Error::other("no git dir"))?;
     let v: Vec<Value> = notes
         .iter()
-        .map(|n| json!({"path": n.path, "line": n.line, "old": n.old, "code": n.code, "text": n.text}))
+        .map(|n| json!({"path": n.path, "line": n.line, "old": n.old, "code": n.code, "text": n.text, "ai": n.ai}))
         .collect();
     std::fs::write(file, serde_json::to_string_pretty(&v).unwrap_or_default())
+}
+
+/// Find `@@@ NOTE path:line text` lines in an AI answer: (path, line, text).
+pub fn parse_ai(text: &str) -> Vec<(String, u32, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let rest = l.trim().strip_prefix("@@@ NOTE ")?;
+            let (loc, msg) = rest.split_once(char::is_whitespace)?;
+            let (path, line) = loc.trim_matches('`').rsplit_once(':')?;
+            let path = path.trim_start_matches("./");
+            let msg = msg.trim().trim_start_matches(['-', '—', ':']).trim();
+            let line = line.parse::<u32>().ok().filter(|n| *n > 0)?;
+            (!path.is_empty() && !msg.is_empty()).then(|| (path.to_string(), line, msg.to_string()))
+        })
+        .collect()
 }
 
 /// Markdown a coding agent can act on: one bullet per note, sorted by file and line.
@@ -100,6 +118,18 @@ mod tests {
     }
 
     #[test]
+    fn parses_ai_note_lines() {
+        let t = "Found two issues.\n@@@ NOTE `src/a.rs:12` — unwrap can panic\n  @@@ NOTE ./b.rs:3 off by one\n@@@ NOTE c.rs:0 bad line\n@@@ NOTE d.rs:x nope\n@@@ NOTE e.rs:4\n";
+        assert_eq!(
+            parse_ai(t),
+            vec![
+                ("src/a.rs".into(), 12, "unwrap can panic".into()),
+                ("b.rs".into(), 3, "off by one".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn export_sorts_and_quotes_code() {
         let n = |path: &str, line, old, text: &str| Note {
             path: path.into(),
@@ -107,6 +137,7 @@ mod tests {
             old,
             code: "  let x = 1;".into(),
             text: text.into(),
+            ai: false,
         };
         let out = export(
             &[

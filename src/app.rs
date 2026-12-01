@@ -109,7 +109,8 @@ pub struct App {
     pub notes_picked: HashSet<usize>,
     /// notes sent to the AI for a fix, while it works
     fixing: Option<Vec<Note>>,
-    fix_text: String,
+    /// all assistant text of the current AI run, scanned for edits and notes when it ends
+    run_text: String,
     /// AI edits waiting for y / n; the first one is shown
     pub proposals: Vec<(Proposal, Option<Note>)>,
 }
@@ -167,7 +168,7 @@ impl App {
             notes_sel: 0,
             notes_picked: HashSet::new(),
             fixing: None,
-            fix_text: String::new(),
+            run_text: String::new(),
             proposals: vec![],
         };
         a.notes = saved_notes;
@@ -954,6 +955,7 @@ impl App {
             old,
             code,
             text: String::new(),
+            ai: false,
         });
     }
 
@@ -1106,7 +1108,6 @@ impl App {
         let shown = format!("fix {} review note(s)", sent.len());
         self.notes_open = false;
         self.notes_picked.clear();
-        self.fix_text.clear();
         self.fixing = Some(sent.clone());
         self.chat_request(shown, propose::prompt(&sent));
         if !self.chat.busy {
@@ -1116,11 +1117,11 @@ impl App {
         }
     }
 
+    /// When an AI run ends: queue any edit blocks for y / n, and turn `@@@ NOTE`
+    /// lines into AI notes (only for normal chat, not note fixes).
     fn finish_fix(&mut self, ok: bool) {
-        let Some(sent) = self.fixing.take() else {
-            return;
-        };
-        let text = std::mem::take(&mut self.fix_text);
+        let sent = self.fixing.take();
+        let text = std::mem::take(&mut self.run_text);
         if !ok {
             return;
         }
@@ -1129,13 +1130,53 @@ impl App {
             .into_iter()
             .filter(|p| tools::safe_path(&root, &p.path).is_ok_and(|f| f.is_file()))
             .map(|p| {
-                let note = p.note.and_then(|i| sent.get(i).cloned());
+                let note = sent
+                    .as_ref()
+                    .and_then(|s| p.note.and_then(|i| s.get(i).cloned()));
                 (p, note)
             })
             .collect();
-        if self.proposals.is_empty() {
+        let added = if sent.is_none() {
+            self.add_ai_notes(&text)
+        } else {
+            0
+        };
+        if added > 0 {
+            self.msg = format!("AI added {added} note(s) — L to pick what it should fix");
+        } else if sent.is_some() && self.proposals.is_empty() {
             self.msg = "AI proposed no edits — see the AI panel (A)".into();
         }
+    }
+
+    fn add_ai_notes(&mut self, text: &str) -> usize {
+        let mut added = 0;
+        for (path, line, msg) in notes::parse_ai(text) {
+            let Ok(full) = tools::safe_path(&self.root, &path) else {
+                continue;
+            };
+            if self.notes.iter().any(|n| n.same_spot(&path, line, false)) {
+                continue;
+            }
+            let code = std::fs::read_to_string(&full)
+                .ok()
+                .and_then(|t| t.lines().nth(line as usize - 1).map(str::to_string))
+                .unwrap_or_default();
+            self.notes.push(Note {
+                path,
+                line,
+                old: false,
+                code,
+                text: msg,
+                ai: true,
+            });
+            added += 1;
+        }
+        if added > 0
+            && let Err(e) = notes::save(&self.root, &self.notes)
+        {
+            self.msg = format!("could not save notes: {e}");
+        }
+        added
     }
 
     fn proposal_key(&mut self, k: KeyEvent) {
@@ -1628,7 +1669,7 @@ impl App {
                 self.chat.refs.clear();
                 return;
             }
-            "/review" => "Review the current changes. Use git_diff and read surrounding code where needed. Report real bugs, regressions, missed edge cases and risky changes, most severe first, each with a path:line reference. Say so plainly if it looks fine.".to_string(),
+            "/review" => "Review the current changes. Use git_diff and read surrounding code where needed. Report real bugs, regressions, missed edge cases and risky changes, most severe first. Put each finding on its own line as `@@@ NOTE path:line short description` (path:line in the new file) so the user can pick which ones you fix. Say so plainly if it looks fine.".to_string(),
             "/explain" => "Explain what the change I'm looking at does and why it likely was made, then point out anything suspicious. Keep it short.".to_string(),
             "/summary" => "Summarize all current changes in plain words: what was done, grouped by intent, and which files matter most.".to_string(),
             _ => text.clone(),
@@ -1638,6 +1679,9 @@ impl App {
 
     /// Send `prompt` to the AI; the chat shows `text` as the user's message.
     fn chat_request(&mut self, text: String, prompt: String) {
+        if !self.chat.busy {
+            self.run_text.clear();
+        }
         let Some(cfg) = self.chat.cfg.clone() else {
             self.chat.items.push(Item::Info(llm::setup_help()));
             return;
@@ -1682,10 +1726,8 @@ impl App {
         for ev in evs {
             match ev {
                 Ev::Text(t) => {
-                    if self.fixing.is_some() {
-                        self.fix_text.push_str(&t);
-                        self.fix_text.push('\n');
-                    }
+                    self.run_text.push_str(&t);
+                    self.run_text.push('\n');
                     self.chat.refs = chat::extract_refs(&t, &self.all);
                     self.chat.items.push(Item::Assistant(t));
                 }

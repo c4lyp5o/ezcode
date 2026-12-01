@@ -702,6 +702,10 @@ fn draw_notes(f: &mut Frame, app: &App, p: &Palette) {
         lines.push(Line::from(vec![
             Span::styled(format!(" {pick} "), Style::new().fg(p.accent)),
             Span::styled(
+                if n.ai { "AI " } else { "" },
+                Style::new().fg(p.accent).bold(),
+            ),
+            Span::styled(
                 format!("{}:{}{side}  ", n.path, n.line),
                 Style::new().fg(p.mute),
             ),
@@ -772,6 +776,7 @@ fn draw_help(f: &mut Frame, p: &Palette) {
    x            discard that hunk (press twice; cannot be undone)
    m / M        note on the line at the top / copy all notes for your agent
    L            notes list: pick notes, a asks the AI for edits you accept with y
+                (R review adds AI notes; edits proposed in chat also ask y / n)
    Enter        open file at cursor line   i  open & edit at cursor line
  Editing & Formatting (Prettier, Biome, rustfmt, gofmt, ruff, custom)
    i            enter Edit mode (Esc leaves Edit mode)
@@ -1391,6 +1396,7 @@ mod tests {
             old: false,
             code: String::new(),
             text: text.into(),
+            ai: false,
         };
         app.notes = vec![note(1, "fine"), note(2, "why caps?")];
 
@@ -1426,6 +1432,52 @@ mod tests {
         assert!(app.proposals.is_empty());
         assert_eq!(app.notes.len(), 1, "the fixed note is resolved");
         assert_eq!(app.notes[0].text, "fine");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn ai_review_writes_notes_and_chat_edits_become_proposals() {
+        use ratatui::crossterm::event::KeyCode;
+        let d = std::env::temp_dir().join(format!("ezcode-ar-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        sh(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        std::fs::write(d.join("a.txt"), "one\nTWO\n").unwrap();
+
+        let reply = "Two findings.\n@@@ NOTE a.txt:2 shouting in a text file\n\
+@@@ NOTE ../etc/passwd:1 outside\nAnd a quick fix:\n@@@ EDIT a.txt\none\n@@@ WITH\nONE\n@@@ END\n";
+        let mut app = App::new(d.clone());
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: fake_llm(reply),
+            api_key: String::new(),
+            model: "test".into(),
+        });
+        app.key(KeyCode::Char('R').into());
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(app.notes.len(), 1, "note outside the repo is dropped");
+        let n = &app.notes[0];
+        assert!(n.ai && n.line == 2 && n.code == "TWO", "{n:?}");
+        assert_eq!(app.proposals.len(), 1, "chat edits open the y / n popup");
+        assert!(app.proposals[0].1.is_none());
+        app.key(KeyCode::Char('y').into());
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "ONE\nTWO\n"
+        );
+
+        app.key(KeyCode::Char('L').into());
+        let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let s = screen(&t);
+        assert!(s.contains("AI a.txt:2") && s.contains("shouting"), "{s}");
+        assert_eq!(crate::notes::load(&d).len(), 1, "AI notes are saved");
         std::fs::remove_dir_all(&d).ok();
     }
 

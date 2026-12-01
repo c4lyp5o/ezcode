@@ -141,6 +141,7 @@ mod tests {
             old: false,
             code: "let x;".into(),
             text: "rename".into(),
+            ai: false,
         };
         let s = prompt(&[n.clone(), n]);
         assert!(s.contains("#1 `a.rs:3`: rename\n   > let x;\n#2 "), "{s}");

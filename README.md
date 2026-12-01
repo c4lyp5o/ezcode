@@ -17,7 +17,7 @@ Single binary. Runs on Windows, Linux, and macOS.
 - **Hunk actions** — stage (`y`), unstage (`u`), or discard (`x`, press twice) the hunk at the top of the view. Line endings are kept exactly. On an untracked file, `y` stages it and `x` deletes it.
 - **Built-in editor** — press `i` to edit at the cursor line. Preserves `CRLF`/`LF` line endings, supports undo/redo (`Ctrl+Z`/`Ctrl+Y`), auto-indent, paste, and mouse cursor placement.
 - **Formatters** — auto-detects Biome, Prettier, `rustfmt`, `gofmt`, `ruff`, `black`, `clang-format`, and `shfmt`, or runs any custom stdin-to-stdout command. Press `Ctrl+F` (or `F`) to format, or enable `format_on_save`.
-- **AI assistant** — press `a` for an OpenAI-compatible chat panel with a read-only agentic tool loop (`read_file`, `list_files`, `search`, `git_diff`, `git_log`, `git_show`). Jump to `path:line` references with `1`–`9`.
+- **AI assistant** — press `a` for an OpenAI-compatible chat panel with a read-only agentic tool loop (`read_file`, `list_files`, `search`, `git_diff`, `git_log`, `git_show`). Jump to `path:line` references with `1`–`9`. `R` (review) turns each finding into an AI note in the `L` list, so you pick which ones it should fix. Ask for any change in chat ("add a `--json` flag") and the edits it proposes open the same `y` / `n` popup.
 - **Dark and light themes** — dark by default; press `t` to switch to light.
 
 ## Quick start
