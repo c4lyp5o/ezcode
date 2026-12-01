@@ -1,69 +1,73 @@
-# Developer Guide
+# Developer guide
 
-Build, test, lint, and release instructions for ezcode.
+How to build, test and release ezcode.
 
-## Requirements
+## What you need
 
-- Rust 1.85+ (edition 2024)
-- `git` on `PATH`
+- Rust 1.88 or newer. The code uses `if let … && let` chains, which need it.
+- `git` on your `PATH`.
 
-## Commands
+## Build and run
 
-Run the test suite:
-
-```bash
-cargo test
-```
-
-Check formatting and lints:
-
-```bash
-cargo fmt --check
-cargo clippy -- -D warnings
-```
-
-Build and run a release binary against the current repository:
+This builds a release binary and starts it on the current repository:
 
 ```bash
 cargo build --release
 ./target/release/ezcode
 ```
 
-On Windows PowerShell:
+In PowerShell:
 
 ```powershell
 cargo build --release
 .\target\release\ezcode.exe
 ```
 
-## Layout
+## Check your change
 
-| Path | Responsibility |
+Run all three before you open a pull request. CI runs the same.
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+The tests need no network and no API key. They make temporary git repositories, draw the
+screen with `ratatui`'s `TestBackend`, and stand in for the AI with a small local server.
+Tests live next to the code they test.
+
+## Code layout
+
+| Path | What it does |
 |---|---|
-| `src/main.rs` | CLI flags (`-h`, `-V`), terminal setup/teardown, event loop |
-| `src/app.rs` | Application state, key/mouse handlers, auto-refresh |
-| `src/ui.rs` | `ratatui` widgets, layout, diff/editor/chat rendering, render tests |
-| `src/theme.rs` | Dark (default) and light colour palettes |
-| `src/git.rs` | Git command runner, diff parser, intra-line emphasis, ref compare, hunk patches for `git apply` |
-| `src/hl.rs` | `syntect` syntax highlighting for dark and light themes |
-| `src/editor.rs` | Text buffer, CRLF/LF preservation, undo/redo, auto-indent |
-| `src/fmt.rs` | Formatter auto-detection and stdin-to-stdout runner |
-| `src/config.rs` | Global and repo-local configuration loader |
-| `src/chat.rs` | Chat state, `path:line` reference extraction, word wrap |
-| `src/notes.rs` | Review notes: storage in the git dir, Markdown export, OSC 52 clipboard |
-| `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` block parser, exact-once apply that keeps CRLF |
-| `src/llm.rs` | OpenAI-compatible agentic tool loop (up to 16 rounds) |
-| `src/tools.rs` | Read-only repo-confined tools for the AI loop |
+| `src/main.rs` | Command-line flags (`-h`, `-V`), terminal setup, event loop |
+| `src/app.rs` | App state, keys and mouse, auto-refresh, hunk actions, notes and AI flows |
+| `src/ui.rs` | Layout and drawing for every pane and popup, and the screen tests |
+| `src/theme.rs` | Dark (default) and light colours |
+| `src/git.rs` | Git commands, diff parser, views and compare, hunk patches for `git apply` |
+| `src/hl.rs` | Syntax highlighting with `syntect` |
+| `src/editor.rs` | Text buffer: CRLF/LF kept, undo/redo, auto-indent |
+| `src/fmt.rs` | Picks a formatter and runs it on the buffer |
+| `src/config.rs` | Reads the global and repository config files and environment variables |
+| `src/chat.rs` | Chat state, `path:line` links, word wrap |
+| `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |
+| `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` parser, apply-once that keeps CRLF |
+| `src/llm.rs` | The AI loop over `/chat/completions`, up to 16 tool rounds |
+| `src/tools.rs` | The AI's read-only tools, kept inside the repository |
 
-## Tests
+## Branches
 
-Unit and render tests live alongside each module (`src/git.rs`, `src/editor.rs`, `src/fmt.rs`, `src/config.rs`, `src/chat.rs`, `src/hl.rs`, `src/tools.rs`, `src/notes.rs`, `src/propose.rs`, `src/ui.rs`). They use `ratatui::backend::TestBackend` and temporary git repos, so they run offline with no external services required.
+- `development` is where work lands. Open pull requests against it.
+- `master` is released code. It changes only by a pull request from `development`.
 
-## Branches and Releases
+## Release
 
-- Open pull requests against `development`.
-- CI runs `test.yml` (fmt, clippy, test) on Windows, Linux, and macOS.
-- To release:
-  1. Update `version` in `Cargo.toml`, `Current: vX.Y.Z` in `VERSION.md`, and `CHANGELOG.md`.
-  2. Merge `development` into `master`.
-  3. Push tag `vX.Y.Z` on `master`. `publish.yml` verifies the version, runs tests, builds release archives for Windows (x64 and arm64), Linux (x64), and macOS (arm64 and x64), writes `SHA256SUMS`, and creates the GitHub Release.
+1. Set the new version in `Cargo.toml`. Set `Current: vX.Y.Z` and add a History line in
+   `VERSION.md`. Move the `[Unreleased]` notes in `CHANGELOG.md` under the new version.
+2. Merge `development` into `master` with a pull request.
+3. Tag `master` as `vX.Y.Z` and push the tag.
+
+`publish.yml` then checks the tag matches `Cargo.toml` and `VERSION.md`, runs the tests,
+builds Windows (x64 and Arm), Linux (x64) and macOS (Apple silicon and Intel), writes
+`SHA256SUMS`, and creates the GitHub release.

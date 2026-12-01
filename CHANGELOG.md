@@ -12,6 +12,14 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Compare against any branch, tag, or commit with `c` (`R` becomes `R...HEAD`; `A..B` and `A...B` are kept), with `Tab` completion of ref names.
 - Stage (`y`), unstage (`u`), and discard (`x`, press twice) the current hunk from the diff view.
 
+### Fixed
+- The "No changes in this view" message now shows on a clean repository; before, it was drawn into a box with no height.
+- The footer drops key hints that do not fit, and always keeps `? help` and `q quit`.
+
+### Changed
+- README rewritten in the ez docs style: plain words, task sections with numbered steps, "You should see" checks and *you see* / *do this* tables, including a step-by-step **Connect an AI model** section.
+- DEVELOPER.md: Rust 1.88 or newer is required (it said 1.85), and the clippy command matches CI (`--all-targets`).
+
 ## [0.1.0] - 2026-12-01
 
 ### Added

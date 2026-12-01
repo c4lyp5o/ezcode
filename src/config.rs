@@ -197,6 +197,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn readme_ai_examples_parse() {
+        let has_env = [
+            "EZCODE_MODEL",
+            "EZCODE_BASE_URL",
+            "OPENAI_BASE_URL",
+            "EZCODE_API_KEY",
+            "OPENAI_API_KEY",
+        ]
+        .iter()
+        .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
+        if has_env {
+            return;
+        }
+        let mut kv = HashMap::new();
+        parse_kv(
+            "base_url = https://api.openai.com/v1\napi_key = sk-your-key\nmodel = gpt-4o-mini\n",
+            &mut kv,
+        );
+        let ai = AppConfig::from_map_and_env(&kv).ai.expect("AI is on");
+        assert_eq!(ai.base_url, "https://api.openai.com/v1");
+        assert_eq!(ai.api_key, "sk-your-key");
+        assert_eq!(ai.model, "gpt-4o-mini");
+
+        let mut kv = HashMap::new();
+        parse_kv(
+            "base_url = http://localhost:11434/v1/\r\nmodel = qwen2.5-coder\r\n",
+            &mut kv,
+        );
+        let ai = AppConfig::from_map_and_env(&kv).ai.expect("AI is on");
+        assert_eq!(
+            (ai.base_url.as_str(), ai.api_key.as_str()),
+            ("http://localhost:11434/v1", "")
+        );
+
+        let mut kv = HashMap::new();
+        parse_kv("api_key = sk-your-key\n", &mut kv);
+        assert!(
+            AppConfig::from_map_and_env(&kv).ai.is_none(),
+            "no model, AI stays off"
+        );
+    }
+
+    #[test]
     fn parses_sections_and_formatters() {
         let mut kv = HashMap::new();
         parse_kv(
