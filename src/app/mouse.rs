@@ -188,8 +188,8 @@ impl App {
             }
             return;
         }
-        // a stray click must never commit or run a formatter
-        if self.commit_box.open || self.trust.ask.is_some() {
+        // a stray click must never commit, run a formatter or answer a command request
+        if self.commit_box.open || self.trust.ask.is_some() || self.run_ask.is_some() {
             return;
         }
         let pr = self.popup_rect;

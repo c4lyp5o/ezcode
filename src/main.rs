@@ -10,6 +10,7 @@ mod hl;
 mod llm;
 mod notes;
 mod propose;
+mod run;
 mod theme;
 mod tools;
 mod ui;

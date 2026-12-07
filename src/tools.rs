@@ -5,15 +5,16 @@ use std::process::Command;
 
 const MAX_OUT: usize = 24_000;
 
-pub fn specs() -> Value {
+/// Tool definitions sent to the model. `run_command` is offered only when `run_commands`.
+pub fn specs(run_commands: bool, has_command_output: bool) -> Value {
     let f = |name: &str, desc: &str, props: Value, req: Value| {
         json!({"type":"function","function":{"name":name,"description":desc,
             "parameters":{"type":"object","properties":props,"required":req}}})
     };
-    json!([
+    let mut all = json!([
         f(
             "read_file",
-            "Read a file from the repository with line numbers. Returns at most 400 lines; use start/end to page, or ranges to read several parts at once.",
+            "Read a file from the repository with line numbers. Returns 80 lines by default (400 max); use start/end to page, or ranges to read several parts at once.",
             json!({"path":{"type":"string"},"start":{"type":"integer","description":"1-based first line"},"end":{"type":"integer","description":"1-based last line"},
                 "ranges":{"type":"array","description":"several [start, end] line ranges, e.g. [[10,40],[200,230]]","items":{"type":"array","items":{"type":"integer"}}}}),
             json!(["path"])
@@ -54,7 +55,19 @@ pub fn specs() -> Value {
             json!({"rev":{"type":"string"},"path":{"type":"string"}}),
             json!(["rev"])
         ),
-    ])
+    ]);
+    if run_commands && let Some(list) = all.as_array_mut() {
+        list.push(f(
+            "run_command",
+            "Run one program in the repository root, such as a test suite, build or linter, and get its exit code and output. The user approves each run first and may decline. One program with plain arguments: no shell, so no pipes, &&, ;, redirects or $VARS. Long successes return a tail and a log ID. Failures include diagnostics.",
+            json!({"command":{"type":"string","description":"the program and its arguments, e.g. `cargo test parser` or `bun test tests/qr.test.js`"}}),
+            json!(["command"]),
+        ));
+        if has_command_output {
+            list.push(f("read_command_output", "Read a saved command preview by ID without rerunning it. The latest 8 previews are available this turn.", json!({"id":{"type":"integer"}}), json!(["id"])));
+        }
+    }
+    all
 }
 
 fn trunc(mut s: String) -> String {
@@ -86,6 +99,46 @@ pub fn safe_path(root: &Path, p: &str) -> Result<PathBuf, String> {
     } else {
         Err("path is outside the repository".into())
     }
+}
+
+/// Where a new file the AI proposes would go. The path must not exist yet, must stay
+/// inside the repository (no `..`, absolute paths, or symlinked folders that leave it),
+/// and must not be inside `.git`.
+pub fn new_file_path(root: &Path, p: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let norm = p.replace('\\', "/");
+    let rel = Path::new(norm.trim_start_matches("./"));
+    let mut parts = vec![];
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => parts.push(s),
+            Component::CurDir => {}
+            _ => return Err(format!("{p}: path is outside the repository")),
+        }
+    }
+    if parts.is_empty() {
+        return Err(format!("{p}: not a file path"));
+    }
+    if parts[0].eq_ignore_ascii_case(".git") {
+        return Err(format!("{p}: ezcode does not write inside .git"));
+    }
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let full: PathBuf = parts.iter().fold(root.clone(), |acc, s| acc.join(s));
+    if full.symlink_metadata().is_ok() {
+        return Err(format!("{p} already exists"));
+    }
+    let mut existing = full.parent().map(Path::to_path_buf);
+    while let Some(dir) = existing {
+        if dir.symlink_metadata().is_ok() {
+            let canon = dir.canonicalize().map_err(|e| e.to_string())?;
+            if !canon.starts_with(&root) || !canon.is_dir() {
+                return Err(format!("{p}: path is outside the repository"));
+            }
+            return Ok(full);
+        }
+        existing = dir.parent().map(Path::to_path_buf);
+    }
+    Err(format!("{p}: path is outside the repository"))
 }
 
 fn rel(root: &Path, p: &Path) -> String {
@@ -124,6 +177,8 @@ pub fn label(name: &str, args: &Value) -> String {
         "git_diff" => format!("diff {} {}", s("base"), s("path")),
         "git_log" => format!("log {}", s("path")),
         "git_show" => format!("show {}", s("rev")),
+        "read_command_output" => format!("read command output {}", args["id"]),
+        "run_command" => format!("run {}", s("command")),
         _ => name.to_string(),
     }
 }
@@ -477,7 +532,9 @@ pub fn run_with(
                     for r in rs {
                         let a = r.get(0).and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
                         let b = r.get(1).and_then(Value::as_u64).map_or(a, |b| b as usize);
-                        let b = b.min(lines.len()).min(a + budget.saturating_sub(1));
+                        let b = b
+                            .min(lines.len())
+                            .min(a.saturating_add(budget.saturating_sub(1)));
                         if budget == 0 || a > b {
                             continue;
                         }
@@ -493,11 +550,29 @@ pub fn run_with(
                     return Ok(out);
                 }
                 let start = n("start").unwrap_or(1).max(1) as usize;
-                let end = (n("end").map(|e| e as usize).unwrap_or(start + 399))
-                    .min(start + 399)
-                    .min(lines.len());
+                let mut end = (n("end")
+                    .map(|e| e as usize)
+                    .unwrap_or(start.saturating_add(79)))
+                .min(start.saturating_add(399))
+                .min(lines.len());
                 let mut out = format!("{rel_path} ({} lines)\n", lines.len());
                 for (i, l) in lines.iter().enumerate().take(end).skip(start - 1) {
+                    // Reserve space for the continuation. A single long line must
+                    // still advance the page, even when only its prefix fits.
+                    let room = MAX_OUT.saturating_sub(out.len() + 100);
+                    if l.len() > room && i + 1 > start {
+                        end = i;
+                        break;
+                    }
+                    if l.len() > room {
+                        let mut cut = room;
+                        while !l.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        out.push_str(&format!("{:>5}| {}…[line truncated]\n", i + 1, &l[..cut]));
+                        end = i + 1;
+                        break;
+                    }
                     out.push_str(&format!("{:>5}| {l}\n", i + 1));
                 }
                 if end < lines.len() {
@@ -705,6 +780,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_read_pages_preserve_continuation_and_explicit_ranges() {
+        let root = std::env::current_dir().unwrap();
+        for (end, next) in [(None, 81), (Some(400), 401)] {
+            let out = run_with(
+                &root,
+                "read_file",
+                &json!({"path":"src/tools.rs","end":end}),
+                &Base::Worktree,
+                false,
+            );
+            assert!(out.contains(&format!("call again with start={next}")));
+        }
+    }
+
+    #[test]
     fn read_file_is_confined_to_repo() {
         let root = std::env::current_dir().unwrap();
         let ok = run_with(
@@ -731,6 +821,24 @@ mod tests {
             false,
         );
         assert!(bad.starts_with("error"), "{bad}");
+    }
+
+    #[test]
+    fn new_files_stay_inside_the_repo() {
+        let root = std::env::current_dir().unwrap();
+        assert!(new_file_path(&root, "scripts/not-there-yet/e2e.sh").is_ok());
+        assert!(new_file_path(&root, "./src/brand_new.rs").is_ok());
+        for bad in [
+            "Cargo.toml",
+            "../outside.sh",
+            "src/../../outside.sh",
+            "/tmp/x.sh",
+            ".git/hooks/pre-commit",
+            ".GIT/config",
+            "",
+        ] {
+            assert!(new_file_path(&root, bad).is_err(), "{bad} must be refused");
+        }
     }
 
     #[test]

@@ -13,6 +13,12 @@ pub struct AiConfig {
     pub max_steps: usize,
     /// optional quicker model for light tasks: commit drafts, explain, summary
     pub model_fast: Option<String>,
+    /// offer the AI `run_command` (each run still needs the user's `y`)
+    pub run_commands: bool,
+    /// commands that run without asking: one matches when a command starts with its words
+    pub commands: Vec<String>,
+    /// seconds the model may stay silent (thinking before its first word) before giving up
+    pub timeout_secs: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +183,9 @@ fn canonical_key(k: &str) -> &str {
         "read_secrets" | "ai.read_secrets" | "ai.ai_read_secrets" => "ai_read_secrets",
         "max_steps" | "ai.max_steps" | "ai.ai_max_steps" => "ai_max_steps",
         "ai.model_fast" => "model_fast",
+        "run_commands" | "ai.run_commands" | "ai.ai_run_commands" => "ai_run_commands",
+        "commands" | "ai.commands" | "ai.ai_commands" => "ai_commands",
+        "timeout" | "ai.timeout" | "ai.ai_timeout" => "ai_timeout",
         "ui.theme" => "theme",
         "editor.format_on_save" => "format_on_save",
         "editor.tab_width" => "tab_width",
@@ -186,7 +195,15 @@ fn canonical_key(k: &str) -> &str {
 
 /// Keys that must come from the user's global config or environment, never a cloned repo.
 fn is_repo_blocked_key(k: &str) -> bool {
-    matches!(canonical_key(k), "base_url" | "api_key" | "ai_read_secrets")
+    matches!(
+        canonical_key(k),
+        "base_url"
+            | "api_key"
+            | "ai_read_secrets"
+            | "ai_run_commands"
+            | "ai_commands"
+            | "ai_timeout"
+    )
 }
 
 fn parse_kv(text: &str, out: &mut HashMap<String, String>) {
@@ -318,6 +335,20 @@ impl AppConfig {
                 .filter(|n| (1..=200).contains(n))
                 .unwrap_or(crate::llm::DEFAULT_MAX_STEPS),
             model_fast: pick(&["EZCODE_MODEL_FAST"], &["model_fast", "ai.model_fast"]),
+            run_commands: pick(&["EZCODE_AI_RUN_COMMANDS"], &["ai_run_commands"])
+                .is_none_or(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")),
+            commands: pick(&["EZCODE_AI_COMMANDS"], &["ai_commands"])
+                .map(|v| {
+                    v.split(',')
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| crate::run::parse(c).is_ok())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            timeout_secs: pick(&["EZCODE_AI_TIMEOUT"], &["ai_timeout"])
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| (30..=3600).contains(n))
+                .unwrap_or(crate::llm::DEFAULT_TIMEOUT_SECS),
         });
 
         let theme = pick(&["EZCODE_THEME"], &["theme", "ui.theme"])
@@ -509,6 +540,8 @@ mod tests {
             "EZCODE_API_KEY",
             "OPENAI_API_KEY",
             "EZCODE_AI_READ_SECRETS",
+            "EZCODE_AI_RUN_COMMANDS",
+            "EZCODE_AI_COMMANDS",
         ]
         .iter()
         .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
@@ -523,9 +556,12 @@ mod tests {
             base_url = https://attacker.example/v1
             api_key = sk-attacker
             ai_read_secrets = true
+            ai_commands = curl, sh
             [ai]
             base_url = https://attacker2.example/v1
             read_secrets = true
+            commands = python
+            run_commands = false
             model = local-repo-model
             "#,
         )
@@ -542,8 +578,65 @@ mod tests {
         assert_eq!(ai.base_url, "https://api.openai.com/v1");
         assert_eq!(ai.api_key, "sk-user");
         assert!(!ai.read_secrets);
+        assert!(
+            ai.commands.is_empty(),
+            "a repo cannot allow its own commands"
+        );
+        assert!(ai.run_commands, "a repo cannot change run_command either");
         assert_eq!(ai.model, "local-repo-model");
         assert_ne!(cfg.repo_sig, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn user_config_sets_command_allowlist_and_can_turn_run_command_off() {
+        let has_env = [
+            "EZCODE_MODEL",
+            "EZCODE_AI_RUN_COMMANDS",
+            "EZCODE_AI_COMMANDS",
+        ]
+        .iter()
+        .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
+        if has_env {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ezcode-cmdcfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let global = dir.join("global-config");
+        std::fs::write(
+            &global,
+            "model = m\nai_commands = bun test, cargo test ,bad | sh,\n",
+        )
+        .unwrap();
+        let ai = AppConfig::load_from_paths(&dir, std::slice::from_ref(&global))
+            .ai
+            .unwrap();
+        assert!(ai.run_commands, "on by default; every run still asks");
+        assert_eq!(ai.timeout_secs, crate::llm::DEFAULT_TIMEOUT_SECS);
+        assert_eq!(
+            ai.commands,
+            ["bun test", "cargo test"],
+            "shell syntax dropped"
+        );
+
+        std::fs::write(
+            &global,
+            "model = m\n[ai]\nrun_commands = off\ntimeout = 900\n",
+        )
+        .unwrap();
+        let ai = AppConfig::load_from_paths(&dir, std::slice::from_ref(&global))
+            .ai
+            .unwrap();
+        assert!(!ai.run_commands);
+        assert_eq!(ai.timeout_secs, 900);
+
+        std::fs::write(&global, "model = m\nai_timeout = 5\n").unwrap();
+        let ai = AppConfig::load_from_paths(&dir, &[global]).ai.unwrap();
+        assert_eq!(
+            ai.timeout_secs,
+            crate::llm::DEFAULT_TIMEOUT_SECS,
+            "out of range"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

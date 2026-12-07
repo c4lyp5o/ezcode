@@ -18,7 +18,7 @@ impl App {
             KeyCode::Esc => {
                 self.commit_box.open = false;
                 if self.commit_box.drafting {
-                    self.chat.cancel.store(true, Ordering::Relaxed);
+                    self.cancel_ai();
                 }
             }
             KeyCode::Char('s') if ctrl => {

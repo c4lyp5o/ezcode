@@ -9,7 +9,7 @@ impl App {
             KeyCode::Esc => self.chat.typing = false,
             KeyCode::Char('c') if ctrl => {
                 if self.chat.busy {
-                    self.chat.cancel.store(true, Ordering::Relaxed);
+                    self.cancel_ai();
                 } else {
                     self.chat.typing = false;
                 }
@@ -52,6 +52,19 @@ impl App {
 
     /// Describe what the user is looking at, attached to each question.
     pub(super) fn chat_context(&self) -> String {
+        let mut s = self.describe_view();
+        if s.len() > 4000 {
+            let mut end = 4000;
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+            s.push_str("\n…[IDE context trimmed; use tools for more]");
+        }
+        s
+    }
+
+    fn describe_view(&self) -> String {
         let allow = self.chat.cfg.as_ref().is_some_and(|c| c.read_secrets);
         let hidden =
             |p: &str, old: Option<&str>| tools::is_hidden_from_ai(&self.root, p, old, allow);
@@ -59,14 +72,18 @@ impl App {
         let list: Vec<String> = self
             .files
             .iter()
-            .take(40)
+            .take(12)
             .map(|f| format!("{} {} (+{} -{})", f.status.letter(), f.path, f.adds, f.dels))
             .collect();
         s.push_str(&format!(
             "Diff base: {}. Changed files ({}): {}\n",
             self.base().label(),
             self.files.len(),
-            list.join(", ")
+            if self.files.len() > list.len() {
+                format!("{}, …", list.join(", "))
+            } else {
+                list.join(", ")
+            }
         ));
         match self.view {
             View::Diff => {
@@ -83,23 +100,40 @@ impl App {
                     s.push_str(&format!(", cursor near new line {n}"));
                 }
                 s.push_str(":\n");
-                let mut d = String::new();
-                for h in &f.hunks {
-                    d.push_str(&format!("{}\n", h.header));
-                    for l in &h.lines {
+                if let Some(h) = self.cur_hunk().and_then(|i| f.hunks.get(i)) {
+                    s.push_str(&h.header);
+                    s.push('\n');
+                    let offset = self
+                        .rows
+                        .get(self.scroll..)
+                        .and_then(|rows| {
+                            rows.iter().find_map(|row| match row {
+                                Row::Line(_, l)
+                                | Row::Pair(_, Some((_, l)))
+                                | Row::Pair(Some((_, l)), _) => Some(*l),
+                                Row::Hunk(_) => Some(0),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or(0);
+                    for l in h.lines.iter().skip(offset).take(48) {
                         let sign = match l.kind {
                             Kind::Add => '+',
                             Kind::Del => '-',
                             Kind::Ctx => ' ',
                         };
-                        d.push_str(&format!("{sign}{}\n", l.text));
+                        s.push(sign);
+                        s.push_str(&l.text);
+                        s.push('\n');
+                        if s.len() >= 4000 {
+                            break;
+                        }
                     }
-                    if d.len() > 10_000 {
-                        d.push_str("…[truncated; use git_diff for the rest]\n");
-                        break;
+                    if offset > 0 || offset.saturating_add(48) < h.lines.len() || f.hunks.len() > 1
+                    {
+                        s.push_str("…[excerpt; use git_diff for more]\n");
                     }
                 }
-                s.push_str(&d);
             }
             View::Files => {
                 if let Some(o) = &self.open {
@@ -130,7 +164,7 @@ impl App {
         self.chat.open = true;
         let text = text.trim().to_string();
         let prompt = match text.as_str() {
-            "/clear" => {
+            "/clear" | "/new" => {
                 self.chat.items.clear();
                 self.chat.msgs.clear();
                 self.chat.refs.clear();
@@ -147,7 +181,7 @@ impl App {
         let steps = match text.as_str() {
             "/review" => usize::MAX,
             "/explain" | "/summary" => 12,
-            _ => 16,
+            _ => 30,
         };
         let fast = matches!(text.as_str(), "/explain" | "/summary");
         self.chat_request(text, prompt, steps, fast);
@@ -173,7 +207,7 @@ impl App {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let sys = llm::system_prompt(&repo, &self.branch, cfg.max_steps);
+        let sys = llm::system_prompt(&repo, &self.branch, cfg.max_steps, cfg.run_commands);
         if msgs.is_empty() {
             msgs.push(json!({"role": "system", "content": sys}));
         } else if msgs[0].get("role").and_then(|r| r.as_str()) == Some("system") {
@@ -196,6 +230,7 @@ impl App {
         self.chat.scroll = 0;
         self.chat.busy = true;
         self.chat.started = Instant::now();
+        self.chat.last_ev = Instant::now();
         self.chat.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.chat.wrap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -206,14 +241,20 @@ impl App {
             self.base(),
             msgs,
             tx,
-            self.chat.cancel.clone(),
-            self.chat.wrap.clone(),
+            llm::Controls {
+                cancel: self.chat.cancel.clone(),
+                wrap: self.chat.wrap.clone(),
+                owned: self.chat.owned.clone(),
+            },
         );
     }
 
     pub fn chat_poll(&mut self) {
         let Some(rx) = &self.chat.rx else { return };
         let evs: Vec<Ev> = rx.try_iter().collect();
+        if !evs.is_empty() {
+            self.chat.last_ev = Instant::now();
+        }
         for ev in evs {
             match ev {
                 Ev::Delta(piece) => match self.chat.items.last_mut() {
@@ -237,8 +278,17 @@ impl App {
                     self.chat.live = false;
                     self.chat.items.push(Item::Tool(l));
                 }
-                Ev::Stats(s) => self.chat.items.push(Item::Info(s)),
+                Ev::Stats(rounds, elapsed, usage) => self
+                    .chat
+                    .items
+                    .push(Item::Info(llm::stats(rounds, elapsed, usage))),
+                Ev::Info(s) => self.chat.items.push(Item::Info(s)),
+                Ev::Ask(ask) => {
+                    self.chat.live = false;
+                    self.run_ask = Some(ask);
+                }
                 Ev::Done(m) => {
+                    self.run_ask = None;
                     self.chat.msgs = m;
                     self.chat.live = false;
                     self.chat.busy = false;
@@ -246,16 +296,55 @@ impl App {
                     chat::save(&self.root, &self.chat);
                     self.finish_fix(true);
                 }
-                Ev::Err(e) => {
-                    self.chat.live = false;
-                    self.chat.items.push(Item::Error(e));
-                    self.chat.busy = false;
-                    self.chat.rx = None;
-                    chat::save(&self.root, &self.chat);
-                    self.finish_fix(false);
-                }
+                Ev::Err(e) => self.end_run_with_error(e),
             }
         }
+    }
+
+    /// `y` runs the command the AI asked for, `n` or `Esc` declines it (the AI is told),
+    /// and `Ctrl-C` declines and cancels the whole AI run.
+    pub(super) fn run_ask_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let yes = match k.code {
+            KeyCode::Char('y') if !ctrl => true,
+            KeyCode::Char('n') | KeyCode::Esc => false,
+            KeyCode::Char('c') if ctrl => {
+                self.cancel_ai();
+                return;
+            }
+            _ => return,
+        };
+        if let Some(llm::RunAsk { cmd, reply, .. }) = self.run_ask.take() {
+            let _ = reply.send(yes);
+            self.msg = if yes {
+                format!("running {cmd}")
+            } else {
+                format!("did not run {cmd}")
+            };
+        }
+    }
+
+    /// A run ends with an error (or is cancelled): show it, keep the history as it was
+    /// before the run, and finish any note fix or commit draft it belonged to.
+    pub(super) fn end_run_with_error(&mut self, e: String) {
+        self.run_ask = None;
+        self.chat.live = false;
+        self.chat.items.push(Item::Error(e));
+        self.chat.busy = false;
+        self.chat.rx = None;
+        chat::save(&self.root, &self.chat);
+        self.finish_fix(false);
+    }
+
+    /// Stop the AI run now. The worker thread may be blocked waiting for the model; it
+    /// sees the flag (or its time limit) later, stops any running command, and exits,
+    /// and whatever it still sends is dropped with the channel.
+    pub(super) fn cancel_ai(&mut self) {
+        if !self.chat.busy {
+            return;
+        }
+        self.chat.cancel.store(true, Ordering::Relaxed);
+        self.end_run_with_error("cancelled".into());
     }
 
     pub(super) fn open_ref(&mut self, n: usize) {

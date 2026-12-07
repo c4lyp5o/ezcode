@@ -1,6 +1,6 @@
 [package]
 name = "ezcode"
-version = "0.4.0"
+version = "0.5.0-dev"
 edition = "2024"
 description = "Diff-first terminal IDE in Rust for reviewing agent changes, editing code, and chatting with AI."
 license = "MIT"
@@ -14,6 +14,13 @@ ratatui = "0.30.2"
 serde_json = "1.0.154"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 ureq = { version = "3", features = ["json"] }
+
+# stopping a command and everything it started: a process group on Unix, a job object on Windows
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.release]
 lto = "thin"

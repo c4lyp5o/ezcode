@@ -27,7 +27,7 @@ It is one program with nothing else to install, for Windows, Linux and macOS.
   prompt to paste into your coding agent.
 - **An AI that proposes, not writes.** Connect a model and it can review the changes,
   write notes and propose edits. Each edit opens as a small diff, and nothing is written
-  until you press `y`.
+  until you press `y`. It can run your tests too, each time only after you press `y`.
 - **Edits and formats.** `i` edits the file at that line. `Ctrl+F` formats it with Biome,
   Prettier, `rustfmt` or your own command.
 - **Dark and light.** Dark by default; `t` switches.
@@ -269,6 +269,10 @@ diff: `y` applies it, `n` skips it. `U` undoes the last edit you applied.
 You can also ask for a change in the chat, such as "add a `--json` flag". Edits the AI
 proposes open the same way.
 
+The AI can also propose a new file, such as a test script. It opens as `AI new file` and
+is created only when you press `y`. It cannot replace a file that already exists. `U`
+deletes the new file again.
+
 ### Not working?
 
 | You see | Do this |
@@ -281,7 +285,9 @@ proposes open the same way.
 | `bad response (HTTP …)` | `base_url` is not an OpenAI-compatible API. It must be the part before `/chat/completions`. |
 | `(the AI used all 40 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
 | An answer takes too long | Press `Enter` on an empty input while the AI works: it answers with what it has after the current step. |
+| `the model sent nothing for 600s, so ezcode stopped waiting…` | The model was still thinking, or the server stalled. Ask again with a smaller request, or raise `ai_timeout`. The line `thinking… 2m 14s` shows how long the current wait has lasted. |
 | `AI proposed no edits — see the AI panel (A)` | The model answered without edits. Read its reason in the panel (`A`), or use a stronger model. |
+| `AI proposed 1 edit(s) ezcode can't apply: file missing, already exists or outside the repo` | The edit names a file that is not there, a new file whose path is taken, or a path outside the repository or in `.git`. Ask the AI to check the path. |
 
 ### Other ways to set it
 
@@ -296,9 +302,12 @@ ezcode reads settings in this order. The first one that is set wins:
 | `base_url` | `EZCODE_BASE_URL` or `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
 | `api_key` | `EZCODE_API_KEY` or `OPENAI_API_KEY` | none: no `Authorization` header is sent |
 | `model` | `EZCODE_MODEL` | none: the AI stays off |
-| `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files |
+| `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files, and gives its commands secret-looking variables |
 | `model_fast` | `EZCODE_MODEL_FAST` | none: an optional quicker model for commit drafts, explain and summary |
-| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `40`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 16, explain 12, commit draft 4 |
+| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `40`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 30, explain 12, commit draft 4 |
+| `ai_commands` | `EZCODE_AI_COMMANDS` | none: commands the AI may run without asking, separated by commas. See [Let the AI run commands](#let-the-ai-run-commands) |
+| `ai_run_commands` | `EZCODE_AI_RUN_COMMANDS` | `true`: `false` stops the AI from asking to run commands at all |
+| `ai_timeout` | `EZCODE_AI_TIMEOUT` | `600`: seconds the model may stay silent before ezcode stops waiting (30 to 3600). Reasoning models can think for minutes before they write |
 
 To try a model once without a file:
 
@@ -306,8 +315,9 @@ To try a model once without a file:
 EZCODE_MODEL=gpt-4o-mini EZCODE_API_KEY=sk-your-key ezcode
 ```
 
-A repository's `.ezcode` cannot set `base_url`, `api_key` or `ai_read_secrets`, so cloning a
-repository cannot redirect your key or expose ignored files.
+A repository's `.ezcode` cannot set `base_url`, `api_key`, `ai_read_secrets`, `ai_commands`,
+`ai_run_commands` or `ai_timeout`, so cloning a repository cannot redirect your key, expose ignored files
+or let itself run commands.
 
 ### How it works
 
@@ -315,7 +325,85 @@ Each message goes to `base_url` + `/chat/completions`, with a short note about w
 are looking at. The answer appears in the panel as the model writes it. Servers that do
 not stream still work: the answer then appears when it is done. The AI can read files and their outlines, search and read git
 history, only inside the repository. It cannot write files. It proposes edits as text, and ezcode writes one only
-when you press `y`.
+when you press `y`. It can also ask to run a command, such as your tests: see
+[Let the AI run commands](#let-the-ai-run-commands).
+
+The chat is saved for each repository. When you open ezcode again, it comes back, and it is
+sent along with your next question so the AI remembers it. Type `/new` to start over: it
+clears the chat on screen and what the AI remembers. Long chats are trimmed on their own:
+old tool output is shortened and the oldest questions are dropped first.
+
+### Let the AI run commands
+
+The AI can ask to run one command, such as your tests, and read the result. Nothing runs
+until you say yes.
+
+When it asks, a box shows the whole command:
+
+- `y` runs it in the repository's top folder. The AI gets the exit code. For a long successful run, it sees the last few lines and can read the retained log during the same answer without running the command again. Failed runs include diagnostics immediately.
+- `n` or `Esc` skips it. The AI is told, and carries on without it.
+- `Ctrl+C` skips it and stops the AI.
+
+You should see a line in the chat such as `bun test → exit code 0 after 2.4s`.
+
+A command runs as you, with your files and network. Tests and builds run the repository's
+own code, so read the command before you press `y`.
+
+The box warns you in red, under the command, in two cases. Press `n` unless you can read and
+trust all of it:
+
+- `It runs inline code`: code passed to a shell or interpreter, such as `sh -c '…'`,
+  `bun -e '…'` or `python -c '…'`. That code can do anything it says.
+- `It contains encoded or generated code`: text that only becomes code when it runs, such
+  as long hex or base64, `eval`, or `String.fromCodePoint`. You cannot check it in the box.
+
+It runs one program with plain arguments. Pipes, `&&`, `;`, redirects and `$VARIABLES` are
+refused, so a command cannot hide a second one. It stops after 10 minutes.
+
+When a command ends, times out or is cancelled, anything it started in the background stops
+too, so a dev server cannot keep running unseen.
+
+A command never sees `EZCODE_API_KEY` or `OPENAI_API_KEY`, nor variables whose names look
+secret, such as `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY` or `PGPASSWORD`. If one of their values
+shows up in the output anyway, the AI sees `[hidden]`. `ai_read_secrets = true` passes the
+secret-looking variables through, but never the two key variables.
+
+Some commands are refused before you are asked, and adding them to `ai_commands` does not
+change that. The AI is told why, and the chat shows a line such as
+`refused: rm -rf src (rm: deleting files is not allowed …)`.
+
+| Refused | Why |
+|---|---|
+| Paths outside the repository, such as `~/…`, `/etc/…` or `../..`, and anything in `.git` | The AI stays in your project. The system temp folder is allowed. |
+| Deleting files (`rm`, `del`) | Changes go through edits you review instead. |
+| `git` commands that change the repository or reach a remote (`commit`, `push`, `reset`, `checkout`, …) | Reading the history (`log`, `diff`, `show`, `status`) still works. |
+| Containers the AI did not start in this session: stopping, removing, `exec`, `logs` or `inspect` | Your other services stay untouched, and their settings can hold secrets. It may use and stop the containers it started. |
+| `docker` commands that change images, volumes, networks or the engine, and `docker run` with `--privileged`, a host network or another network | They reach beyond this project. A detached container must have a `--name`. |
+| `sudo`, `ssh`, killing processes, starting or stopping system services | They act on this machine or others. |
+| System or global installs (`apt`, `brew`, `npm -g`, `pip install`, `cargo install`) | Ask for those yourself. Installs inside the project, such as `npm install`, still work. |
+| Database clients such as `psql` | The AI connects only inside a container it started (`docker exec <name> psql …`). |
+| Network requests to anything but `localhost`, and options such as `--proxy` or `--resolve` that send them elsewhere | Nothing leaves your machine through a command. |
+| Files that look like they hold secrets, such as `.env`, `id_rsa` or `server.key` | The AI's other tools hide them too. `ai_read_secrets = true` allows them. |
+| Shells given an inline command (`sh -c`, `bash -lc`, `cmd /c`, `powershell -Command`) and `env` on its own | They would get around these rules, or print secrets. |
+| Options, variables and wrappers that make a program run another one, such as `rg --pre`, `fd -x`, `env GIT_PAGER=…`, `env LD_PRELOAD=…`, `xargs` or `nohup` | They would get around these rules. `env`, `timeout`, `npx` and `uv run` still work: the rules check the command they start. |
+
+These rules cover what the AI runs directly. They are not a sandbox: a test suite or script
+you approve can still do whatever its code does.
+
+To stop being asked about commands you trust, list them in your global config file. A
+command matches when it starts with the words of one entry, so `bun test` also allows
+`bun test tests/qr.test.js`. An entry must name the program: `npx` on its own allows nothing,
+while `npx vitest` allows `npx vitest run`:
+
+```ini
+ai_commands = bun test, cargo test
+```
+
+A repository's own `.ezcode` cannot set this. To turn the feature off:
+
+```ini
+ai_run_commands = false
+```
 
 ## Edit and format a file
 
@@ -399,7 +487,7 @@ change. Delete a file to reset it.
 |---|---|
 | `.git/ezcode-viewed` | Which files you marked reviewed |
 | `.git/ezcode-notes.json` | Your notes, and the AI's |
-| `.git/ezcode-chat.json` | Your AI chat history for this repository (`/clear` resets it) |
+| `.git/ezcode-chat.json` | Your AI chat history for this repository (`/new` resets it) |
 | `.git/ezcode-review.md` | The notes you last copied with `M` |
 
 The list of repositories you trusted to run a formatter is `trusted-repos`, next to your

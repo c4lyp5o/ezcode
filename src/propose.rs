@@ -10,6 +10,13 @@ pub struct Proposal {
     pub new: String,
 }
 
+impl Proposal {
+    /// No existing lines to replace: the AI wants a new file created.
+    pub fn is_new_file(&self) -> bool {
+        self.old.is_empty()
+    }
+}
+
 const START: &str = "@@@ EDIT ";
 const WITH: &str = "@@@ WITH";
 const END: &str = "@@@ END";
@@ -22,6 +29,7 @@ pub fn prompt(notes: &[Note]) -> String {
 For each note you can fix, reply with one or more edit blocks in exactly this format:\n\n\
 @@@ EDIT <repo-relative path> #<note number>\n<exact existing lines to replace>\n@@@ WITH\n<replacement lines>\n@@@ END\n\n\
 Rules: the existing lines must match the file exactly and appear only once, so include enough context. \
+To create a new file, leave the existing lines empty. \
 Keep edits small and only change what the note asks. You cannot write files; the user reviews every block and applies it. \
 If a note needs no change or you are unsure, say why in one line instead of an edit block.\n\nNotes:\n",
     );
@@ -75,11 +83,12 @@ pub fn parse(text: &str) -> Vec<Proposal> {
                 _ => old.push(l),
             }
         }
-        if done && !path.is_empty() && !old.iter().all(|l| l.trim().is_empty()) {
+        if done && !path.is_empty() {
+            let blank = old.iter().all(|l| l.trim().is_empty());
             out.push(Proposal {
                 path: path.to_string(),
                 note: note.and_then(|n| n.checked_sub(1)),
-                old: old.join("\n"),
+                old: if blank { String::new() } else { old.join("\n") },
                 new: new.join("\n"),
             });
         }
@@ -184,6 +193,17 @@ mod tests {
         assert_eq!(p[0].new, "    let count = 1;");
         assert_eq!((p[1].path.as_str(), p[1].note), ("b.rs", None));
         assert_eq!(p[1].new, "");
+    }
+
+    #[test]
+    fn a_block_with_no_existing_lines_is_a_new_file() {
+        let p = parse("@@@ EDIT scripts/e2e.sh\n@@@ WITH\n#!/bin/sh\necho hi\n@@@ END\n");
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].is_new_file());
+        assert_eq!(p[0].new, "#!/bin/sh\necho hi");
+        let p = parse("@@@ EDIT a.txt\n  \n@@@ WITH\nx\n@@@ END\n");
+        assert!(p[0].is_new_file(), "blank lines count as none");
+        assert!(!parse("@@@ EDIT a.txt\nold\n@@@ WITH\nx\n@@@ END\n")[0].is_new_file());
     }
 
     #[test]

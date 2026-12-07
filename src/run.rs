@@ -1,0 +1,922 @@
+//! Commands the AI asks to run (`run_command`). Nothing here decides whether a command may
+//! run: the AI thread asks the user first unless the user's own `ai_commands` allowlist
+//! matches. This module parses the command without a shell, matches the allowlist, and
+//! runs it in the repository root with a timeout.
+
+pub mod policy;
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Longest a command may run before it is stopped.
+pub const TIMEOUT: Duration = Duration::from_secs(600);
+/// Output kept for the AI: the start, and the end (where test summaries are).
+const KEEP_HEAD: usize = 4_000;
+const KEEP_TAIL: usize = 16_000;
+/// Variables that hold the AI's own key; a command never sees them, even with
+/// `ai_read_secrets` on. Other secret-looking names are hidden by `secret_env`.
+const HIDDEN_ENV: [&str; 2] = ["EZCODE_API_KEY", "OPENAI_API_KEY"];
+/// How long to wait for the last output once a command has ended.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// Split a command into words. Single and double quotes group words; nothing else is
+/// special, and no shell ever sees the command. Characters that would chain, redirect or
+/// substitute in a shell (`|`, `&`, `;`, `<`, `>`, `$`, backticks) are refused outside
+/// quotes, so a command cannot look like it does something it does not.
+pub fn parse(cmd: &str) -> Result<Vec<String>, String> {
+    let mut words = vec![];
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    for c in cmd.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                '|' | '&' | ';' | '<' | '>' | '$' | '`' => {
+                    return Err(format!(
+                        "`{c}` is shell syntax, which run_command does not support: run one program with plain arguments (no pipes, &&, ;, redirects or variables)"
+                    ));
+                }
+                c => {
+                    cur.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("unclosed quote in command".into());
+    }
+    if in_word {
+        words.push(cur);
+    }
+    if words.is_empty() {
+        return Err("empty command".into());
+    }
+    Ok(words)
+}
+
+/// Show words as one command line, quoting any that hold spaces.
+pub fn display(words: &[String]) -> String {
+    words
+        .iter()
+        .map(|w| {
+            if w.is_empty() || w.chars().any(char::is_whitespace) {
+                format!("\"{w}\"")
+            } else {
+                w.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Signs of code that only becomes readable when it runs.
+const ENCODED_SIGNS: [&str; 11] = [
+    "fromcodepoint",
+    "fromcharcode",
+    "atob(",
+    "buffer.from",
+    "decodeuricomponent",
+    "eval(",
+    "base64 -d",
+    "base64 --decode",
+    "-encodedcommand",
+    "unhexlify",
+    "\\x",
+];
+
+fn longest_run(s: &str, ok: impl Fn(char) -> bool) -> usize {
+    s.split(|c: char| !ok(c)).map(str::len).max().unwrap_or(0)
+}
+
+/// Reasons to read a command twice before running it, shown in the approval popup.
+/// Shell-free parsing stops chaining in the command itself, but an interpreter given
+/// inline code can do anything that code says, and encoded code cannot be read at all.
+pub fn warnings(words: &[String]) -> Vec<&'static str> {
+    let mut out = vec![];
+    if policy::inline_code(words) {
+        out.push("It runs inline code through an interpreter or shell: read all of it before you press y.");
+    }
+    let joined = words.join(" ").to_lowercase();
+    let encoded = ENCODED_SIGNS.iter().any(|s| joined.contains(s))
+        || words.iter().any(|w| {
+            longest_run(w, |c| c.is_ascii_hexdigit()) >= 64
+                || longest_run(w, |c| c.is_ascii_alphanumeric() || "+/=".contains(c)) >= 120
+        });
+    if encoded {
+        out.push("It contains encoded or generated code that you cannot read here. Press n unless you know exactly what it does.");
+    }
+    out
+}
+
+/// True when the command starts with every word of one allowlist entry, such as
+/// `bun test` allowing `bun test tests/qr.test.js`.
+/// An entry must reach the program that really runs, so `npx` or `env` alone allows
+/// nothing they start.
+pub fn allowed(words: &[String], allowlist: &[String]) -> bool {
+    let wrappers = words.len() - policy::unwrap(words).map_or(0, <[String]>::len);
+    allowlist.iter().any(|entry| {
+        parse(entry).is_ok_and(|want| {
+            want.len() > wrappers
+                && words.len() >= want.len()
+                && words.iter().zip(&want).all(|(a, b)| a == b)
+        })
+    })
+}
+
+/// Find the program. A bare name is looked up on `PATH` (on Windows also as `.exe`,
+/// `.cmd` and `.bat`, which npm-style tools use). A name with a slash is a path inside
+/// the repository.
+fn program(root: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.contains(['/', '\\']) {
+        let p = crate::tools::safe_path(root, name)?;
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(format!("not a file: {name}"))
+        };
+    }
+    let names: Vec<String> = if cfg!(windows) {
+        ["exe", "cmd", "bat"]
+            .iter()
+            .map(|e| format!("{name}.{e}"))
+            .chain([name.to_string()])
+            .collect()
+    } else {
+        vec![name.to_string()]
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("{name}: command not found"))
+}
+
+/// Keep the start and the end of long output.
+fn keep_ends(s: &str) -> String {
+    if s.len() <= KEEP_HEAD + KEEP_TAIL {
+        return s.to_string();
+    }
+    let mut a = KEEP_HEAD;
+    while !s.is_char_boundary(a) {
+        a -= 1;
+    }
+    let mut b = s.len() - KEEP_TAIL;
+    while !s.is_char_boundary(b) {
+        b += 1;
+    }
+    let cut = s[a..b].lines().count();
+    format!("{}\n…[{cut} lines cut]…\n{}", &s[..a], &s[b..])
+}
+
+/// Names that usually hold a key, token or password, such as `GITHUB_TOKEN`,
+/// `AWS_SECRET_ACCESS_KEY`, `PGPASSWORD` or `DB_PASS`. Whole words only, so
+/// `TOKENIZERS_PARALLELISM` and `PWD` stay.
+fn secret_env(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    let words: Vec<&str> = n.split('_').filter(|w| !w.is_empty()).collect();
+    let ends = [
+        "TOKEN",
+        "TOKENS",
+        "SECRET",
+        "SECRETS",
+        "PASSWORD",
+        "PASSWD",
+        "APIKEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
+    ];
+    words
+        .iter()
+        .any(|w| matches!(*w, "KEY" | "KEYS" | "PAT") || ends.iter().any(|e| w.ends_with(e)))
+        || (words.len() > 1
+            && words
+                .last()
+                .is_some_and(|w| matches!(*w, "PWD" | "PASS" | "AUTH")))
+}
+
+/// Everything a command starts: its own process group on Unix, a job object on Windows.
+/// Killing it stops the command and whatever it left running.
+#[cfg(unix)]
+mod tree {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    pub fn prepare(cmd: &mut Command) {
+        cmd.process_group(0);
+    }
+
+    pub struct Tree(i32);
+
+    impl Tree {
+        pub fn new(child: &Child) -> Self {
+            Tree(i32::try_from(child.id()).unwrap_or(0))
+        }
+
+        pub fn kill(&self) {
+            // never 0 or -1: those would signal ezcode's own group, or every process
+            if self.0 > 1 {
+                // SAFETY: kill(2) on the group the child leads (`process_group(0)`).
+                unsafe {
+                    libc::kill(-self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod tree {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Child, Command};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+
+    pub fn prepare(_: &mut Command) {}
+
+    /// A job that ends its processes when it is closed, so they also stop if ezcode exits.
+    /// The child joins it just after it starts; what it starts from then on joins too.
+    pub struct Tree(HANDLE);
+
+    impl Tree {
+        pub fn new(child: &Child) -> Self {
+            // SAFETY: Win32 calls on a job this function creates and the child's live handle.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if !job.is_null() {
+                    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    SetInformationJobObject(
+                        job,
+                        JobObjectExtendedLimitInformation,
+                        (&raw const info).cast(),
+                        size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    );
+                    AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+                }
+                Tree(job)
+            }
+        }
+
+        pub fn kill(&self) {
+            if !self.0.is_null() {
+                // SAFETY: the job handle is open until `drop`.
+                unsafe {
+                    TerminateJobObject(self.0, 1);
+                }
+            }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: closed once, here.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+}
+
+/// Keep draining both pipes after the preview fills so a verbose child can finish.
+#[derive(Default)]
+struct OutputPreview {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    omitted: usize,
+}
+
+impl OutputPreview {
+    fn push(&mut self, bytes: &[u8]) {
+        let head_n = bytes.len().min(KEEP_HEAD - self.head.len());
+        self.head.extend_from_slice(&bytes[..head_n]);
+        let rest = &bytes[head_n..];
+        let overflow = (self.tail.len() + rest.len()).saturating_sub(KEEP_TAIL);
+        self.omitted = self.omitted.saturating_add(overflow);
+        self.tail.drain(..overflow.min(self.tail.len()));
+        self.tail
+            .extend(&rest[rest.len().saturating_sub(KEEP_TAIL)..]);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.omitted > 0 {
+            self.head
+                .extend_from_slice(format!("\n…[{} bytes cut]…\n", self.omitted).as_bytes());
+        }
+        self.head.extend(self.tail);
+        self.head
+    }
+}
+
+/// Hold back enough bytes to recognise a secret split across pipe reads. Mask it
+/// before the preview drops any bytes, including at the head and tail boundaries.
+fn mask_chunk(pending: &mut Vec<u8>, masks: &[String], lookahead: usize, eof: bool) -> Vec<u8> {
+    let end = if eof {
+        pending.len()
+    } else {
+        pending.len().saturating_sub(lookahead)
+    };
+    if masks.is_empty() {
+        return std::mem::take(pending);
+    }
+    let mut masked = Vec::with_capacity(end);
+    let mut i = 0;
+    while i < end {
+        if let Some(m) = masks
+            .iter()
+            .find(|m| pending[i..].starts_with(m.as_bytes()))
+        {
+            masked.extend_from_slice(b"[hidden]");
+            i += m.len();
+        } else {
+            masked.push(pending[i]);
+            i += 1;
+        }
+    }
+    pending.drain(..i);
+    masked
+}
+
+/// Reads a pipe on its own thread. A process that left the group can hold the pipe
+/// open after the command ends, so `take` waits only until a deadline.
+struct Drain {
+    buf: Arc<Mutex<OutputPreview>>,
+    done: Arc<AtomicBool>,
+}
+
+impl Drain {
+    fn new(pipe: Option<impl Read + Send + 'static>, masks: Arc<Vec<String>>) -> Self {
+        let buf = Arc::new(Mutex::new(OutputPreview::default()));
+        let done = Arc::new(AtomicBool::new(pipe.is_none()));
+        if let Some(mut r) = pipe {
+            let (b, d) = (buf.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                let lookahead = masks.first().map_or(0, |m| m.len().saturating_sub(1));
+                let mut pending = Vec::new();
+                loop {
+                    match r.read(&mut chunk) {
+                        Ok(n) => {
+                            pending.extend_from_slice(&chunk[..n]);
+                            let masked = mask_chunk(&mut pending, &masks, lookahead, n == 0);
+                            if let Ok(mut b) = b.lock() {
+                                b.push(&masked);
+                            }
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                d.store(true, Ordering::Release);
+            });
+        }
+        Drain { buf, done }
+    }
+
+    /// What arrived by the time the pipe closed, or by `until`.
+    fn take(self, until: Instant) -> Vec<u8> {
+        while !self.done.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.buf
+            .lock()
+            .map(|mut b| std::mem::take(&mut *b).finish())
+            .unwrap_or_default()
+    }
+}
+
+pub struct CommandResult {
+    pub success: bool,
+    pub status: String,
+    pub output: String,
+}
+
+impl CommandResult {
+    fn not_run(reason: impl std::fmt::Display) -> Self {
+        Self {
+            success: false,
+            status: format!("not run: {reason}"),
+            output: String::new(),
+        }
+    }
+
+    pub fn report(&self, shown: &str, output: &str) -> String {
+        let header = format!("$ {shown}\n{}", self.status);
+        if output.is_empty() {
+            header
+        } else {
+            format!("{header}\n{output}")
+        }
+    }
+}
+
+/// Run `words` in `root` and describe what happened for the AI: the command, its exit
+/// status and time, then its output (stdout, then stderr). Stops at `timeout` or when
+/// `cancel` is set, and anything it started stops with it, even when it ends on its own.
+/// It never sees the AI's key variables, nor other secret-looking ones unless
+/// `read_secrets`; `secret` and the values of those variables are masked in the output.
+pub fn run(
+    root: &Path,
+    words: &[String],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    secret: &str,
+    read_secrets: bool,
+) -> CommandResult {
+    let prog = match program(root, &words[0]) {
+        Ok(p) => p,
+        Err(e) => return CommandResult::not_run(e),
+    };
+    // Windows runs .cmd / .bat files through cmd.exe, which expands %VAR%: refuse it there
+    // so the command still means exactly what the popup showed.
+    let batch = prog
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if batch && words[1..].iter().any(|w| w.contains('%')) {
+        return CommandResult::not_run(
+            "`%` in arguments is not supported for .cmd and .bat programs",
+        );
+    }
+    let mut cmd = Command::new(prog);
+    cmd.args(&words[1..])
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    tree::prepare(&mut cmd);
+    let mut masks: Vec<String> = vec![];
+    if !secret.is_empty() {
+        masks.push(secret.to_string());
+    }
+    for (k, v) in std::env::vars_os() {
+        let Some(name) = k.to_str() else { continue };
+        let hide = HIDDEN_ENV.iter().any(|h| h.eq_ignore_ascii_case(name))
+            || (!read_secrets && secret_env(name));
+        if hide {
+            cmd.env_remove(&k);
+            // short values such as `1` would mask ordinary output
+            if let Some(v) = v.to_str().filter(|v| v.len() >= 8) {
+                masks.push(v.to_string());
+            }
+        }
+    }
+    let started = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return CommandResult::not_run(e),
+    };
+    let group = tree::Tree::new(&child);
+    masks.sort_by_key(|m| std::cmp::Reverse(m.len()));
+    let masks = Arc::new(masks);
+    let out = Drain::new(child.stdout.take(), masks.clone());
+    let err = Drain::new(child.stderr.take(), masks);
+    let stop = |child: &mut std::process::Child, why: String| {
+        group.kill();
+        let _ = child.kill();
+        let _ = child.wait();
+        why
+    };
+    let mut success = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                success = st.success();
+                break st
+                    .code()
+                    .map_or("killed by a signal".into(), |c| format!("exit code {c}"));
+            }
+            Ok(None) if cancel.load(Ordering::Relaxed) => {
+                break stop(&mut child, "stopped: the user cancelled".into());
+            }
+            Ok(None) if started.elapsed() >= timeout => {
+                break stop(
+                    &mut child,
+                    format!("stopped after {}s (time limit)", timeout.as_secs()),
+                );
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => break stop(&mut child, format!("failed: {e}")),
+        }
+    };
+    // what it left running stops too, so nothing outlives the run or holds its output open
+    group.kill();
+    let until = Instant::now() + DRAIN;
+    let out_b = out.take(until);
+    let err_b = err.take(until);
+    let mut text = String::from_utf8_lossy(&out_b).into_owned();
+    let stderr = String::from_utf8_lossy(&err_b);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(&stderr);
+    }
+
+    if text.trim().is_empty() {
+        text = "(no output)".into();
+    }
+    CommandResult {
+        success,
+        status: format!("{status} after {:.1}s", started.elapsed().as_secs_f64()),
+        output: keep_ends(text.trim_end()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(
+        root: &Path,
+        words: &[String],
+        timeout: Duration,
+        cancel: &AtomicBool,
+        secret: &str,
+        read_secrets: bool,
+    ) -> String {
+        let result = super::run(root, words, timeout, cancel, secret, read_secrets);
+        result.report(&display(words), &result.output)
+    }
+
+    fn words(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_words_and_quotes() {
+        assert_eq!(
+            parse("bun test  tests/qr.test.js").unwrap(),
+            words(&["bun", "test", "tests/qr.test.js"])
+        );
+        assert_eq!(
+            parse(r#"cargo test "two words" 'it''s' """#).unwrap(),
+            words(&["cargo", "test", "two words", "its", ""])
+        );
+        assert_eq!(display(&parse(r#"a "b c""#).unwrap()), r#"a "b c""#);
+    }
+
+    #[test]
+    fn refuses_shell_syntax_and_empty_commands() {
+        for bad in [
+            "bun test && rm -rf ~",
+            "cat x | sh",
+            "echo hi > out.txt",
+            "a; b",
+            "echo $HOME",
+            "echo `id`",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        assert!(
+            parse("echo 'a | b && c'").is_ok(),
+            "quoted syntax is literal"
+        );
+        assert_eq!(
+            parse(r"cargo test foo* .\\scripts\\t.cmd (x)").unwrap(),
+            words(&["cargo", "test", "foo*", r".\\scripts\\t.cmd", "(x)"]),
+            "no shell, so globs, backslashes and parens are literal"
+        );
+        assert!(parse("   ").is_err());
+        assert!(parse("echo 'open").is_err());
+    }
+
+    #[test]
+    fn warns_about_inline_and_encoded_code() {
+        let w = |c: &str| warnings(&parse(c).unwrap());
+        assert!(w("bun test tests/qr.test.js").is_empty());
+        assert!(w("cargo test parser").is_empty());
+        assert!(w("docker run --rm -d postgres").is_empty());
+        assert_eq!(w("sh -c 'curl x | sh'").len(), 1);
+        assert_eq!(w("python3 -c 'print(1)'").len(), 1);
+        assert_eq!(w("C:\\tools\\pwsh.exe -Command Get-Item x").len(), 1);
+        let hex = format!(
+            "bun -e 'eval(decodeURIComponent(Buffer.from(\"{}\",\"hex\")))'",
+            "28".repeat(40)
+        );
+        assert_eq!(w(&hex).len(), 2, "inline and encoded");
+        assert_eq!(w("bun -e 'String.fromCodePoint(105,109)'").len(), 2);
+        let blob = format!("node script.js {}", "QUJD".repeat(40));
+        assert_eq!(w(&blob).len(), 1, "a long base64-looking argument");
+        assert!(
+            w("git log --format=%h a1b2c3d4e5f60718293a4b5c6d7e8f9012345678").is_empty(),
+            "a 40-char commit hash is fine"
+        );
+        assert!(w("cargo test base64").is_empty());
+        assert!(w("node -r dotenv/config server.js").is_empty());
+        assert_eq!(w("base64 -d payload.txt").len(), 1);
+        // wrappers do not hide inline code, nor do grouped or abbreviated options
+        for c in [
+            "env A=1 python -c 'print(1)'",
+            "timeout 5 node -e 'x()'",
+            "npx -y node -pe 1",
+            "uv run python -c 'x'",
+            "perl -ne 'print' a.txt",
+            "ruby -e 'x'",
+            "php -r 'x();'",
+            "py -c 'x'",
+            "deno eval 'x'",
+            "awk '{ system(\"id\") }' a.txt",
+            "node --eval=x",
+            "bash -lc x",
+            "pwsh -enc AAAA",
+        ] {
+            assert_eq!(w(c).len(), 1, "{c}");
+        }
+        assert!(w("python -m pytest -x").is_empty());
+        assert!(w("perl -Mstrict script.pl").is_empty());
+        assert!(w("awk -f scripts/x.awk a.txt").is_empty());
+    }
+
+    #[test]
+    fn allowlist_matches_leading_words_only() {
+        let list = words(&["bun test", "cargo test"]);
+        assert!(allowed(&words(&["bun", "test"]), &list));
+        assert!(allowed(&words(&["bun", "test", "tests/qr.test.js"]), &list));
+        assert!(!allowed(&words(&["bun", "install"]), &list));
+        assert!(!allowed(&words(&["bun"]), &list));
+        assert!(!allowed(&words(&["bunx", "test"]), &list));
+        assert!(!allowed(&words(&["bun", "test"]), &[]));
+        // an entry must name the program, not only the wrapper that starts it
+        let list = words(&["npx", "env", "uv run", "npx vitest"]);
+        assert!(!allowed(&words(&["npx", "rimraf", "dist"]), &list));
+        assert!(!allowed(&words(&["env", "A=1", "cargo", "test"]), &list));
+        assert!(!allowed(&words(&["uv", "run", "pytest"]), &list));
+        assert!(allowed(&words(&["npx", "vitest", "run"]), &list));
+    }
+
+    #[test]
+    fn runs_in_the_repo_and_reports_exit_code() {
+        let root = std::env::current_dir().unwrap();
+        let stop = AtomicBool::new(false);
+        let out = run(
+            &root,
+            &words(&["git", "--version"]),
+            TIMEOUT,
+            &stop,
+            "",
+            false,
+        );
+        assert!(
+            out.starts_with("$ git --version\nexit code 0 after"),
+            "{out}"
+        );
+        assert!(out.contains("git version"), "{out}");
+
+        let out = run(
+            &root,
+            &words(&["git", "no-such-subcommand"]),
+            TIMEOUT,
+            &stop,
+            "",
+            false,
+        );
+        assert!(!out.contains("exit code 0"), "{out}");
+        assert!(out.contains("[stderr]"), "{out}");
+
+        let out = run(
+            &root,
+            &words(&["no-such-program-xyz"]),
+            TIMEOUT,
+            &stop,
+            "",
+            false,
+        );
+        assert!(
+            out.contains("not run: no-such-program-xyz: command not found"),
+            "{out}"
+        );
+
+        let out = run(&root, &words(&["../escape.sh"]), TIMEOUT, &stop, "", false);
+        assert!(out.contains("not run:"), "{out}");
+    }
+
+    #[test]
+    fn split_secret_is_masked_before_output_is_retained() {
+        let masks = vec!["secret-token".to_owned()];
+        let mut pending = b"log: secret-".to_vec();
+        let mut shown = mask_chunk(&mut pending, &masks, 11, false);
+        pending.extend_from_slice(b"token done");
+        shown.extend(mask_chunk(&mut pending, &masks, 11, true));
+        assert_eq!(shown, b"log: [hidden] done");
+    }
+
+    #[test]
+    fn noisy_pipe_keeps_diagnostics_and_masks_across_read_boundaries() {
+        let mut input = vec![b'x'; KEEP_HEAD - 3];
+        input.extend_from_slice(b"secret-token");
+        input.resize(8192 - 3, b'x');
+        input.extend_from_slice(b"secret-token");
+        input.resize(2_000_000, b'x');
+        input.extend_from_slice(b" final: secret-token");
+        let drain = Drain::new(
+            Some(std::io::Cursor::new(input)),
+            Arc::new(vec!["secret-token".into()]),
+        );
+        let output =
+            String::from_utf8(drain.take(Instant::now() + Duration::from_secs(10))).unwrap();
+        assert!(output.len() < KEEP_HEAD + KEEP_TAIL + 100);
+        assert!(output.contains("bytes cut]"));
+        assert!(output.ends_with(" final: [hidden]"));
+        assert!(!output.contains("sec"));
+    }
+
+    #[test]
+    fn long_output_keeps_both_ends() {
+        let s: String = (0..5000).map(|i| format!("line {i}\n")).collect();
+        let k = keep_ends(&s);
+        assert!(k.starts_with("line 0\n") && k.trim_end().ends_with("line 4999"));
+        assert!(k.contains("lines cut]"), "{}", &k[..200]);
+        assert!(k.len() < KEEP_HEAD + KEEP_TAIL + 100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hides_api_keys_masks_secret_and_stops_on_timeout_or_cancel() {
+        let root = std::env::current_dir().unwrap();
+        let stop = AtomicBool::new(false);
+        // SAFETY: test-only; the variable is unique to this test.
+        unsafe { std::env::set_var("EZCODE_API_KEY", "sk-test-hidden") };
+        let out = run(&root, &words(&["env"]), TIMEOUT, &stop, "", false);
+        assert!(!out.contains("sk-test-hidden"), "{out}");
+        unsafe { std::env::remove_var("EZCODE_API_KEY") };
+
+        let out = run(
+            &root,
+            &words(&["echo", "key=sk-abc"]),
+            TIMEOUT,
+            &stop,
+            "sk-abc",
+            false,
+        );
+        assert!(out.contains("key=[hidden]"), "{out}");
+
+        let t = Instant::now();
+        let out = run(
+            &root,
+            &words(&["sleep", "5"]),
+            Duration::from_millis(300),
+            &stop,
+            "",
+            false,
+        );
+        assert!(out.contains("stopped after 0s (time limit)"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(3));
+
+        let stop = AtomicBool::new(true);
+        let out = run(&root, &words(&["sleep", "5"]), TIMEOUT, &stop, "", false);
+        assert!(out.contains("stopped: the user cancelled"), "{out}");
+    }
+
+    #[test]
+    fn secret_looking_variable_names() {
+        for n in [
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "NPM_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SESSION_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "STRIPE_KEY",
+            "PGPASSWORD",
+            "DB_PASSWORD",
+            "DB_PASS",
+            "MYSQL_PWD",
+            "CLIENT_SECRET",
+            "JWT_SECRET",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AZURE_DEVOPS_PAT",
+            "npm_config__auth",
+            "openai_api_key",
+        ] {
+            assert!(secret_env(n), "{n}");
+        }
+        for n in [
+            "PATH",
+            "HOME",
+            "PWD",
+            "OLDPWD",
+            "SSH_AUTH_SOCK",
+            "TOKENIZERS_PARALLELISM",
+            "RUST_BACKTRACE",
+            "DATABASE_URL",
+            "NODE_ENV",
+            "KEYCHAIN_PROFILE",
+        ] {
+            assert!(!secret_env(n), "{n}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_variables_are_hidden_unless_the_user_allows_them() {
+        let root = std::env::current_dir().unwrap();
+        let stop = AtomicBool::new(false);
+        // SAFETY: test-only; the variables are unique to this test.
+        unsafe {
+            std::env::set_var("EZCODE_TEST_DEPLOY_TOKEN", "tok-1234567890");
+            std::env::set_var("EZCODE_TEST_PLAIN", "plain-visible");
+        }
+        let out = run(&root, &words(&["env"]), TIMEOUT, &stop, "", false);
+        assert!(!out.contains("EZCODE_TEST_DEPLOY_TOKEN"), "{out}");
+        assert!(out.contains("EZCODE_TEST_PLAIN=plain-visible"), "{out}");
+        // a value read from somewhere else is still masked
+        let out = run(
+            &root,
+            &words(&["echo", "got tok-1234567890"]),
+            TIMEOUT,
+            &stop,
+            "",
+            false,
+        );
+        assert!(out.contains("got [hidden]"), "{out}");
+        let out = run(&root, &words(&["env"]), TIMEOUT, &stop, "", true);
+        assert!(
+            out.contains("EZCODE_TEST_DEPLOY_TOKEN=tok-1234567890"),
+            "{out}"
+        );
+        unsafe {
+            std::env::remove_var("EZCODE_TEST_DEPLOY_TOKEN");
+            std::env::remove_var("EZCODE_TEST_PLAIN");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_everything_the_command_started() {
+        let root = std::env::current_dir().unwrap();
+        let stop = AtomicBool::new(false);
+        let alive = |pid: i32| {
+            // a killed process can linger as a zombie for a moment
+            let t = Instant::now();
+            // SAFETY: signal 0 only checks that the process exists.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                if t.elapsed() > Duration::from_secs(3) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        let pid_in = |out: &str| -> i32 {
+            out.lines()
+                .find_map(|l| l.strip_prefix("bg "))
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or_else(|| panic!("no pid in {out}"))
+        };
+
+        // the time limit stops the program it started in the background as well
+        let t = Instant::now();
+        let out = run(
+            &root,
+            &words(&["sh", "-c", "sleep 30 & echo bg $!; sleep 30"]),
+            Duration::from_millis(500),
+            &stop,
+            "",
+            false,
+        );
+        assert!(out.contains("(time limit)"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(5), "{out}");
+        assert!(!alive(pid_in(&out)), "background program survived: {out}");
+
+        // and a command that ends on its own leaves nothing behind to hold its output open
+        let t = Instant::now();
+        let out = run(
+            &root,
+            &words(&["sh", "-c", "sleep 30 & echo bg $!"]),
+            TIMEOUT,
+            &stop,
+            "",
+            false,
+        );
+        assert!(out.contains("exit code 0"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(5), "{out}");
+        assert!(!alive(pid_in(&out)), "background program survived: {out}");
+    }
+}

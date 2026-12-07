@@ -51,6 +51,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_commit(f, app, p);
     } else if let Some((what, _)) = &app.trust.ask {
         draw_trust(f, what, p);
+    } else if let Some(ask) = &app.run_ask {
+        draw_run_ask(f, &ask.cmd, &ask.warnings, p);
     } else if !app.proposals.is_empty() {
         app.popup_rect = draw_proposal(f, app, p);
     } else if app.notes_list.open {
@@ -1069,6 +1071,60 @@ fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
     popup(f, " Run the repository's formatter? ".into(), lines, p);
 }
 
+/// Ask before running a command the AI wants. The whole command is always shown,
+/// wrapped to the popup, so what you approve is exactly what runs.
+fn draw_run_ask(f: &mut Frame, cmd: &str, warn: &[&str], p: &Palette) {
+    let inner = 100.min(f.area().width.saturating_sub(4)).saturating_sub(2) as usize;
+    let room = inner.saturating_sub(4).max(8);
+    let mut lines = vec![
+        Line::styled(
+            " The AI wants to run this in the repository root:",
+            Style::new().fg(p.ink),
+        ),
+        Line::raw(""),
+    ];
+    let mut row = String::new();
+    let mut used = 0;
+    for c in cmd.chars() {
+        let w = crate::editor::char_display_width(c);
+        if used + w > room {
+            lines.push(Line::styled(
+                format!("   {}", std::mem::take(&mut row)),
+                Style::new().fg(p.accent),
+            ));
+            used = 0;
+        }
+        row.push(c);
+        used += w;
+    }
+    lines.push(Line::styled(format!("   {row}"), Style::new().fg(p.accent)));
+    if !warn.is_empty() {
+        lines.push(Line::raw(""));
+        for w in warn {
+            for l in crate::chat::wrap(&format!("! {w}"), room) {
+                lines.push(Line::styled(format!(" {l}"), Style::new().fg(p.bad)));
+            }
+        }
+    }
+    lines.extend([
+        Line::raw(""),
+        Line::styled(
+            " It runs as you, with your files and network. Tests and builds run this repository's code.",
+            Style::new().fg(p.dim),
+        ),
+        Line::styled(
+            " To stop being asked about a command, add it to ai_commands in your ezcode config.",
+            Style::new().fg(p.dim),
+        ),
+        Line::raw(""),
+        Line::styled(
+            " y run · n don't run (the AI is told) · Ctrl-C stop the AI",
+            Style::new().fg(p.mute),
+        ),
+    ]);
+    popup(f, " Run this command? ".into(), lines, p);
+}
+
 fn draw_proposal(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
     let (prop, note) = &app.proposals[0];
     let mut body: Vec<Line<'static>> = vec![];
@@ -1112,7 +1168,12 @@ fn draw_proposal(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
         },
         Style::new().fg(p.mute),
     ));
-    let title = format!(" AI edit 1 of {} — {} ", app.proposals.len(), prop.path);
+    let what = if prop.is_new_file() {
+        "new file"
+    } else {
+        "edit"
+    };
+    let title = format!(" AI {what} 1 of {} — {} ", app.proposals.len(), prop.path);
     popup(f, title, lines, p)
 }
 
@@ -1172,7 +1233,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("U", "undo the last AI edit you applied"),
             ("1-9", "jump to a path:line in the answer"),
             ("Esc  Ctrl-C", "leave the input / cancel a run"),
-            ("/review  /explain", "chat commands, plus /summary /clear"),
+            ("/review  /explain", "chat commands, plus /summary /new"),
         ],
     ),
     (
@@ -1320,10 +1381,13 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line<'static>> = vec![];
     let mut ref_start = None;
     if c.items.is_empty() {
-        for l in chat::wrap(
-            "Ask about the code or the diff. Try /review, /explain, /summary. The AI can read files, search and inspect git history (read-only).",
-            w,
-        ) {
+        let can_run = c.cfg.as_ref().is_some_and(|a| a.run_commands);
+        let hint = if can_run {
+            "Ask about the code or the diff. Try /review, /explain, /summary, and /new to start over. The AI can read files, search and inspect git history, and run commands such as tests after you press y."
+        } else {
+            "Ask about the code or the diff. Try /review, /explain, /summary, and /new to start over. The AI can read files, search and inspect git history (read-only)."
+        };
+        for l in chat::wrap(hint, w) {
             lines.push(Line::styled(l, Style::new().fg(p.mute)));
         }
     }
@@ -1380,8 +1444,19 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     if c.busy {
         let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let i = (c.started.elapsed().as_millis() / 100) as usize % frames.len();
+        // after a few quiet seconds, show how long this wait has lasted, so a model that
+        // thinks for minutes does not look frozen
+        let quiet = c.last_ev.elapsed().as_secs();
+        let waited = match quiet {
+            0..5 => String::new(),
+            5..60 => format!(" {quiet}s"),
+            _ => format!(" {}m {:02}s", quiet / 60, quiet % 60),
+        };
         lines.push(Line::styled(
-            format!("{} thinking… Enter answers now · Ctrl-C cancels", frames[i]),
+            format!(
+                "{} thinking…{waited} · Enter answers now · Ctrl-C cancels",
+                frames[i]
+            ),
             Style::new().fg(p.warn),
         ));
     } else if !c.refs.is_empty() {
