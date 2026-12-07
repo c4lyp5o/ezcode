@@ -75,7 +75,7 @@ pub const SLASH_CMDS: &[SlashCmd] = &[
     SlashCmd {
         name: "/new",
         arg: "",
-        desc: "start a fresh chat (keeps memory)",
+        desc: "start a fresh chat (keeps saved notes)",
         needs_arg: false,
     },
     SlashCmd {

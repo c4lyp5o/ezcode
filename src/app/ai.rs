@@ -407,19 +407,22 @@ impl App {
         }
         let prompt = match text.as_str() {
             "/clear" | "/new" => {
-                if let Err(e) = memory::clear_chat(&self.root, self.chat.saved_revision) {
-                    self.msg = format!("could not clear chat: {e}");
-                    return;
+                match memory::clear_chat(&self.root, self.chat.saved_revision) {
+                    Ok(latest) => self.memory = latest,
+                    Err(e) => {
+                        self.msg = format!("could not clear chat: {e}");
+                        return;
+                    }
                 }
                 self.chat.saved_revision = None;
                 self.chat.items.clear();
                 self.chat.folds = Default::default();
                 self.chat.msgs.clear();
                 self.chat.refs.clear();
-                self.msg = if self.memory.is_empty() {
+                self.msg = if self.memory.notes.is_empty() {
                     "chat cleared".into()
                 } else {
-                    "chat cleared (folder memory kept — /memory to view)".into()
+                    "chat cleared (saved notes kept — /memory to view)".into()
                 };
                 return;
             }

@@ -8,8 +8,9 @@ const MAX_NOTE_CHARS: usize = 240;
 const MAX_SUMMARY_CHARS: usize = 2_400;
 const MAX_AI_NOTES_PER_TURN: usize = 5;
 
-/// Persistent per-folder memory stored in the user's config directory so it survives
-/// `/clear`, branch switches, and git worktrees without touching the repository.
+/// Persistent per-folder memory stored in the user's config directory, shared by git
+/// worktrees without touching the repository. Notes survive `/clear` and branch
+/// switches; `/clear` drops the summary of earlier turns along with the chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Memory {
     pub notes: Vec<String>,

@@ -338,7 +338,7 @@ when you press `y`. It can also ask to run a command, such as your tests: see
 The chat is saved for each repository. When you open ezcode again, it comes back, and it is
 sent along with your next question so the AI remembers it. Type `/` in the chat box to pick
 from the command list (`↑`/`↓`, `Tab`, `Enter`, or click). `/new` starts over: it clears the
-chat on screen while keeping your saved folder memory.
+chat and its summary of earlier turns, and keeps your saved notes.
 
 ezcode keeps folder memory in your config directory and shares it across worktrees of the
 same repository. Start a line in your message with `Project fact:` or `Preference:` to save
@@ -352,8 +352,8 @@ command after ezcode sees it succeed.
 
 When a chat grows large, ezcode summarizes older turns so you can keep going. Type
 `/compact` or `/compact <what to keep>` to do this yourself. The summary and shortened
-chat are saved together when the AI finishes. To remove the current chat and its
-saved memory, use both `/clear` and `/forget all`.
+chat are saved together when the AI finishes. `/clear` removes the current chat and its
+summary. To remove your saved notes too, also type `/forget all`.
 
 ### Let the AI run commands
 

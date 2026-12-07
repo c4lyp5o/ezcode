@@ -2351,12 +2351,19 @@ fn qol_commit_picker_and_chat_persistence() {
     assert_eq!(reopened.chat.refs, vec![("first.txt".into(), 1)]);
     assert_eq!(reopened.memory.notes, vec!["tests use cargo test"]);
 
-    // `/clear` wipes `.git/ezcode-chat.json` while keeping per-folder memory.
+    // `/clear` wipes `.git/ezcode-chat.json` and its summary, keeping the notes.
+    crate::memory::update(&d, false, |m| m.set_summary("- an old conversation")).unwrap();
     reopened.chat_send("/clear".into());
     assert!(!d.join(".git/ezcode-chat.json").exists());
+    assert!(reopened.memory.summary.is_empty());
+    assert_eq!(
+        reopened.msg,
+        "chat cleared (saved notes kept — /memory to view)"
+    );
     let mut after_clear = App::new(d.clone());
     assert!(after_clear.chat.items.is_empty());
     assert_eq!(after_clear.memory.notes, vec!["tests use cargo test"]);
+    assert!(after_clear.memory.summary.is_empty());
     after_clear.chat_send("/remember target branch is development".into());
     assert_eq!(after_clear.memory.notes.len(), 2);
 

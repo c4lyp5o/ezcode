@@ -215,9 +215,17 @@ pub fn commit_chat(
     })
 }
 
-pub fn clear_chat(root: &Path, expected: Option<u64>) -> io::Result<()> {
-    let store = Store::open(root)?;
+/// Remove the saved chat and the summary of its earlier turns. Notes stay.
+/// Returns the folder memory as it is now.
+pub fn clear_chat(root: &Path, expected: Option<u64>) -> io::Result<Memory> {
+    let mut store = Store::open(root)?;
     store.check_chat(expected)?;
+    let mut mem = store.memory();
+    if !mem.summary.is_empty() {
+        mem.summary.clear();
+        bump(&mut mem)?;
+        store.write_memory(root, &mem, Value::Null)?;
+    }
     if let Some(path) = &store.chat_path {
         match fs::remove_file(path) {
             Ok(()) => sync_parent(path)?,
@@ -225,7 +233,7 @@ pub fn clear_chat(root: &Path, expected: Option<u64>) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(mem)
 }
 
 fn read(path: &Path) -> io::Result<Option<String>> {
@@ -438,9 +446,11 @@ mod tests {
         }
         assert!(commit_chat(&repo.0, before, "{}", None, || None).is_err());
         assert!(clear_chat(&repo.0, before).is_err());
-        clear_chat(&repo.0, saved.revision).unwrap();
+        let cleared = clear_chat(&repo.0, saved.revision).unwrap();
         let (memory, chat) = load_chat(&repo.0).unwrap();
-        assert_eq!(memory, saved.memory);
+        assert_eq!(memory, cleared);
+        assert_eq!(memory.notes, saved.memory.notes, "notes survive /clear");
+        assert!(memory.summary.is_empty(), "the chat's summary goes with it");
         assert!(chat.is_none());
     }
 }
