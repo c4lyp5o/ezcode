@@ -156,7 +156,7 @@ fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
             Ev::Ask(ask) => {
                 let _ = ask.reply.send(false);
             }
-            Ev::Stats(_, _, u) => usage = u,
+            Ev::Stats(_, _, u) => usage = u.total(),
             Ev::Delta(_) | Ev::Info(_) => {}
         }
     }

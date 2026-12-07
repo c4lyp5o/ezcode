@@ -37,7 +37,7 @@ pub enum Ev {
     /// a tool call being executed (short label)
     Tool(String),
     /// what the run cost, shown when it ends: rounds, time and tokens if reported
-    Stats(usize, Duration, Usage),
+    Stats(usize, Duration, RunUsage),
     /// the AI wants to run this command: answer `true` to run it, `false` (or drop the
     /// sender) to decline. The AI thread waits for the answer.
     Ask(RunAsk),
@@ -314,7 +314,7 @@ pub fn spawn_compact(
         let started = std::time::Instant::now();
         let agent = build_agent(cfg.timeout_secs);
         let url = format!("{}/chat/completions", cfg.base_url);
-        let mut used = Usage::default();
+        let mut used = RunUsage::default();
         trim_turn_slice(&mut msgs);
         let first_user = msgs.iter().position(|m| m["role"] == "user").unwrap_or(0);
         let focus_opt = (!focus.trim().is_empty()).then_some(focus.trim());
@@ -327,7 +327,7 @@ pub fn spawn_compact(
             focus_opt,
             COMPACT_TRANSCRIPT_MAX,
             &mut opts,
-            &mut used,
+            &mut used.compaction,
             &tx,
             &cancel,
         );
@@ -385,7 +385,7 @@ pub fn spawn(
         let reads = tools::ReadCache::default();
         let max = cfg.max_steps.max(1);
         let started = std::time::Instant::now();
-        let (mut used, mut rounds) = (Usage::default(), 0usize);
+        let (mut used, mut rounds) = (RunUsage::default(), 0usize);
 
         trim_prior_turns(&mut msgs);
         if !auto_compact_if_needed(
@@ -397,7 +397,7 @@ pub fn spawn(
             &mut msgs,
             &mut memory,
             &mut opts,
-            &mut used,
+            &mut used.compaction,
             &tx,
             &cancel,
         ) {
@@ -453,7 +453,7 @@ pub fn spawn(
                             &mut max_tokens_cap,
                             overflow_retries,
                             &mut opts,
-                            &mut used,
+                            &mut used.compaction,
                             &tx,
                             &cancel,
                         ) {
@@ -483,7 +483,7 @@ pub fn spawn(
                     }
                 }
             };
-            let msg = match read_reply(&mut resp, &tx, &cancel, &mut used, cfg.timeout_secs) {
+            let msg = match read_reply(&mut resp, &tx, &cancel, &mut used.chat, cfg.timeout_secs) {
                 Ok(m) => m,
                 Err(e) => {
                     let _ = tx.send(Ev::Err(e));
@@ -1580,7 +1580,6 @@ fn run_command(
     previews.report(&shown, out)
 }
 
-/// Add the tokens a reply reports (OpenAI `usage`), if any.
 /// Tokens an AI run used, added up over its rounds. Servers name the cache and reasoning
 /// counts differently; each is read from whichever field the server sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1595,7 +1594,40 @@ pub struct Usage {
     pub reasoning: u64,
 }
 
-fn add_usage(v: &Value, used: &mut Usage) {
+impl Usage {
+    fn accumulate(&mut self, reply: Self) {
+        self.input = self.input.saturating_add(reply.input);
+        self.output = self.output.saturating_add(reply.output);
+        self.cache_read = self.cache_read.saturating_add(reply.cache_read);
+        self.cache_write = self.cache_write.saturating_add(reply.cache_write);
+        self.reasoning = self.reasoning.saturating_add(reply.reasoning);
+    }
+
+    fn observe(&mut self, snapshot: Self) {
+        self.input = self.input.max(snapshot.input);
+        self.output = self.output.max(snapshot.output);
+        self.cache_read = self.cache_read.max(snapshot.cache_read);
+        self.cache_write = self.cache_write.max(snapshot.cache_write);
+        self.reasoning = self.reasoning.max(snapshot.reasoning);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RunUsage {
+    chat: Usage,
+    compaction: Usage,
+}
+
+#[cfg(test)]
+impl RunUsage {
+    pub fn total(self) -> Usage {
+        let mut total = self.chat;
+        total.accumulate(self.compaction);
+        total
+    }
+}
+
+fn usage_snapshot(v: &Value) -> Usage {
     let u = &v["usage"];
     let first = |paths: &[&[&str]]| {
         paths
@@ -1628,69 +1660,83 @@ fn add_usage(v: &Value, used: &mut Usage) {
     } else {
         raw_input.max(cache_read)
     };
-    used.input += input;
-    used.output += first(&[&["completion_tokens"], &["output_tokens"]]);
-    used.cache_read += cache_read;
-    used.cache_write += cache_write;
-    used.reasoning += first(&[
-        &["completion_tokens_details", "reasoning_tokens"],
-        &["output_tokens_details", "reasoning_tokens"],
-    ]);
+    Usage {
+        input,
+        output: first(&[&["completion_tokens"], &["output_tokens"]]),
+        cache_read,
+        cache_write,
+        reasoning: first(&[
+            &["completion_tokens_details", "reasoning_tokens"],
+            &["output_tokens_details", "reasoning_tokens"],
+        ]),
+    }
 }
 
-/// "11 rounds · 3m 24s · 48k tokens in, 2k out"; tokens left out when not reported.
-pub fn stats(rounds: usize, took: Duration, used: Usage) -> String {
+#[cfg(test)]
+fn add_usage(v: &Value, used: &mut Usage) {
+    used.accumulate(usage_snapshot(v));
+}
+
+/// The chat and the compaction request have independent usage totals.
+pub fn stats(rounds: usize, took: Duration, used: RunUsage) -> String {
     let secs = took.as_secs();
     let time = if secs >= 60 {
         format!("{}m {}s", secs / 60, secs % 60)
     } else {
         format!("{:.1}s", took.as_secs_f64())
     };
-    let k = |n: u64| {
-        if n >= 1000 {
-            format!("{}k", (n + 500) / 1000)
-        } else {
-            n.to_string()
-        }
-    };
     let rounds = match rounds {
         0 => "no tools".to_string(),
         1 => "1 round".to_string(),
         n => format!("{n} rounds"),
     };
-    let mut s = format!("{rounds} · {time}");
-    if used.input + used.output > 0 {
-        let mut cache = vec![];
-        if used.cache_read > 0 {
-            let ratio = if used.input == 0 {
-                0
-            } else {
-                ((u128::from(used.cache_read) * 100 + u128::from(used.input) / 2)
-                    / u128::from(used.input))
-                .min(100)
-            };
-            cache.push(format!("{} cached ({ratio}%)", k(used.cache_read)));
-        }
-        if used.cache_write > 0 {
-            cache.push(format!("{} cache write", k(used.cache_write)));
-        }
-        let cache = if cache.is_empty() {
-            String::new()
+    let mut line = format!("{rounds} · {time}");
+    if used.chat != Usage::default() {
+        line.push_str(&format!(" · {}", format_usage(used.chat)));
+    }
+    if used.compaction != Usage::default() {
+        line.push_str(&format!(" · compaction {}", format_usage(used.compaction)));
+    }
+    line
+}
+
+fn format_usage(used: Usage) -> String {
+    let k = |n: u64| {
+        if n >= 1000 {
+            format!("{}k", n.saturating_add(500) / 1000)
         } else {
-            format!(" ({})", cache.join(", "))
-        };
-        let reasoning = if used.reasoning > 0 {
-            format!(" ({} reasoning)", k(used.reasoning))
-        } else {
-            String::new()
-        };
-        s.push_str(&format!(
-            " · {} tokens in{cache}, {} out{reasoning}",
-            k(used.input),
-            k(used.output)
+            n.to_string()
+        }
+    };
+    let mut cache = vec![];
+    if used.cache_read > 0 {
+        let ratio = ((u128::from(used.cache_read) * 100 + u128::from(used.input) / 2)
+            / u128::from(used.input.max(1)))
+        .min(100);
+        cache.push(format!("{} cached ({ratio}%)", k(used.cache_read)));
+        cache.push(format!(
+            "{} uncached",
+            k(used.input.saturating_sub(used.cache_read))
         ));
     }
-    s
+    if used.cache_write > 0 {
+        cache.push(format!("{} cache write", k(used.cache_write)));
+    }
+    let cache = if cache.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", cache.join(", "))
+    };
+    let reasoning = if used.reasoning > 0 {
+        format!(" ({} reasoning)", k(used.reasoning))
+    } else {
+        String::new()
+    };
+    format!(
+        "{} tokens in{cache}, {} out{reasoning}",
+        k(used.input),
+        k(used.output)
+    )
 }
 
 /// Seconds to wait before each retry, unless the server sends `Retry-After`.
@@ -1960,6 +2006,19 @@ fn read_reply_inner(
     used: &mut Usage,
     timeout_secs: u64,
 ) -> Result<Value, String> {
+    let mut snapshots = Usage::default();
+    let result = read_reply_response(resp, delta_tx, cancel, &mut snapshots, timeout_secs);
+    used.accumulate(snapshots);
+    result
+}
+
+fn read_reply_response(
+    resp: &mut ureq::http::Response<ureq::Body>,
+    delta_tx: Option<&Sender<Ev>>,
+    cancel: &AtomicBool,
+    snapshots: &mut Usage,
+    timeout_secs: u64,
+) -> Result<Value, String> {
     let status = resp.status().as_u16();
     let streaming = resp
         .headers()
@@ -1978,7 +2037,7 @@ fn read_reply_inner(
                 .unwrap_or_else(|| v.to_string());
             return Err(format!("HTTP {status}: {m}"));
         }
-        add_usage(&v, used);
+        snapshots.observe(usage_snapshot(&v));
         return Ok(v["choices"][0]["message"].clone());
     }
     let mut content = String::new();
@@ -2011,7 +2070,7 @@ fn read_reply_inner(
             return Err(format!("stream error: {m}"));
         }
         saw_event = true;
-        add_usage(&v, used);
+        snapshots.observe(usage_snapshot(&v));
         finished |= v["choices"][0]["finish_reason"].is_string();
         merge_delta_inner(
             &v["choices"][0]["delta"],
@@ -2145,6 +2204,35 @@ mod tests {
         previews.report("cargo test", result(true));
         previews.remember_verified(reply, &mut memory);
         assert_eq!(memory.notes, ["Verified command: cargo test"]);
+    }
+
+    #[test]
+    fn streaming_usage_counts_each_response_once() {
+        let body = ureq::Body::builder().data(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n",
+            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":5}}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":5}}\n",
+            "data: [DONE]\n",
+        ));
+        let mut response = ureq::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(body)
+            .unwrap();
+        let mut used = Usage {
+            input: 10,
+            output: 2,
+            ..Usage::default()
+        };
+        read_reply_inner(&mut response, None, &AtomicBool::new(false), &mut used, 5).unwrap();
+        assert_eq!(
+            used,
+            Usage {
+                input: 110,
+                output: 7,
+                cache_read: 80,
+                ..Usage::default()
+            }
+        );
     }
 
     #[test]
@@ -2396,16 +2484,20 @@ mod tests {
             output,
             ..Usage::default()
         };
+        let chat_only = |chat| RunUsage {
+            chat,
+            ..RunUsage::default()
+        };
         assert_eq!(
-            stats(11, Duration::from_secs(204), u(48_200, 1_600)),
+            stats(11, Duration::from_secs(204), chat_only(u(48_200, 1_600))),
             "11 rounds · 3m 24s · 48k tokens in, 2k out"
         );
         assert_eq!(
-            stats(1, Duration::from_millis(4_200), u(0, 0)),
+            stats(1, Duration::from_millis(4_200), chat_only(u(0, 0))),
             "1 round · 4.2s"
         );
         assert_eq!(
-            stats(0, Duration::from_secs(2), u(900, 40)),
+            stats(0, Duration::from_secs(2), chat_only(u(900, 40))),
             "no tools · 2.0s · 900 tokens in, 40 out"
         );
         let full = Usage {
@@ -2415,8 +2507,15 @@ mod tests {
             ..u(85_000, 592)
         };
         assert_eq!(
-            stats(8, Duration::from_millis(29_500), full),
-            "8 rounds · 29.5s · 85k tokens in (60k cached (71%), 3k cache write), 592 out (450 reasoning)"
+            stats(
+                8,
+                Duration::from_millis(29_500),
+                RunUsage {
+                    chat: full,
+                    compaction: u(500, 70)
+                }
+            ),
+            "8 rounds · 29.5s · 85k tokens in (60k cached (71%), 25k uncached, 3k cache write), 592 out (450 reasoning) · compaction 500 tokens in, 70 out"
         );
     }
 
@@ -2478,7 +2577,15 @@ mod tests {
         assert_eq!(anthropic.cache_read, 60_000);
         assert_eq!(anthropic.cache_write, 3_000);
         assert!(
-            stats(2, Duration::from_secs(3), anthropic).contains("65k tokens in (60k cached (92%)")
+            stats(
+                2,
+                Duration::from_secs(3),
+                RunUsage {
+                    chat: anthropic,
+                    ..RunUsage::default()
+                }
+            )
+            .contains("65k tokens in (60k cached (92%)")
         );
     }
 
