@@ -287,7 +287,7 @@ deletes the new file again.
 | `⚙ retrying in 3s (HTTP 502)` | The server is busy or failing for a moment. ezcode tries 3 more times on its own; `Ctrl-C` stops it. |
 | `bad response (HTTP …)` | `base_url` is not an OpenAI-compatible API. It must be the part before `/chat/completions`. |
 | `(the AI used all 15 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
-| `HTTP 400: … prompt_cache_key …`, `HTTP 400: … max_completion_tokens …` or `HTTP 400: … reasoning_effort …` | Your server does not support one of the optional request fields. Set `ai_prompt_cache = false`, set `ai_max_output_tokens = 0`, or remove `ai_reasoning_effort`. |
+| `HTTP 400: … prompt_cache_key …`, `HTTP 400: … max_completion_tokens …` or `HTTP 400: … reasoning_effort …` | Your server does not support one of the optional request fields. Set `ai_prompt_cache = false`, set `ai_max_output_tokens = 0`, or set `ai_reasoning_effort = off`. |
 | An answer takes too long | Press `Enter` on an empty input while the AI works: it answers with what it has after the current step. |
 | `the model sent nothing for 600s, so ezcode stopped waiting…` | The model was still thinking, or the server stalled. Ask again with a smaller request, or raise `ai_timeout`. The line `thinking… 2m 14s` shows how long the current wait has lasted. |
 | `AI proposed no edits — see the AI panel (A)` | The model answered without edits. Read its reason in the panel (`A`), or use a stronger model. |
@@ -310,7 +310,7 @@ ezcode reads settings in this order. The first one that is set wins:
 | `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `15`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 15, explain and summary 8, commit draft 4 |
 | `ai_prompt_cache` | `EZCODE_AI_PROMPT_CACHE` | `true`: sends a stable `prompt_cache_key`; set it to `false` if your server rejects that field |
 | `ai_max_output_tokens` | `EZCODE_AI_MAX_OUTPUT_TOKENS` | `4096`: sends `max_completion_tokens`; set it to `0` if your server rejects that field |
-| `ai_reasoning_effort` | `EZCODE_AI_REASONING_EFFORT` | none: `low`, `medium`, `high` or `xhigh` (`low` uses low effort for tool rounds and medium for the final answer). You can also switch it live with `E`, `Ctrl+E`, clicking `effort` on the AI header, or `/effort` |
+| `ai_reasoning_effort` | `EZCODE_AI_REASONING_EFFORT` | `low`: low effort for tool rounds and medium for the final answer. Set `medium`, `high` or `xhigh` for more thought, or `off` to send none. Models that cannot reason are asked again without it. You can also switch it live with `E`, `Ctrl+E`, clicking `effort` on the AI header, or `/effort` |
 | `ai_commands` | `EZCODE_AI_COMMANDS` | none: commands the AI may run without asking, separated by commas. See [Let the AI run commands](#let-the-ai-run-commands) |
 | `ai_run_commands` | `EZCODE_AI_RUN_COMMANDS` | `true`: `false` stops the AI from asking to run commands at all |
 | `ai_timeout` | `EZCODE_AI_TIMEOUT` | `600`: seconds the model may stay silent before ezcode stops waiting (30 to 3600). Reasoning models can think for minutes before they write |

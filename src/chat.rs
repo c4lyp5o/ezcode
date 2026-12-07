@@ -135,7 +135,7 @@ pub const EFFORT_CMDS: &[SlashCmd] = &[
     SlashCmd {
         name: "/effort low",
         arg: "",
-        desc: "fast tool rounds, medium final answer",
+        desc: "fast tool rounds, medium answer (default)",
         needs_arg: false,
     },
     SlashCmd {

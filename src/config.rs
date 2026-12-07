@@ -384,9 +384,15 @@ impl AppConfig {
                 ),
                 None => Some(crate::llm::DEFAULT_MAX_OUTPUT_TOKENS),
             },
-            reasoning_effort: pick(&["EZCODE_AI_REASONING_EFFORT"], &["ai_reasoning_effort"])
+            // low unless set: quick tool rounds and a medium-effort answer. `off` sends none.
+            reasoning_effort: match pick(&["EZCODE_AI_REASONING_EFFORT"], &["ai_reasoning_effort"])
                 .map(|v| v.trim().to_lowercase())
-                .filter(|v| matches!(v.as_str(), "minimal" | "low" | "medium" | "high" | "xhigh")),
+                .as_deref()
+            {
+                Some("off" | "none" | "0" | "default") => None,
+                Some(v @ ("minimal" | "low" | "medium" | "high" | "xhigh")) => Some(v.to_string()),
+                _ => Some("low".to_string()),
+            },
             run_commands: pick(&["EZCODE_AI_RUN_COMMANDS"], &["ai_run_commands"])
                 .is_none_or(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")),
             commands: pick(&["EZCODE_AI_COMMANDS"], &["ai_commands"])
@@ -488,17 +494,21 @@ mod tests {
         assert_eq!(ai.model, "gpt-4o-mini");
         assert!(ai.prompt_cache);
         assert_eq!(ai.max_output_tokens, Some(4_096));
-        assert_eq!(ai.reasoning_effort, None);
+        assert_eq!(
+            ai.reasoning_effort.as_deref(),
+            Some("low"),
+            "low by default"
+        );
 
         let mut kv = HashMap::new();
         parse_kv(
-            "model = gpt-4o\nai_prompt_cache = false\nai_max_output_tokens = 0\n[ai]\nreasoning_effort = low\n",
+            "model = gpt-4o\nai_prompt_cache = false\nai_max_output_tokens = 0\n[ai]\nreasoning_effort = off\n",
             &mut kv,
         );
         let ai = AppConfig::from_map_and_env(&kv).ai.expect("AI is on");
         assert!(!ai.prompt_cache);
         assert_eq!(ai.max_output_tokens, None);
-        assert_eq!(ai.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(ai.reasoning_effort, None, "off sends no effort");
 
         let mut kv = HashMap::new();
         parse_kv(
@@ -665,7 +675,7 @@ mod tests {
         assert!(
             ai.prompt_cache
                 && ai.max_output_tokens == Some(crate::llm::DEFAULT_MAX_OUTPUT_TOKENS)
-                && ai.reasoning_effort.is_none()
+                && ai.reasoning_effort.as_deref() == Some("low")
                 && ai.context == crate::llm::DEFAULT_CONTEXT,
             "a repo cannot change provider request fields or their size"
         );

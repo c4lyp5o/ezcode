@@ -20,7 +20,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ### Changed
 - AI requests now keep a stable prompt prefix across turns and task budgets, scope `prompt_cache_key` per repository, run read-only tool batches in parallel, cap repeated tool output, and deduplicate unchanged file reads within one run. Strict servers that reject optional OpenAI fields (`prompt_cache_key`, `max_completion_tokens`, `reasoning_effort`) are retried automatically without them. The line after an answer shows the cache hit ratio too, such as `85k tokens in (60k cached (71%), 25k uncached, 3k cache write), 592 out`, including Anthropic-style split token counts. Compaction usage appears separately.
 - `ai_max_steps` defaults to 15. Chat uses 15 rounds, explain and summary use 8, and commit drafts still use 4.
-- `ai_max_output_tokens` caps each reply at 4096 by default. `ai_prompt_cache` enables cache keys by default, and `ai_reasoning_effort = low` opts reasoning models into low effort for tool rounds and medium effort for the final answer. Each request field can be disabled for stricter OpenAI-compatible servers.
+- `ai_max_output_tokens` caps each reply at 4096 by default. `ai_prompt_cache` enables cache keys by default. `ai_reasoning_effort` defaults to `low`: low effort for tool rounds and medium for the final answer; `off` sends none. Models that cannot reason, such as many Ollama models (`does not support thinking`), are asked again without it. Each request field can be disabled for stricter OpenAI-compatible servers.
 
 ### Removed
 - The optional `model_fast` setting. Every AI task now uses `model`.

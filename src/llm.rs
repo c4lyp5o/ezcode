@@ -828,6 +828,17 @@ impl OptionalParams {
         let xhigh = self.effort
             && configured_effort.is_some_and(|e| e.eq_ignore_ascii_case("xhigh"))
             && head.contains("xhigh");
+        // Ollama and others refuse effort for a model that cannot think, without naming
+        // the field: `"llama3.2" does not support thinking`.
+        let no_thinking = self.effort
+            && [
+                "does not support thinking",
+                "does not support reasoning",
+                "thinking is not supported",
+                "reasoning is not supported",
+            ]
+            .iter()
+            .any(|p| head.contains(p));
         // Remember named capability errors only. Generic fallback and rejected values
         // are useful to retry this request, but don't prove a field is unsupported.
         if let Ok(mut rejected) = self.rejected.lock() {
@@ -846,6 +857,9 @@ impl OptionalParams {
             if xhigh {
                 rejected.insert("xhigh");
             }
+            if no_thinking {
+                rejected.insert("reasoning_effort");
+            }
         }
         let mut changed = false;
         if self.cache_key && head.contains("prompt_cache_key") {
@@ -859,7 +873,7 @@ impl OptionalParams {
         if xhigh && !self.effort_cap_high {
             self.effort_cap_high = true;
             changed = true;
-        } else if self.effort && head.contains("reasoning_effort") {
+        } else if self.effort && (no_thinking || head.contains("reasoning_effort")) {
             self.effort = false;
             changed = true;
         }
@@ -3071,6 +3085,11 @@ mod tests {
                 "unknown field `prompt_cache_key`, expected one of `model`, `max_completion_tokens`",
                 "low",
                 vec!["prompt_cache_key"],
+            ),
+            (
+                r#"{"error":{"message":"\"llama3.2:1b\" does not support thinking","type":"invalid_request_error"}}"#,
+                "low",
+                vec!["reasoning_effort"],
             ),
         ] {
             assert_eq!(remembered(err, effort), want, "{err}");
