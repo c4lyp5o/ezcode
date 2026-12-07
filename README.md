@@ -402,6 +402,7 @@ change that. The AI is told why, and the chat shows a line such as
 | `git` commands that change the repository or reach a remote (`commit`, `push`, `reset`, `checkout`, …) | Reading the history (`log`, `diff`, `show`, `status`) still works. |
 | Containers the AI did not start in this session: stopping, removing, `exec`, `logs` or `inspect` | Your other services stay untouched, and their settings can hold secrets. It may use and stop the containers it started by their full container IDs. |
 | `docker` commands that change images, volumes, networks or the engine, and `docker run` with `--privileged`, a host network or another network | They reach beyond this project. A detached container must have a `--name`. |
+| `docker run` or `docker create` with an option ezcode does not know, behind a wrapper such as `env`, or by a path such as `./docker` | ezcode must be sure which containers the AI started, so it can stop them. |
 | `sudo`, `ssh`, killing processes, starting or stopping system services | They act on this machine or others. |
 | System or global installs (`apt`, `brew`, `npm -g`, `pip install`, `cargo install`) | Ask for those yourself. Installs inside the project, such as `npm install`, still work. |
 | Database clients such as `psql` | The AI connects only inside a container it started (`docker exec <container-id> psql …`). |

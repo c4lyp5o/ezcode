@@ -606,7 +606,6 @@ fn docker_rules(
         "run" | "create" => {
             let mut name = None;
             let mut detach = false;
-            let mut trackable = true;
             let mut i = at;
             let with_value = [
                 "--name",
@@ -663,6 +662,16 @@ fn docker_rules(
                 "--label-file",
                 "--cidfile",
                 "--memory-swap",
+                "--memory-reservation",
+                "--cpu-shares",
+                "-c",
+                "--cpuset-cpus",
+                "--pids-limit",
+                "--health-start-period",
+                "--network-alias",
+                "--dns-search",
+                "--dns-option",
+                "--detach-keys",
             ];
             while i < w.len() {
                 let a = w[i].as_str();
@@ -709,14 +718,23 @@ fn docker_rules(
                     "-d" | "--detach" => detach = inline.is_none_or(|v| matches!(v, "true" | "1")),
                     f if !f.starts_with("--")
                         && f.len() > 2
-                        && f[1..].chars().all(|c| matches!(c, 'd' | 'i' | 't')) =>
+                        && f[1..]
+                            .chars()
+                            .all(|c| matches!(c, 'd' | 'i' | 't' | 'P' | 'q')) =>
                     {
                         // short flags together, such as -dit
                         detach |= f.contains('d');
                     }
-                    "--rm" | "-i" | "--interactive" | "-t" | "--tty" | "--init" => {}
+                    "--rm" | "-i" | "--interactive" | "-t" | "--tty" | "--init" | "-P"
+                    | "--publish-all" | "--read-only" | "-q" | "--quiet" | "--no-healthcheck" => {}
                     _ if with_value.contains(&flag) => {}
-                    _ => trackable = false,
+                    // an unknown option may take the next word as its value, and then
+                    // neither -d nor the image can be found for sure
+                    _ => {
+                        return Err(format!(
+                            "{prog} {sub} option {flag} is not one ezcode can read, so it cannot tell whether the container stays running: leave it out, give each option and its value as separate words, or ask the user"
+                        ));
+                    }
                 }
                 i += if inline.is_none() && with_value.contains(&flag) {
                     2
@@ -730,12 +748,17 @@ fn docker_rules(
                         .to_string(),
                 );
             }
-            // Only direct creates and unambiguous detached runs return the ID
-            // on stdout. Foreground output belongs to the container's program.
-            Ok(
-                (!w[0].contains(['/', '\\']) && (sub == "create" || trackable && detach))
-                    .then(|| prog.clone()),
-            )
+            // A program given by path may not be the engine, so the ID it prints
+            // cannot be trusted, and a detached container must be one the AI can stop.
+            let by_path = w[0].contains(['/', '\\']);
+            if detach && by_path {
+                return Err(format!(
+                    "run {prog} by name, not by path, so ezcode can record the detached container and stop it later"
+                ));
+            }
+            // Only direct creates and detached runs return the ID on stdout.
+            // Foreground output belongs to the container's program.
+            Ok((!by_path && (sub == "create" || detach)).then(|| prog.clone()))
         }
         "exec" | "attach" | "commit" => {
             if w[at..].iter().any(|a| a == "--privileged") {
@@ -979,7 +1002,13 @@ pub fn check(
             "{p} looks like it holds secrets, which the AI may not read (the user can allow it with ai_read_secrets = true)"
         ));
     }
-    Ok(if outer.is_empty() { verdict } else { None })
+    // a wrapper can print what it likes, so the ID would not prove the AI started it
+    if !outer.is_empty() && verdict.is_some() {
+        return Err(format!(
+            "run {prog} without a wrapper such as env or timeout, so ezcode can record the container it starts and stop it later"
+        ));
+    }
+    Ok(verdict)
 }
 
 /// Variables that make a program load or run other code, read its settings from
@@ -1598,9 +1627,46 @@ mod tests {
             Ok(None)
         );
         assert_eq!(
-            run(&r, "env docker run -d --name e2e-db alpine", &[]),
-            Ok(None)
+            run(&r, "docker run --rm -dP --name e2e-db postgres", &[]),
+            Ok(Some("docker".into()))
         );
+        assert_eq!(run(&r, "docker run --rm -P alpine true", &[]), Ok(None));
+        assert_eq!(run(&r, "env docker run --rm alpine true", &[]), Ok(None));
+
+        // every detached container must be one the AI can stop later
+        for (c, why) in [
+            (
+                "env docker run -d --name e2e-db alpine",
+                "without a wrapper",
+            ),
+            (
+                "timeout 60 docker create --name e2e-db alpine",
+                "without a wrapper",
+            ),
+            (
+                "./docker run -d --name e2e-db alpine",
+                "by name, not by path",
+            ),
+            (
+                "docker run -d --name e2e-db --rm --sysctl net.core.somaxconn=1 postgres",
+                "not one ezcode can read",
+            ),
+            // the unknown option hides -d: the parser would take `x` for the image
+            (
+                "docker run --rm --foo x -d --name e2e-db postgres",
+                "not one ezcode can read",
+            ),
+            (
+                "docker run -dX --name e2e-db postgres",
+                "not one ezcode can read",
+            ),
+            (
+                "docker run --rm -p8080:80 alpine",
+                "not one ezcode can read",
+            ),
+        ] {
+            refused(&r, c, why);
+        }
     }
 
     #[test]
