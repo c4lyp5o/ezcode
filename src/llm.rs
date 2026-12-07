@@ -240,6 +240,7 @@ pub struct Controls {
     /// folder memory updated when turns are compacted
     pub memory: crate::memory::Memory,
     pub declared_notes: Vec<String>,
+    pub provider_options: ProviderOptions,
 }
 
 fn build_agent(timeout_secs: u64) -> ureq::Agent {
@@ -292,8 +293,10 @@ pub fn spawn_compact(
         cancel,
         branch,
         mut memory,
+        provider_options,
         ..
     } = ctl;
+    let mut opts = OptionalParams::from_cfg(&cfg, &provider_options);
     std::thread::spawn(move || {
         let turns = turn_count(&msgs);
         if turns == 0 {
@@ -311,7 +314,6 @@ pub fn spawn_compact(
         let started = std::time::Instant::now();
         let agent = build_agent(cfg.timeout_secs);
         let url = format!("{}/chat/completions", cfg.base_url);
-        let mut opts = OptionalParams::from_cfg(&cfg);
         let mut used = Usage::default();
         trim_turn_slice(&mut msgs);
         let first_user = msgs.iter().position(|m| m["role"] == "user").unwrap_or(0);
@@ -366,7 +368,9 @@ pub fn spawn(
         branch,
         mut memory,
         declared_notes,
+        provider_options,
     } = ctl;
+    let mut opts = OptionalParams::from_cfg(&cfg, &provider_options);
     std::thread::spawn(move || {
         // no cap on the whole answer: a slow model may stream for many minutes. Fail only
         // when the server cannot be reached, never starts answering, or goes silent.
@@ -374,7 +378,6 @@ pub fn spawn(
         let url = format!("{}/chat/completions", cfg.base_url);
         let tool_specs = tools::specs(cfg.run_commands);
         let cache_key = prompt_cache_key(&root, &cfg.model);
-        let mut opts = OptionalParams::from_cfg(&cfg);
         let mut max_tokens_cap = cfg.max_output_tokens;
         let mut overflow_retries = 0usize;
         let original_memory = memory.clone();
@@ -591,8 +594,41 @@ fn round_effort(configured: &str, elevate: bool, cap_high: bool) -> &str {
     }
 }
 
-#[derive(Clone, Copy)]
+type Rejections = Arc<Mutex<HashSet<&'static str>>>;
+
+#[derive(Clone, Default)]
+pub struct ProviderOptions(Arc<Mutex<Option<ProviderScope>>>);
+
+struct ProviderScope {
+    endpoint: String,
+    model: String,
+    rejected: Rejections,
+}
+
+impl ProviderOptions {
+    fn for_config(&self, cfg: &AiConfig) -> Rejections {
+        let Ok(mut scope) = self.0.lock() else {
+            return Rejections::default();
+        };
+        if let Some(current) = scope.as_ref()
+            && current.endpoint == cfg.base_url
+            && current.model == cfg.model
+        {
+            return current.rejected.clone();
+        }
+        let rejected = Rejections::default();
+        *scope = Some(ProviderScope {
+            endpoint: cfg.base_url.clone(),
+            model: cfg.model.clone(),
+            rejected: rejected.clone(),
+        });
+        rejected
+    }
+}
+
+#[derive(Clone)]
 struct OptionalParams {
+    rejected: Rejections,
     cache_key: bool,
     max_tokens: bool,
     effort: bool,
@@ -601,22 +637,70 @@ struct OptionalParams {
 }
 
 impl OptionalParams {
-    fn from_cfg(cfg: &AiConfig) -> Self {
-        Self {
+    fn from_cfg(cfg: &AiConfig, provider: &ProviderOptions) -> Self {
+        let mut params = Self {
+            rejected: provider.for_config(cfg),
             cache_key: cfg.prompt_cache,
             max_tokens: cfg.max_output_tokens.is_some(),
             effort: cfg.reasoning_effort.is_some(),
             effort_cap_high: false,
             stream_opts: true,
+        };
+        params.apply_rejections();
+        params
+    }
+
+    fn apply_rejections(&mut self) {
+        if let Ok(rejected) = self.rejected.lock() {
+            self.cache_key &= !rejected.contains("prompt_cache_key");
+            self.max_tokens &= !rejected.contains("max_completion_tokens");
+            self.effort &= !rejected.contains("reasoning_effort");
+            self.effort_cap_high |= rejected.contains("xhigh");
+            self.stream_opts &= !rejected.contains("stream_options");
         }
     }
 
-    fn any(self) -> bool {
+    fn any(&self) -> bool {
         self.cache_key || self.max_tokens || self.effort || self.stream_opts
     }
 
     /// Turn off optional OpenAI request fields rejected by strict non-OpenAI servers.
     fn strip_rejected(&mut self, err_lower: &str, configured_effort: Option<&str>) -> bool {
+        let unknown_field = [
+            "unknown field",
+            "unknown parameter",
+            "unrecognized",
+            "extra_forbidden",
+            "extra inputs are not permitted",
+            "additional properties",
+        ]
+        .iter()
+        .any(|p| err_lower.contains(p));
+        let unsupported = unknown_field
+            || err_lower.contains("not supported")
+            || err_lower.contains("unsupported");
+        // Remember named capability errors only. Generic fallback and rejected numeric
+        // values are useful to retry this request, but don't prove a field is unsupported.
+        if let Ok(mut rejected) = self.rejected.lock() {
+            if unsupported {
+                for (sent, field) in [
+                    (self.cache_key, "prompt_cache_key"),
+                    (self.max_tokens, "max_completion_tokens"),
+                    (self.stream_opts, "stream_options"),
+                    (self.effort && unknown_field, "reasoning_effort"),
+                ] {
+                    if sent && err_lower.contains(field) {
+                        rejected.insert(field);
+                    }
+                }
+            }
+            if self.effort
+                && configured_effort.is_some_and(|e| e.eq_ignore_ascii_case("xhigh"))
+                && err_lower.contains("xhigh")
+            {
+                rejected.insert("xhigh");
+            }
+        }
         let mut changed = false;
         if self.cache_key && err_lower.contains("prompt_cache_key") {
             self.cache_key = false;
@@ -641,19 +725,7 @@ impl OptionalParams {
             self.stream_opts = false;
             changed = true;
         }
-        if !changed
-            && (self.cache_key || self.max_tokens || self.effort)
-            && [
-                "unknown field",
-                "unknown parameter",
-                "unrecognized",
-                "extra_forbidden",
-                "extra inputs are not permitted",
-                "additional properties",
-            ]
-            .iter()
-            .any(|p| err_lower.contains(p))
-        {
+        if !changed && (self.cache_key || self.max_tokens || self.effort) && unknown_field {
             self.cache_key = false;
             self.max_tokens = false;
             self.effort = false;
@@ -709,6 +781,7 @@ fn send_round(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
 ) -> Result<ureq::http::Response<ureq::Body>, SendError> {
+    opts.apply_rejections();
     loop {
         let mut body = json!({
             "model": cfg.model,
@@ -976,6 +1049,8 @@ fn summarize_turns(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let mut opts = opts.clone();
+    opts.apply_rejections();
     let transcript = build_compact_transcript(slice, &memory.summary, max_transcript_chars);
     if transcript.trim().is_empty() {
         return Err("empty transcript".into());
@@ -2417,6 +2492,7 @@ mod tests {
         assert_eq!(round_effort("medium", false, false), "medium");
 
         let mut opts = OptionalParams {
+            rejected: Rejections::default(),
             cache_key: true,
             max_tokens: true,
             effort: true,

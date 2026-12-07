@@ -511,6 +511,7 @@ impl App {
                 owned: self.chat.owned.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
+                provider_options: self.chat.provider_options.clone(),
                 declared_notes,
             },
         );
@@ -562,6 +563,7 @@ impl App {
                 owned: self.chat.owned.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
+                provider_options: self.chat.provider_options.clone(),
                 declared_notes: Vec::new(),
             },
         );

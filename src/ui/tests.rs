@@ -2367,7 +2367,12 @@ fn qol_commit_picker_and_chat_persistence() {
         r#"{"error":{"message":"Unknown parameter: 'prompt_cache_key'"}}"#.to_string(),
     );
     let ok_reply = sse(&[json!({"content": "All set."})]);
-    let (url2, seen2) = fake_llm_rec(vec![reject_400, ok_reply]);
+    let (url2, seen2) = fake_llm_rec(vec![
+        reject_400,
+        ok_reply.clone(),
+        ok_reply.clone(),
+        ok_reply,
+    ]);
     after_clear.chat.cfg = Some(crate::config::AiConfig {
         base_url: url2,
         api_key: String::new(),
@@ -2400,6 +2405,26 @@ fn qol_commit_picker_and_chat_persistence() {
             && sys_sent.contains("tests use cargo test")
             && sys_sent.contains("target branch is development")
     );
+
+    after_clear.chat_send("Use the same model again.".into());
+    let start = std::time::Instant::now();
+    while after_clear.chat.busy && start.elapsed().as_secs() < 10 {
+        after_clear.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    after_clear.chat.cfg.as_mut().unwrap().model = "other-model".into();
+    after_clear.chat_send("Use the new model.".into());
+    let start = std::time::Instant::now();
+    while after_clear.chat.busy && start.elapsed().as_secs() < 10 {
+        after_clear.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let bodies = seen2.lock().unwrap();
+    assert_eq!(bodies.len(), 4);
+    let same: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+    let new: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+    assert!(same["prompt_cache_key"].is_null());
+    assert!(new["prompt_cache_key"].is_string());
 
     after_clear.chat_send("/forget all".into());
     assert!(after_clear.memory.is_empty());

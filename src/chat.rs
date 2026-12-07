@@ -228,6 +228,7 @@ pub struct Chat {
     /// `path:line` references from the latest answer, jumpable with 1-9
     pub refs: Vec<(String, u32)>,
     pub cfg: Option<AiConfig>,
+    pub provider_options: crate::llm::ProviderOptions,
     pub started: Instant,
     /// when the current run last showed any sign of life (text, a tool, an answer)
     pub last_ev: Instant,
@@ -261,6 +262,7 @@ impl Chat {
             scroll: 0,
             refs: vec![],
             cfg,
+            provider_options: Default::default(),
             started: Instant::now(),
             last_ev: Instant::now(),
             rect: Default::default(),
