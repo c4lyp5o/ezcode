@@ -99,6 +99,10 @@ fn main() -> std::io::Result<()> {
     let mut term = ratatui::init();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // a read-only tool's panic becomes its tool result, so keep the screen as it is
+        if std::thread::current().name() == Some(llm::TOOL_THREAD) {
+            return;
+        }
         let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
         prev_hook(info);
     }));

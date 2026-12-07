@@ -1372,9 +1372,9 @@ fn execute_calls(
             prepared.push((c["id"].clone(), name, args));
         }
         let base_msg_idx = msgs.len();
-        if prepared.len() == 1 {
-            let (id, name, args) = &prepared[0];
-            msgs.push(run_readonly_call(
+        let run = |k: usize| {
+            let (id, name, args) = &prepared[k];
+            run_readonly_call(
                 id,
                 name,
                 args.as_ref(),
@@ -1382,60 +1382,100 @@ fn execute_calls(
                 base,
                 cfg.read_secrets,
                 reads,
-                base_msg_idx,
-            ));
-        } else {
-            let workers = prepared.len().min(MAX_PARALLEL_TOOLS);
-            let cursor = AtomicUsize::new(0);
-            let mut outputs: Vec<Option<Value>> = (0..prepared.len()).map(|_| None).collect();
-            let pairs: Vec<(usize, Value)> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            if cancel.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let k = cursor.fetch_add(1, Ordering::Relaxed);
-                            if k >= prepared.len() {
-                                break;
-                            }
-                            let (id, name, args) = &prepared[k];
-                            let msg = run_readonly_call(
-                                id,
-                                name,
-                                args.as_ref(),
-                                root,
-                                base,
-                                cfg.read_secrets,
-                                reads,
-                                base_msg_idx + k,
-                            );
-                            local.push((k, msg));
-                        }
-                        local
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
-                    .collect()
-            });
-            if cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(Ev::Err("cancelled".into()));
+                base_msg_idx + k,
+            )
+        };
+        let ids: Vec<&Value> = prepared.iter().map(|(id, _, _)| id).collect();
+        let (results, failures) = run_readonly_batch(&ids, cancel, run);
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(Ev::Err("cancelled".into()));
+            return false;
+        }
+        for why in failures {
+            if !send_event(
+                tx,
+                cancel,
+                Ev::Info(format!("a tool failed inside ezcode: {why}")),
+            ) {
                 return false;
             }
-            for (k, msg) in pairs {
-                outputs[k] = Some(msg);
-            }
-            for msg in outputs.into_iter().flatten() {
-                msgs.push(msg);
-            }
         }
+        msgs.extend(results);
         idx = end;
     }
     true
+}
+
+/// Name of the threads that run read-only tools. The panic hook leaves the terminal alone
+/// for them, since their panics become tool results.
+pub const TOOL_THREAD: &str = "ezcode-tool";
+
+/// Run read-only calls on up to [`MAX_PARALLEL_TOOLS`] threads. Every call gets a result,
+/// in order, even one whose tool panicked, so no `tool_call_id` goes unanswered (servers
+/// reject such a history). Also returns why each failed call failed.
+fn run_readonly_batch(
+    ids: &[&Value],
+    cancel: &AtomicBool,
+    run: impl Fn(usize) -> Value + Sync,
+) -> (Vec<Value>, Vec<String>) {
+    let workers = ids.len().min(MAX_PARALLEL_TOOLS);
+    let cursor = AtomicUsize::new(0);
+    let pairs: Vec<(usize, Result<Value, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name(TOOL_THREAD.into())
+                    .spawn_scoped(scope, || {
+                        let mut local = Vec::new();
+                        while !cancel.load(Ordering::Relaxed) {
+                            let k = cursor.fetch_add(1, Ordering::Relaxed);
+                            if k >= ids.len() {
+                                break;
+                            }
+                            let out =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(k)))
+                                    .map_err(|e| panic_message(&*e));
+                            local.push((k, out));
+                        }
+                        local
+                    })
+                    .ok()
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let mut outputs: Vec<Option<Result<Value, String>>> = (0..ids.len()).map(|_| None).collect();
+    for (k, out) in pairs {
+        outputs[k] = Some(out);
+    }
+    let mut failures = Vec::new();
+    let results = outputs
+        .into_iter()
+        .enumerate()
+        .map(|(k, out)| {
+            let why = match out {
+                Some(Ok(msg)) => return msg,
+                Some(Err(why)) => why,
+                None => "the tool did not run".to_string(),
+            };
+            let content = format!(
+                "Tool failed inside ezcode ({why}). Try another tool or narrower arguments."
+            );
+            failures.push(why);
+            json!({"role": "tool", "tool_call_id": ids[k], "content": content})
+        })
+        .collect();
+    (results, failures)
+}
+
+fn panic_message(e: &(dyn std::any::Any + Send)) -> String {
+    e.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| e.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "panic".into())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2590,6 +2630,27 @@ mod tests {
             26,
             "nothing removed, so every call keeps its answer"
         );
+    }
+
+    #[test]
+    fn a_panicking_tool_still_answers_its_call() {
+        let ids = [json!("a"), json!("b"), json!("c")];
+        let refs: Vec<&Value> = ids.iter().collect();
+        let (results, failures) = run_readonly_batch(&refs, &AtomicBool::new(false), |k| {
+            assert_ne!(k, 1, "boom");
+            wrap_tool_msg(refs[k], "list_files", "ok")
+        });
+        let answered: Vec<Value> = results.iter().map(|m| m["tool_call_id"].clone()).collect();
+        assert_eq!(answered, ids.to_vec(), "every call answered, in order");
+        assert!(results[0]["content"].as_str().unwrap().contains("ok"));
+        assert!(results[2]["content"].as_str().unwrap().contains("ok"));
+        let failed = results[1]["content"].as_str().unwrap();
+        assert!(
+            failed.starts_with("Tool failed inside ezcode ("),
+            "{failed}"
+        );
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].contains("boom"), "{failures:?}");
     }
 
     #[test]
