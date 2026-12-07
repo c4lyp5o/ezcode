@@ -215,18 +215,18 @@ impl App {
             return;
         }
         let mut msgs = self.chat.msgs.clone();
+        let budget = steps.min(cfg.max_steps).max(1);
         let repo = self
             .root
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let sys = llm::system_prompt(&repo, &self.branch, cfg.max_steps, cfg.run_commands);
+        let sys = llm::system_prompt(&repo, &self.branch, budget, cfg.run_commands);
         if msgs.is_empty() {
             msgs.push(json!({"role": "system", "content": sys}));
         } else if msgs[0].get("role").and_then(|r| r.as_str()) == Some("system") {
             msgs[0]["content"] = json!(sys);
         }
-        let budget = steps.min(cfg.max_steps).max(1);
         let ask = format!(
             "{prompt}\n\n(Budget for this request: {budget} rounds of tool calls.){}",
             self.chat_context()

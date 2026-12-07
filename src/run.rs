@@ -190,6 +190,9 @@ fn keep_ends(s: &str) -> String {
 /// `TOKENIZERS_PARALLELISM` and `PWD` stay.
 fn secret_env(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
+    if indexed_env(&n, "GIT_CONFIG_KEY_") {
+        return false;
+    }
     let words: Vec<&str> = n.split('_').filter(|w| !w.is_empty()).collect();
     let ends = [
         "TOKEN",
@@ -211,10 +214,21 @@ fn secret_env(name: &str) -> bool {
                 .is_some_and(|w| matches!(*w, "PWD" | "PASS" | "AUTH")))
 }
 
+fn indexed_env(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Values carried in Git's environment-only config can contain credentials even
+/// though their variable names do not.
+fn sensitive_output_env(name: &str) -> bool {
+    indexed_env(name, "GIT_CONFIG_VALUE_") || name.eq_ignore_ascii_case("GIT_CONFIG_PARAMETERS")
+}
+
 /// Everything a command starts: its own process group on Unix, a job object on Windows.
 /// Killing it stops the command and whatever it left running.
 #[cfg(unix)]
-mod tree {
+pub(crate) mod tree {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
 
@@ -242,7 +256,7 @@ mod tree {
 }
 
 #[cfg(windows)]
-mod tree {
+pub(crate) mod tree {
     use std::os::windows::io::AsRawHandle;
     use std::process::{Child, Command};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -479,10 +493,14 @@ pub fn run(
             || (!read_secrets && secret_env(name));
         if hide {
             cmd.env_remove(&k);
-            // short values such as `1` would mask ordinary output
-            if let Some(v) = v.to_str().filter(|v| v.len() >= 8) {
-                masks.push(v.to_string());
-            }
+        }
+        // Indexed Git config must stay in the child's environment as a matching
+        // COUNT/KEY/VALUE set, so mask values instead of removing only one part.
+        // Short values such as `1` would mask ordinary output.
+        if (hide || (!read_secrets && sensitive_output_env(name)))
+            && let Some(v) = v.to_str().filter(|v| v.len() >= 8)
+        {
+            masks.push(v.to_string());
         }
     }
     let started = Instant::now();
@@ -828,9 +846,13 @@ mod tests {
             "DATABASE_URL",
             "NODE_ENV",
             "KEYCHAIN_PROFILE",
+            "GIT_CONFIG_KEY_0",
         ] {
             assert!(!secret_env(n), "{n}");
         }
+        assert!(sensitive_output_env("GIT_CONFIG_VALUE_0"));
+        assert!(sensitive_output_env("git_config_parameters"));
+        assert!(!sensitive_output_env("GIT_CONFIG_VALUE_"));
     }
 
     #[cfg(unix)]
@@ -846,6 +868,16 @@ mod tests {
         let out = run(&root, &words(&["env"]), TIMEOUT, &stop, "", false);
         assert!(!out.contains("EZCODE_TEST_DEPLOY_TOKEN"), "{out}");
         assert!(out.contains("EZCODE_TEST_PLAIN=plain-visible"), "{out}");
+        unsafe {
+            std::env::set_var("GIT_CONFIG_VALUE_987654", "config-secret-987654");
+            std::env::set_var(
+                "GIT_CONFIG_PARAMETERS",
+                "'http.extraHeader=Bearer parameter-secret-987654'",
+            );
+        }
+        let out = run(&root, &words(&["env"]), TIMEOUT, &stop, "", false);
+        assert!(!out.contains("config-secret-987654"), "{out}");
+        assert!(!out.contains("parameter-secret-987654"), "{out}");
         // a value read from somewhere else is still masked
         let out = run(
             &root,
@@ -864,6 +896,8 @@ mod tests {
         unsafe {
             std::env::remove_var("EZCODE_TEST_DEPLOY_TOKEN");
             std::env::remove_var("EZCODE_TEST_PLAIN");
+            std::env::remove_var("GIT_CONFIG_VALUE_987654");
+            std::env::remove_var("GIT_CONFIG_PARAMETERS");
         }
     }
 

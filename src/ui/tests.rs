@@ -1675,7 +1675,7 @@ fn light_tasks_use_the_fast_model() {
     let d = std::env::temp_dir().join(format!("ezcode-fm-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     sh(&d, &["init", "-q"]);
-    let model_for = |ask: &str| {
+    let request_for = |ask: &str| {
         let (url, seen) = fake_llm_rec(vec![sse(&[json!({"content": "ok"})])]);
         let mut app = App::new(d.clone());
         app.chat.cfg = Some(crate::config::AiConfig {
@@ -1696,11 +1696,18 @@ fn light_tasks_use_the_fast_model() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
-        body["model"].as_str().unwrap().to_string()
+        body
     };
-    assert_eq!(model_for("/summary"), "quick");
-    assert_eq!(model_for("/review"), "strong");
-    assert_eq!(model_for("why is this slow?"), "strong");
+    let summary = request_for("/summary");
+    assert_eq!(summary["model"], "quick");
+    assert!(
+        summary["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("at most 12 rounds")
+    );
+    assert_eq!(request_for("/review")["model"], "strong");
+    assert_eq!(request_for("why is this slow?")["model"], "strong");
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -2590,7 +2597,8 @@ fn ai_runs_a_command_only_after_y_or_an_allowlist_match() {
     assert!(
         summary.contains("exit code 0")
             && summary.contains("id=1")
-            && summary.contains("source-file-127.txt")
+            && summary.contains("source-file-127.txt"),
+        "{summary}"
     );
     assert!(!summary.contains("source-file-000.txt"));
     assert!(preview.contains("source-file-000.txt") && preview.contains("source-file-127.txt"));

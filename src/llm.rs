@@ -222,8 +222,10 @@ pub fn spawn(
                 return;
             }
             let text = msg["content"].as_str().filter(|t| !t.trim().is_empty());
-            if let Some(t) = text {
-                let _ = tx.send(Ev::Text(t.to_string()));
+            if let Some(t) = text
+                && !send_event(&tx, &cancel, Ev::Text(t.to_string()))
+            {
+                return;
             }
             // on the last round, tool calls are ignored: there is no budget left to run them
             let calls = if last {
@@ -250,12 +252,21 @@ pub fn spawn(
             }
             msgs.push(keep);
             if calls.is_empty() {
-                if last && text.is_none() {
-                    let _ = tx.send(Ev::Text(format!(
-                        "(the AI used all {max} tool rounds without an answer: ask a narrower question, or raise ai_max_steps)"
-                    )));
+                if last
+                    && text.is_none()
+                    && !send_event(
+                        &tx,
+                        &cancel,
+                        Ev::Text(format!(
+                            "(the AI used all {max} tool rounds without an answer: ask a narrower question, or raise ai_max_steps)"
+                        )),
+                    )
+                {
+                    return;
                 }
-                let _ = tx.send(Ev::Stats(rounds, started.elapsed(), used));
+                if !send_event(&tx, &cancel, Ev::Stats(rounds, started.elapsed(), used)) {
+                    return;
+                }
                 let _ = tx.send(Ev::Done(msgs));
                 return;
             }
@@ -266,13 +277,23 @@ pub fn spawn(
                     return;
                 }
                 let name = c["function"]["name"].as_str().unwrap_or("").to_string();
-                let Some(args) = tool_arguments(&c) else {
+                let args = tool_arguments(&c);
+                let label = args
+                    .as_ref()
+                    .map(|args| tools::label(&name, args))
+                    .unwrap_or_else(|| format!("invalid arguments for {name}"));
+                if !send_event(
+                    &tx,
+                    &cancel,
+                    Ev::Tool(format!("{label} · {}/{max}", step + 1)),
+                ) {
+                    return;
+                }
+                let Some(args) = args else {
                     msgs.push(json!({"role": "tool", "tool_call_id": c["id"], "content":
                         "Tool was not run. Send arguments as a valid JSON object."}));
                     continue;
                 };
-                let label = tools::label(&name, &args);
-                let _ = tx.send(Ev::Tool(format!("{label} · {}/{max}", step + 1)));
                 let out = if name == "run_command" {
                     run_command(&root, &args, &cfg, &tx, &cancel, &owned, &mut previews)
                 } else if name == "read_command_output" && cfg.run_commands {
@@ -286,6 +307,15 @@ pub fn spawn(
             }
         }
     });
+}
+
+fn send_event(tx: &Sender<Ev>, cancel: &AtomicBool, event: Ev) -> bool {
+    if tx.send(event).is_ok() {
+        true
+    } else {
+        cancel.store(true, Ordering::Relaxed);
+        false
+    }
 }
 
 fn tool_arguments(call: &Value) -> Option<Value> {
@@ -370,7 +400,7 @@ fn run_command(
     let starts = match crate::run::policy::check(root, &words, &mine, cfg.read_secrets) {
         Ok(name) => name,
         Err(why) => {
-            let _ = tx.send(Ev::Info(format!("refused: {shown} ({why})")));
+            let _ = send_event(tx, cancel, Ev::Info(format!("refused: {shown} ({why})")));
             return format!("$ {shown}\nnot run: {why}");
         }
     };
@@ -381,7 +411,7 @@ fn run_command(
             warnings: crate::run::warnings(&words),
             reply,
         };
-        if tx.send(Ev::Ask(ask)).is_err() {
+        if !send_event(tx, cancel, Ev::Ask(ask)) {
             return format!("$ {shown}\nnot run: ezcode closed the request");
         }
         let yes = loop {
@@ -392,7 +422,7 @@ fn run_command(
             }
         };
         if !yes {
-            let _ = tx.send(Ev::Info(format!("declined: {shown}")));
+            let _ = send_event(tx, cancel, Ev::Info(format!("declined: {shown}")));
             return format!(
                 "$ {shown}\nnot run: the user declined. Carry on without it, and do not ask to run it again unless the user asks."
             );
@@ -416,7 +446,7 @@ fn run_command(
     {
         o.insert(name);
     }
-    let _ = tx.send(Ev::Info(format!("{shown} → {status}")));
+    let _ = send_event(tx, cancel, Ev::Info(format!("{shown} → {status}")));
     previews.report(&shown, out)
 }
 
@@ -564,7 +594,9 @@ fn send_with_retry(
             (Err(e), Some(w)) => (e.to_string(), w),
             (Err(e), None) => return Err(format!("request failed: {e}")),
         };
-        let _ = tx.send(Ev::Tool(format!("retrying in {secs}s ({why})")));
+        if !send_event(tx, cancel, Ev::Tool(format!("retrying in {secs}s ({why})"))) {
+            return Err("ezcode closed the request".into());
+        }
         wait(secs, cancel)?;
     }
     Err("request failed".into())
@@ -759,7 +791,13 @@ fn read_reply(
         saw_event = true;
         add_usage(&v, used);
         finished |= v["choices"][0]["finish_reason"].is_string();
-        merge_delta(&v["choices"][0]["delta"], &mut content, &mut calls, tx)?;
+        merge_delta(
+            &v["choices"][0]["delta"],
+            &mut content,
+            &mut calls,
+            tx,
+            cancel,
+        )?;
     }
     if !saw_event && content.is_empty() && calls.is_empty() {
         return Ok(Value::Null);
@@ -781,10 +819,13 @@ fn merge_delta(
     content: &mut String,
     calls: &mut Vec<Value>,
     tx: &Sender<Ev>,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     if let Some(c) = d["content"].as_str().filter(|c| !c.is_empty()) {
         content.push_str(c);
-        let _ = tx.send(Ev::Delta(c.to_string()));
+        if !send_event(tx, cancel, Ev::Delta(c.to_string())) {
+            return Err("ezcode closed the request".into());
+        }
     }
     for tc in d["tool_calls"].as_array().into_iter().flatten() {
         let i = match tc.get("index") {
@@ -858,7 +899,7 @@ mod tests {
                 .header("content-type", "text/event-stream")
                 .body(body)
                 .unwrap();
-            let (tx, _) = std::sync::mpsc::channel();
+            let (tx, _keep_rx) = std::sync::mpsc::channel();
             let reply = read_reply(
                 &mut response,
                 &tx,
@@ -875,8 +916,33 @@ mod tests {
         let (tx, _) = std::sync::mpsc::channel();
         let mut calls = vec![];
         let delta = json!({"tool_calls": [{"index": u64::MAX}]});
-        assert!(merge_delta(&delta, &mut String::new(), &mut calls, &tx).is_err());
+        assert!(
+            merge_delta(
+                &delta,
+                &mut String::new(),
+                &mut calls,
+                &tx,
+                &AtomicBool::new(false),
+            )
+            .is_err()
+        );
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn closing_the_receiver_stops_stream_work() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(rx);
+        let cancel = AtomicBool::new(false);
+        let err = merge_delta(
+            &json!({"content": "hello"}),
+            &mut String::new(),
+            &mut vec![],
+            &tx,
+            &cancel,
+        );
+        assert_eq!(err.unwrap_err(), "ezcode closed the request");
+        assert!(cancel.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -902,7 +968,7 @@ mod tests {
             json!({"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "git_log", "arguments": "{}"}}]}),
             json!({"role": "assistant"}),
         ] {
-            merge_delta(&d, &mut content, &mut calls, &tx).unwrap();
+            merge_delta(&d, &mut content, &mut calls, &tx, &AtomicBool::new(false)).unwrap();
         }
         assert_eq!(content, "Let me look.");
         let pieces: Vec<String> = rx
