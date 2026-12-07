@@ -1941,6 +1941,13 @@ fn trim_latest_tool_batch(msgs: &mut [Value], budget: usize) -> Vec<usize> {
         let Some(text) = m["content"].as_str().filter(|s| s.len() > per_result) else {
             continue;
         };
+        if text.starts_with("<tool_result name=\"run_command\">")
+            || text.starts_with("<tool_result name=\"read_command_output\">")
+        {
+            m["content"] = json!(cut_middle(text, per_result));
+            changed.push(i);
+            continue;
+        }
         let suffix = if text.ends_with("</tool_result>") {
             "\n…[batch limit; request a smaller result]\n</tool_result>"
         } else {
@@ -1954,6 +1961,25 @@ fn trim_latest_tool_batch(msgs: &mut [Value], budget: usize) -> Vec<usize> {
         changed.push(i);
     }
     changed
+}
+
+/// Fit command output in `budget` bytes, keeping the command and status at the start and
+/// the end, where test runners and compilers print their verdict.
+fn cut_middle(text: &str, budget: usize) -> String {
+    const MARK: &str = "\n…[batch limit; middle of the output cut]…\n";
+    let (body, close) = text
+        .strip_suffix("\n</tool_result>")
+        .map_or((text, ""), |b| (b, "\n</tool_result>"));
+    let room = budget.saturating_sub(MARK.len() + close.len());
+    let mut head = room / 4;
+    while !body.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = body.len().saturating_sub(room - room / 4).max(head);
+    while !body.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{MARK}{}{close}", &body[..head], &body[tail..])
 }
 
 /// Cap the latest batch, then shorten older results once they reach 16 KB on their own.
@@ -2517,6 +2543,28 @@ mod tests {
             26,
             "nothing removed, so every call keeps its answer"
         );
+    }
+
+    #[test]
+    fn a_cut_command_result_keeps_its_status_and_verdict() {
+        let out = format!(
+            "$ cargo test\nexit 101 after 9s\n{}failures:\n    a::b\ntest result: FAILED. 1 failed",
+            "running 1 test … ok\n".repeat(1_500)
+        );
+        let mut msgs = vec![
+            json!({"role": "user", "content": "are the tests green?"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "a"}, {"id": "b"}]}),
+            wrap_tool_msg(&json!("a"), "run_command", &out),
+            wrap_tool_msg(&json!("b"), "read_file", &"y".repeat(30_000)),
+        ];
+        assert_eq!(trim_run(&mut msgs), vec![2, 3]);
+        let cmd = msgs[2]["content"].as_str().unwrap();
+        assert!(cmd.len() <= TRIM_TRIGGER / 2, "{}", cmd.len());
+        assert!(cmd.starts_with("<tool_result name=\"run_command\">\n$ cargo test\nexit 101"));
+        assert!(cmd.contains("middle of the output cut"));
+        assert!(cmd.ends_with("test result: FAILED. 1 failed\n</tool_result>"));
+        let read = msgs[3]["content"].as_str().unwrap();
+        assert!(read.ends_with("request a smaller result]\n</tool_result>"));
     }
 
     #[test]
