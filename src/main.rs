@@ -105,8 +105,16 @@ fn main() -> std::io::Result<()> {
     // Best-effort on Windows consoles that may not support bracketed paste or mouse capture
     let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     let res = run(&mut term, &mut app);
+    app.chat
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    app.run_ask = None;
+    let stopped = app.chat.active_commands.shutdown(Duration::from_secs(3));
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
+    if !stopped {
+        eprintln!("ezcode: timed out waiting for command cleanup");
+    }
     res
 }
 
@@ -122,6 +130,9 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut app::App) -> std::io::Resu
                 Event::Paste(s) => app.paste(&s),
                 _ => {}
             }
+        }
+        if app.quit {
+            break;
         }
         app.chat_poll();
         app.tick();

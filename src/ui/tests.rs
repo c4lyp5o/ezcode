@@ -2605,6 +2605,42 @@ fn jump_unreviewed_code_block_spacing_and_idle_drag_buffer() {
 }
 
 #[test]
+fn long_command_cannot_be_approved_until_the_last_page_is_visible() {
+    use ratatui::crossterm::event::KeyCode;
+    let repo =
+        TempDir(std::env::temp_dir().join(format!("ezcode-approve-scroll-{}", std::process::id())));
+    std::fs::create_dir_all(&*repo).unwrap();
+    sh(&repo, &["init", "-q"]);
+    let mut app = App::new(repo.to_path_buf());
+    let (reply, answer) = std::sync::mpsc::channel();
+    app.run_ask = Some(crate::llm::RunAsk {
+        cmd: format!("cargo test {} last-argument", "many-tests ".repeat(100)),
+        warnings: vec!["READ THIS LAST WARNING"],
+        reply,
+        scroll: 0,
+        max_scroll: 0,
+        page_rows: 0,
+        can_approve: false,
+    });
+    let mut terminal = Terminal::new(TestBackend::new(62, 12)).unwrap();
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(!screen(&terminal).contains("READ THIS LAST WARNING"));
+    app.key(KeyCode::Char('y').into());
+    assert!(answer.try_recv().is_err());
+    for _ in 0..100 {
+        if app.run_ask.as_ref().unwrap().can_approve {
+            break;
+        }
+        app.key(KeyCode::PageDown.into());
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+    }
+    assert!(screen(&terminal).contains("READ THIS LAST WARNING"));
+    assert!(app.run_ask.as_ref().unwrap().can_approve);
+    app.key(KeyCode::Char('y').into());
+    assert_eq!(answer.try_recv(), Ok(true));
+}
+
+#[test]
 fn ai_runs_a_command_only_after_y_or_an_allowlist_match() {
     use ratatui::crossterm::event::KeyCode;
     use serde_json::json;

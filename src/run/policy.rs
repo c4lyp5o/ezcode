@@ -575,34 +575,43 @@ fn docker_rules(
         };
         at = 3;
     }
+    let owns = |target: &str| owned.contains(&format!("{prog}:{target}"));
     let not_yours = |t: &str| {
         format!(
-            "container {t} was not started by the AI in this session: it may only stop or change containers it started"
+            "container {t} was not started by the AI in this session: use the full container ID ezcode recorded"
         )
     };
     match sub {
-        "ps" | "port" | "images" | "image-read" | "version" | "info" | "stats" | "history"
-        | "search" | "pull" | "build" | "tag" => Ok(None),
+        "ps" | "images" | "image-read" | "version" | "info" | "stats" | "history" | "search"
+        | "pull" | "build" | "tag" => Ok(None),
         // these show a container's settings, output or processes, which can hold secrets
         "inspect" | "logs" | "top" | "diff" => {
             let with_value = [
                 "-f", "--format", "--since", "--until", "-n", "--tail", "--type",
             ];
             let targets = positionals(w, at, &with_value);
-            match targets.into_iter().find(|t| !owned.contains(*t)) {
+            match targets.into_iter().find(|t| !owns(t)) {
                 Some(t) => Err(format!(
                     "{prog} {sub} on {t} could show its secrets, and the AI did not start it in this session: ask the user"
                 )),
                 None => Ok(None),
             }
         }
+        "port" => match first_positional(w, at, &[]) {
+            Some(t) if owns(&w[t]) => Ok(None),
+            Some(t) => Err(not_yours(&w[t])),
+            None => Err(format!("{prog} port needs a container ID")),
+        },
         "compose" => compose_rules(w, 2, root).map(|()| None),
         "run" | "create" => {
             let mut name = None;
             let mut detach = false;
+            let mut trackable = true;
             let mut i = at;
             let with_value = [
                 "--name",
+                "-a",
+                "--attach",
                 "-e",
                 "--env",
                 "-p",
@@ -657,7 +666,7 @@ fn docker_rules(
             ];
             while i < w.len() {
                 let a = w[i].as_str();
-                if !is_flag(a) {
+                if a == "--" || !is_flag(a) {
                     break; // the image; what follows runs inside the container
                 }
                 let (flag, inline) = match a.split_once('=') {
@@ -697,15 +706,17 @@ fn docker_rules(
                         ));
                     }
                     "--name" => name = Some(value()),
-                    "-d" | "--detach" => detach = true,
+                    "-d" | "--detach" => detach = inline.is_none_or(|v| matches!(v, "true" | "1")),
                     f if !f.starts_with("--")
                         && f.len() > 2
-                        && f[1..].chars().all(|c| c.is_ascii_alphabetic()) =>
+                        && f[1..].chars().all(|c| matches!(c, 'd' | 'i' | 't')) =>
                     {
                         // short flags together, such as -dit
                         detach |= f.contains('d');
                     }
-                    _ => {}
+                    "--rm" | "-i" | "--interactive" | "-t" | "--tty" | "--init" => {}
+                    _ if with_value.contains(&flag) => {}
+                    _ => trackable = false,
                 }
                 i += if inline.is_none() && with_value.contains(&flag) {
                     2
@@ -719,7 +730,12 @@ fn docker_rules(
                         .to_string(),
                 );
             }
-            Ok(name.filter(|n| !n.is_empty()))
+            // Only direct creates and unambiguous detached runs return the ID
+            // on stdout. Foreground output belongs to the container's program.
+            Ok(
+                (!w[0].contains(['/', '\\']) && (sub == "create" || trackable && detach))
+                    .then(|| prog.clone()),
+            )
         }
         "exec" | "attach" | "commit" => {
             if w[at..].iter().any(|a| a == "--privileged") {
@@ -738,7 +754,7 @@ fn docker_rules(
                 "--detach-keys",
             ];
             match first_positional(w, at, &with_value) {
-                Some(t) if owned.contains(&w[t]) => Ok(None),
+                Some(t) if owns(&w[t]) => Ok(None),
                 Some(t) => Err(not_yours(&w[t])),
                 None => Err(format!("{prog} {sub} needs a container name")),
             }
@@ -747,7 +763,7 @@ fn docker_rules(
             for a in positionals(w, at, &[]) {
                 if let Some((c, _)) = a.split_once(':')
                     && !looks_like_drive(a)
-                    && !owned.contains(c)
+                    && !owns(c)
                 {
                     return Err(not_yours(c));
                 }
@@ -766,7 +782,7 @@ fn docker_rules(
             if targets.is_empty() {
                 return Err(format!("{prog} {sub} needs a container name"));
             }
-            match targets.into_iter().find(|t| !owned.contains(*t)) {
+            match targets.into_iter().find(|t| !owns(t)) {
                 Some(t) => Err(not_yours(t)),
                 None => Ok(None),
             }
@@ -963,7 +979,7 @@ pub fn check(
             "{p} looks like it holds secrets, which the AI may not read (the user can allow it with ai_read_secrets = true)"
         ));
     }
-    Ok(verdict)
+    Ok(if outer.is_empty() { verdict } else { None })
 }
 
 /// Variables that make a program load or run other code, read its settings from
@@ -1337,7 +1353,6 @@ mod tests {
             "git diff HEAD~1 -- src",
             "git branch -a",
             "docker ps --format {{.Names}}",
-            "docker port db-stack-postgres-1",
             "docker image ls",
             "docker run --rm postgres:17 postgres --version",
             "curl --max-time 3 -sS http://localhost:5173/",
@@ -1513,6 +1528,11 @@ mod tests {
         );
         refused(&r, "docker compose -p own down", "another project");
         refused(&r, "docker inspect db-stack-postgres-1", "secrets");
+        refused(
+            &r,
+            "docker port db-stack-postgres-1",
+            "not started by the AI",
+        );
         refused(&r, "docker logs own-ezvault-1", "secrets");
         refused(
             &r,
@@ -1535,37 +1555,51 @@ mod tests {
         ok(&r, "docker build -t app .");
         ok(&r, "docker run --rm --network bridge alpine true");
 
-        // its own container: started with a name, then it may use and stop it
+        // its own container: start it with a name, then address it by the engine-issued ID
         assert_eq!(
             run(
                 &r,
                 "docker run --rm -d --name e2e-db -p 127.0.0.1::5432 postgres:17",
                 &[]
             ),
-            Ok(Some("e2e-db".into()))
+            Ok(Some("docker".into()))
         );
         assert_eq!(
             run(&r, "docker run --rm -d --name=e2e-db postgres", &[]),
-            Ok(Some("e2e-db".into()))
+            Ok(Some("docker".into()))
         );
+        let id = "ab".repeat(32);
+        let owned = format!("docker:{id}");
         for c in [
-            "docker exec e2e-db pg_isready -U postgres",
-            "docker exec -e PGPASSWORD=x e2e-db psql -U postgres -c 'select 1'",
-            "docker stop e2e-db",
-            "docker rm -f e2e-db",
-            "docker port e2e-db 5432",
-            "docker logs --tail 20 e2e-db",
-            "docker inspect -f {{.State.Running}} e2e-db",
+            "docker exec ID pg_isready -U postgres",
+            "docker exec -e PGPASSWORD=x ID psql -U postgres -c 'select 1'",
+            "docker stop ID",
+            "docker rm -f ID",
+            "docker port ID 5432",
+            "docker logs --tail 20 ID",
+            "docker inspect -f {{.State.Running}} ID",
         ] {
-            assert!(
-                run(&r, c, &["e2e-db"]).is_ok(),
-                "{c}: {:?}",
-                run(&r, c, &["e2e-db"])
-            );
+            let command = c.replace("ID", &id);
+            assert!(run(&r, &command, &[&owned]).is_ok(), "{command}");
         }
+        assert!(run(&r, "docker stop e2e-db", &[&owned]).is_err());
+        assert!(run(&r, &format!("podman stop {id}"), &[&owned]).is_err());
         assert!(
-            run(&r, "docker stop e2e-db db-stack-postgres-1", &["e2e-db"]).is_err(),
-            "every target must be its own"
+            run(
+                &r,
+                &format!("docker stop {id} db-stack-postgres-1"),
+                &[&owned]
+            )
+            .is_err()
+        );
+        assert_eq!(run(&r, "docker run --name e2e-db alpine", &[]), Ok(None));
+        assert_eq!(
+            run(&r, "docker run --detach=false --name e2e-db alpine", &[]),
+            Ok(None)
+        );
+        assert_eq!(
+            run(&r, "env docker run -d --name e2e-db alpine", &[]),
+            Ok(None)
         );
     }
 

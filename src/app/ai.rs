@@ -509,6 +509,7 @@ impl App {
                 cancel: self.chat.cancel.clone(),
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
+                active_commands: self.chat.active_commands.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
                 provider_options: self.chat.provider_options.clone(),
@@ -562,6 +563,7 @@ impl App {
                 cancel: self.chat.cancel.clone(),
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
+                active_commands: self.chat.active_commands.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
                 provider_options: self.chat.provider_options.clone(),
@@ -703,6 +705,28 @@ impl App {
     /// and `Ctrl-C` declines and cancels the whole AI run.
     pub(super) fn run_ask_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(ask) = &mut self.run_ask {
+            let page = ask.page_rows.saturating_sub(1).max(1);
+            let delta = match k.code {
+                KeyCode::Up | KeyCode::Char('k') => -1,
+                KeyCode::Down | KeyCode::Char('j') => 1,
+                KeyCode::PageUp => -(page as isize),
+                KeyCode::PageDown => page as isize,
+                _ => 0,
+            };
+            if delta != 0 {
+                let scroll = ask.scroll.saturating_add_signed(delta).min(ask.max_scroll);
+                if scroll != ask.scroll {
+                    ask.scroll = scroll;
+                    ask.can_approve = false;
+                }
+                return;
+            }
+            if k.code == KeyCode::Char('y') && !ctrl && !ask.can_approve {
+                self.msg = "scroll to the end before approving the command".into();
+                return;
+            }
+        }
         let yes = match k.code {
             KeyCode::Char('y') if !ctrl => true,
             KeyCode::Char('n') | KeyCode::Esc => false,

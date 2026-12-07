@@ -47,12 +47,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_content(f, app, content);
     }
     draw_footer(f, app, foot);
-    if app.commit_box.open {
+    if let Some(ask) = &mut app.run_ask {
+        app.popup_rect = draw_run_ask(f, ask, p);
+    } else if app.commit_box.open {
         app.popup_rect = draw_commit(f, app, p);
     } else if let Some((what, _)) = &app.trust.ask {
         app.popup_rect = draw_trust(f, what, p);
-    } else if let Some(ask) = &app.run_ask {
-        app.popup_rect = draw_run_ask(f, &ask.cmd, &ask.warnings, p);
     } else if !app.proposals.is_empty() {
         app.popup_rect = draw_proposal(f, app, p);
     } else if app.notes_list.open {
@@ -63,7 +63,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         // no popup this frame: reset so the rect can't point at one that closed
         app.popup_rect = Rect::default();
     }
-    if app.help {
+    if app.help && app.run_ask.is_none() {
         app.popup_rect = draw_help(f, &mut app.help_scroll, p);
     }
     if let Some(d) = app.drag {
@@ -1109,25 +1109,22 @@ fn draw_trust(f: &mut Frame, what: &str, p: &Palette) -> Rect {
     popup(f, " Run the repository's formatter? ".into(), lines, p)
 }
 
-/// Ask before running a command the AI wants. The whole command is always shown,
-/// wrapped to the popup, so what you approve is exactly what runs.
-fn draw_run_ask(f: &mut Frame, cmd: &str, warn: &[&str], p: &Palette) -> Rect {
-    let inner = popup_width(f.area()).saturating_sub(2) as usize;
-    let room = inner.saturating_sub(4).max(8);
-    let mut lines = vec![
-        Line::styled(
-            " The AI wants to run this in the repository root:",
-            Style::new().fg(p.ink),
-        ),
-        Line::raw(""),
-    ];
+/// Keep approval disabled until the command and warnings have been paged to the end.
+fn draw_run_ask(f: &mut Frame, ask: &mut crate::llm::RunAsk, p: &Palette) -> Rect {
+    let width = popup_width(f.area()).saturating_sub(2) as usize;
+    let room = width.saturating_sub(2).max(1);
+    let mut body: Vec<_> = crate::chat::wrap("Run in the repository root", room)
+        .into_iter()
+        .map(|s| Line::styled(s, Style::new().fg(p.ink)))
+        .collect();
+    body.push(Line::raw(""));
     let mut row = String::new();
     let mut used = 0;
-    for c in cmd.chars() {
+    for c in ask.cmd.chars() {
         let w = crate::editor::char_display_width(c);
-        if used + w > room {
-            lines.push(Line::styled(
-                format!("   {}", std::mem::take(&mut row)),
+        if used > 0 && used + w > room {
+            body.push(Line::styled(
+                std::mem::take(&mut row),
                 Style::new().fg(p.accent),
             ));
             used = 0;
@@ -1135,31 +1132,44 @@ fn draw_run_ask(f: &mut Frame, cmd: &str, warn: &[&str], p: &Palette) -> Rect {
         row.push(c);
         used += w;
     }
-    lines.push(Line::styled(format!("   {row}"), Style::new().fg(p.accent)));
-    if !warn.is_empty() {
-        lines.push(Line::raw(""));
-        for w in warn {
-            for l in crate::chat::wrap(&format!("! {w}"), room) {
-                lines.push(Line::styled(format!(" {l}"), Style::new().fg(p.bad)));
-            }
-        }
+    body.push(Line::styled(row, Style::new().fg(p.accent)));
+    for warning in &ask.warnings {
+        body.extend(
+            crate::chat::wrap(&format!("! {warning}"), room)
+                .into_iter()
+                .map(|s| Line::styled(s, Style::new().fg(p.bad))),
+        );
     }
-    lines.extend([
-        Line::raw(""),
-        Line::styled(
-            " It runs as you, with your files and network. Tests and builds run this repository's code.",
-            Style::new().fg(p.dim),
-        ),
-        Line::styled(
-            " To stop being asked about a command, add it to ai_commands in your ezcode config.",
-            Style::new().fg(p.dim),
-        ),
-        Line::raw(""),
-        Line::styled(
-            " y run · n don't run (the AI is told) · Ctrl-C stop the AI",
-            Style::new().fg(p.mute),
-        ),
-    ]);
+    body.extend(crate::chat::wrap(
+        "Runs as you, with access to your files and network. Tests and builds run repository code.",
+        room,
+    ).into_iter().map(|s| Line::styled(s, Style::new().fg(p.dim))));
+
+    let footer = if room >= 32 {
+        "↑/↓ scroll · n decline · y run"
+    } else {
+        "↑/↓ · n · y"
+    };
+    let pending = if room >= 32 {
+        "↓ more · n decline · Ctrl-C stop"
+    } else {
+        "↓ more · n"
+    };
+    let footer_rows = crate::chat::wrap(footer, room)
+        .len()
+        .max(crate::chat::wrap(pending, room).len());
+    let visible = usize::from(f.area().height.saturating_sub(4)).saturating_sub(footer_rows);
+    ask.page_rows = visible;
+    ask.max_scroll = body.len().saturating_sub(visible);
+    ask.scroll = ask.scroll.min(ask.max_scroll);
+    ask.can_approve = visible > 0 && width >= 8 && ask.scroll == ask.max_scroll;
+    let mut lines: Vec<_> = body.into_iter().skip(ask.scroll).take(visible).collect();
+    let footer = if ask.can_approve { footer } else { pending };
+    lines.extend(
+        crate::chat::wrap(footer, room)
+            .into_iter()
+            .map(|s| Line::styled(s, Style::new().fg(p.mute))),
+    );
     popup(f, " Run this command? ".into(), lines, p)
 }
 

@@ -360,7 +360,8 @@ saved memory, use both `/clear` and `/forget all`.
 The AI can ask to run one command, such as your tests, and read the result. Nothing runs
 until you say yes.
 
-When it asks, a box shows the whole command:
+When it asks, review the command in the approval box. If it spans several pages,
+scroll to the end before pressing `y`.
 
 - `y` runs it in the repository's top folder. The AI gets the exit code. For a long successful run, it sees the last few lines and can read the retained log during the same answer without running the command again. Failed runs include diagnostics immediately.
 - `n` or `Esc` skips it. The AI is told, and carries on without it.
@@ -399,11 +400,11 @@ change that. The AI is told why, and the chat shows a line such as
 | Paths outside the repository, such as `~/…`, `/etc/…` or `../..`, and anything in `.git` | The AI stays in your project. The system temp folder is allowed. |
 | Deleting files (`rm`, `del`) | Changes go through edits you review instead. |
 | `git` commands that change the repository or reach a remote (`commit`, `push`, `reset`, `checkout`, …) | Reading the history (`log`, `diff`, `show`, `status`) still works. |
-| Containers the AI did not start in this session: stopping, removing, `exec`, `logs` or `inspect` | Your other services stay untouched, and their settings can hold secrets. It may use and stop the containers it started. |
+| Containers the AI did not start in this session: stopping, removing, `exec`, `logs` or `inspect` | Your other services stay untouched, and their settings can hold secrets. It may use and stop the containers it started by their full container IDs. |
 | `docker` commands that change images, volumes, networks or the engine, and `docker run` with `--privileged`, a host network or another network | They reach beyond this project. A detached container must have a `--name`. |
 | `sudo`, `ssh`, killing processes, starting or stopping system services | They act on this machine or others. |
 | System or global installs (`apt`, `brew`, `npm -g`, `pip install`, `cargo install`) | Ask for those yourself. Installs inside the project, such as `npm install`, still work. |
-| Database clients such as `psql` | The AI connects only inside a container it started (`docker exec <name> psql …`). |
+| Database clients such as `psql` | The AI connects only inside a container it started (`docker exec <container-id> psql …`). |
 | Network requests to anything but `localhost`, and options such as `--proxy` or `--resolve` that send them elsewhere | Nothing leaves your machine through a command. |
 | Files that look like they hold secrets, such as `.env`, `id_rsa` or `server.key` | The AI's other tools hide them too. `ai_read_secrets = true` allows them. |
 | Shells given an inline command (`sh -c`, `bash -lc`, `cmd /c`, `powershell -Command`) and `env` on its own | They would get around these rules, or print secrets. |

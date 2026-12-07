@@ -199,7 +199,7 @@ deleting files; git commands that change the repository or reach a remote; admin
 processes and system services; system or global installs; database clients outside a container you started; \
 network requests to anything but localhost; shells given an inline command; options, environment variables and \
 wrappers that make a program run another one (such as rg --pre, GIT_PAGER, LD_PRELOAD, xargs); and docker \
-commands on containers you did not start in this session \
+commands on containers you did not start in this session (use the full container ID returned by the engine) \
 (start yours with --name and --rm, on the default network). If a command is refused, do not try to get around it: \
 tell the user what you need."
     } else {
@@ -235,6 +235,7 @@ pub struct Controls {
     pub wrap: Arc<AtomicBool>,
     /// containers the AI started this session; it may change only these
     pub owned: Arc<Mutex<HashSet<String>>>,
+    pub active_commands: Arc<crate::run::ActiveCommands>,
     /// current branch name for refreshing the system prompt after compaction
     pub branch: String,
     /// folder memory updated when turns are compacted
@@ -365,6 +366,7 @@ pub fn spawn(
         cancel,
         wrap,
         owned,
+        active_commands,
         branch,
         mut memory,
         declared_notes,
@@ -563,6 +565,7 @@ pub fn spawn(
                 &tx,
                 &cancel,
                 &owned,
+                &active_commands,
                 &mut previews,
                 &reads,
                 &mut msgs,
@@ -1248,6 +1251,7 @@ fn execute_calls(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
+    active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
     reads: &tools::ReadCache,
     msgs: &mut Vec<Value>,
@@ -1282,7 +1286,16 @@ fn execute_calls(
                 continue;
             };
             let out = if name == "run_command" {
-                run_command(root, &args, cfg, tx, cancel, owned, previews)
+                run_command(
+                    root,
+                    &args,
+                    cfg,
+                    tx,
+                    cancel,
+                    owned,
+                    active_commands,
+                    previews,
+                )
             } else {
                 previews.read(args["id"].as_u64())
             };
@@ -1434,6 +1447,10 @@ pub struct RunAsk {
     /// reasons to read it twice (`run::warnings`), worked out from the parsed words
     pub warnings: Vec<&'static str>,
     pub reply: Sender<bool>,
+    pub scroll: usize,
+    pub max_scroll: usize,
+    pub page_rows: usize,
+    pub can_approve: bool,
 }
 
 /// Only the current response can refer back to these already-masked previews.
@@ -1510,6 +1527,7 @@ impl CommandPreviews {
 
 /// Handle a `run_command` call: refuse shell syntax, ask the user unless their own
 /// allowlist matches, then run it. Returns the tool result for the model.
+#[allow(clippy::too_many_arguments)]
 fn run_command(
     root: &std::path::Path,
     args: &Value,
@@ -1517,6 +1535,7 @@ fn run_command(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
+    active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
 ) -> String {
     if !cfg.run_commands {
@@ -1542,6 +1561,10 @@ fn run_command(
             cmd: shown.clone(),
             warnings: crate::run::warnings(&words),
             reply,
+            scroll: 0,
+            max_scroll: 0,
+            page_rows: 0,
+            can_approve: false,
         };
         if !send_event(tx, cancel, Ev::Ask(ask)) {
             return format!("$ {shown}\nnot run: ezcode closed the request");
@@ -1563,6 +1586,9 @@ fn run_command(
     if cancel.load(Ordering::Relaxed) {
         return "not run: cancelled".into();
     }
+    let Some(_active) = active_commands.begin() else {
+        return "not run: ezcode is closing".into();
+    };
     let out = crate::run::run(
         root,
         &words,
@@ -1572,14 +1598,18 @@ fn run_command(
         cfg.read_secrets,
     );
     let status = &out.status;
-    if let Some(name) = starts
-        && out.success
-        && let Ok(mut o) = owned.lock()
-    {
-        o.insert(name);
-    }
+    let owned_id = starts.and_then(|engine| {
+        let id = out.container_id.clone()?;
+        owned.lock().ok()?.insert(format!("{engine}:{id}"));
+        let _ = send_event(tx, cancel, Ev::Info(format!("owned container ID: {id}")));
+        Some(id)
+    });
     let _ = send_event(tx, cancel, Ev::Info(format!("{shown} → {status}")));
-    previews.report(&shown, out)
+    let report = previews.report(&shown, out);
+    match owned_id {
+        Some(id) => format!("{report}\nUse this full container ID for follow-up commands: {id}"),
+        None => report,
+    }
 }
 
 /// Tokens an AI run used, added up over its rounds. Servers name the cache and reasoning
@@ -2176,6 +2206,7 @@ mod tests {
             }
             .into(),
             output: output.clone(),
+            container_id: None,
         };
         assert!(previews.report("test", result(false)).contains(&output));
         assert!(previews.logs.is_empty());
@@ -2196,6 +2227,7 @@ mod tests {
             success,
             status: "result".into(),
             output: "$ npm test\nexit code 0".into(),
+            container_id: None,
         };
         previews.remember_verified(reply, &mut memory);
         assert!(memory.is_empty());

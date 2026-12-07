@@ -221,8 +221,9 @@ pub struct Chat {
     pub cancel: Arc<AtomicBool>,
     /// set by the user to make the AI answer now with what it has
     pub wrap: Arc<AtomicBool>,
-    /// containers the AI started this session (by name): the only ones it may stop or change
+    /// containers the AI started this session (by engine and full ID): the only ones it may stop or change
     pub owned: Arc<Mutex<HashSet<String>>>,
+    pub active_commands: Arc<crate::run::ActiveCommands>,
     /// lines scrolled up from the bottom
     pub scroll: usize,
     /// `path:line` references from the latest answer, jumpable with 1-9
@@ -259,6 +260,7 @@ impl Chat {
             cancel: Arc::new(AtomicBool::new(false)),
             wrap: Arc::new(AtomicBool::new(false)),
             owned: Default::default(),
+            active_commands: Default::default(),
             scroll: 0,
             refs: vec![],
             cfg,

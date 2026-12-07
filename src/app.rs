@@ -723,6 +723,11 @@ impl App {
             self.confirm = None;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // a command the AI asked to run waits for y / n before anything else
+        if self.run_ask.is_some() {
+            self.run_ask_key(k);
+            return;
+        }
         if self.help {
             // j / k scroll a help window taller than the screen; any other key closes it
             match k.code {
@@ -738,11 +743,6 @@ impl App {
         }
         if self.trust.ask.is_some() {
             self.trust_key(k);
-            return;
-        }
-        // a command the AI asked to run waits for y / n before anything else
-        if self.run_ask.is_some() {
-            self.run_ask_key(k);
             return;
         }
         // the y / n edit popup sits on top, so it gets keys before the chat input
