@@ -164,6 +164,7 @@ pub struct App {
     pub hl: Highlighter,
     pub chat: Chat,
     pub memory: Memory,
+    shown_memory_notes: Option<Vec<String>>,
     last_check: Instant,
     /// target armed by `confirm_twice`, waiting for the same key again
     confirm: Option<(String, String)>,
@@ -219,8 +220,13 @@ impl App {
         let theme = cfg.theme;
         let viewed = git::load_viewed(&root);
         let saved_notes = notes::load(&root);
-        let saved_chat = Chat::load(&root, ai_cfg);
-        let saved_memory = memory::load(&root);
+        let mut saved_chat = Chat::load(&root, ai_cfg);
+        let saved_memory = memory::load(&root).unwrap_or_else(|error| {
+            saved_chat.items.push(chat::Item::Error(format!(
+                "could not load folder memory: {error}"
+            )));
+            Memory::default()
+        });
         let mut a = App {
             branch: git::branch_name(&root),
             cfg,
@@ -259,6 +265,7 @@ impl App {
             hl: Highlighter::new(),
             chat: saved_chat,
             memory: saved_memory,
+            shown_memory_notes: None,
             last_check: Instant::now(),
             confirm: None,
             compare: None,

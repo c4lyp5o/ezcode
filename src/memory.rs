@@ -1,6 +1,7 @@
-use crate::config;
-use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+mod store;
+pub use store::{load, save, update};
 
 const MAX_NOTES: usize = 40;
 const MAX_NOTE_CHARS: usize = 240;
@@ -13,6 +14,7 @@ const MAX_AI_NOTES_PER_TURN: usize = 5;
 pub struct Memory {
     pub notes: Vec<String>,
     pub summary: String,
+    revision: u64,
 }
 
 impl Memory {
@@ -181,21 +183,7 @@ impl Memory {
     }
 }
 
-pub fn load(root: &Path) -> Memory {
-    let Some(dir) = config::memory_dir() else {
-        return Memory::default();
-    };
-    load_in(&dir, root)
-}
-
-pub fn save(root: &Path, mem: &Memory) {
-    let Some(dir) = config::memory_dir() else {
-        return;
-    };
-    let _ = save_in(&dir, root, mem);
-}
-
-pub fn file_for_in(dir: &Path, root: &Path) -> PathBuf {
+fn file_for_in(dir: &Path, root: &Path) -> PathBuf {
     let key_path = crate::git::common_git_dir(root)
         .unwrap_or_else(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
     let folder_for_slug = if key_path.file_name().is_some_and(|n| n == ".git") {
@@ -223,50 +211,8 @@ pub fn file_for_in(dir: &Path, root: &Path) -> PathBuf {
         .take(24)
         .collect();
     let slug = if slug.is_empty() { "repo" } else { &slug };
-    let hash = config::fnv64(key_path.to_string_lossy().as_bytes());
+    let hash = crate::config::fnv64(key_path.to_string_lossy().as_bytes());
     dir.join(format!("{slug}-{hash:016x}.json"))
-}
-
-pub fn load_in(dir: &Path, root: &Path) -> Memory {
-    let path = file_for_in(dir, root);
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Memory::default();
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
-        return Memory::default();
-    };
-    let mut mem = Memory::default();
-    if let Some(arr) = v.get("notes").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                mem.remember(s);
-            }
-        }
-    }
-    if let Some(summary) = v.get("summary").and_then(Value::as_str) {
-        let trimmed = summary.trim();
-        if !trimmed.is_empty() {
-            mem.summary = truncate_chars(trimmed, MAX_SUMMARY_CHARS);
-        }
-    }
-    mem
-}
-
-pub fn save_in(dir: &Path, root: &Path, mem: &Memory) -> std::io::Result<()> {
-    let path = file_for_in(dir, root);
-    if mem.is_empty() {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-        }
-        return Ok(());
-    }
-    std::fs::create_dir_all(dir)?;
-    let doc = json!({
-        "folder": root.display().to_string(),
-        "notes": mem.notes,
-        "summary": mem.summary,
-    });
-    std::fs::write(path, serde_json::to_string_pretty(&doc).unwrap_or_default())
 }
 
 /// Extract `@@@ MEMORY <fact>` lines outside fenced code blocks in an AI answer.
@@ -393,12 +339,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notes_dedupe_bound_forget_and_roundtrip_on_disk() {
-        let dir = std::env::temp_dir().join(format!("ezcode-mem-unit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let repo = dir.join("acme-app");
-        std::fs::create_dir_all(&repo).unwrap();
-
+    fn notes_dedupe_and_forget() {
         let mut mem = Memory::default();
         assert_eq!(
             mem.remember("  - cargo   test  --workspace "),
@@ -414,27 +355,18 @@ mod tests {
             "Auth uses session cookies.\n@@@ MEMORY session cookies\n```rust\nfn x() {}\n```",
         );
 
-        save_in(&dir, &repo, &mem).unwrap();
-        let loaded = load_in(&dir, &repo);
-        assert_eq!(loaded, mem);
-        assert!(loaded.display().contains("1. cargo test --workspace"));
+        assert!(mem.display().contains("1. cargo test --workspace"));
         assert!(
-            loaded
-                .display()
+            mem.display()
                 .contains("Explain auth -> Auth uses session cookies.")
         );
-
-        let mut loaded = loaded;
+        let mut loaded = mem;
         assert_eq!(loaded.forget("1"), 1);
         assert_eq!(loaded.notes, vec!["target branch is development"]);
         assert_eq!(loaded.forget("development"), 1);
         assert!(loaded.notes.is_empty());
         assert_eq!(loaded.forget("all"), 1);
         assert!(loaded.is_empty());
-        save_in(&dir, &repo, &loaded).unwrap();
-        assert!(!file_for_in(&dir, &repo).exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

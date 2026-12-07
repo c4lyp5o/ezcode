@@ -394,19 +394,33 @@ impl App {
     }
 
     pub(super) fn add_ai_memories(&mut self, text: &str) -> usize {
-        let mut added = 0;
-        for fact in memory::parse_ai(text) {
-            if let Some(saved) = self.memory.remember(&fact) {
+        let facts = memory::parse_ai(text);
+        if facts.is_empty() {
+            return 0;
+        }
+        match memory::update(&self.root, false, |mem| {
+            facts
+                .iter()
+                .filter_map(|fact| mem.remember(fact))
+                .collect::<Vec<_>>()
+        }) {
+            Ok((latest, notes)) => {
+                self.memory = latest;
+                let added = notes.len();
+                for note in notes {
+                    self.chat
+                        .items
+                        .push(Item::Info(format!("remembered: {note}")));
+                }
+                added
+            }
+            Err(e) => {
                 self.chat
                     .items
-                    .push(Item::Info(format!("remembered: {saved}")));
-                added += 1;
+                    .push(Item::Error(format!("could not save folder memory: {e}")));
+                0
             }
         }
-        if added > 0 {
-            memory::save(&self.root, &self.memory);
-        }
-        added
     }
 
     pub(super) fn proposal_key(&mut self, k: KeyEvent) {

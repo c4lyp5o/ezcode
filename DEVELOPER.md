@@ -76,7 +76,8 @@ change a prompt or a tool, and compare.
 | `src/fmt.rs` | Picks a formatter and runs it on the buffer |
 | `src/config.rs` | Reads the global and repository config files and environment variables |
 | `src/chat.rs` | Chat state, `.git/ezcode-chat.json` persistence, `path:line` links, word wrap |
-| `src/memory.rs` | Per-folder AI memory in the user config folder: saved notes, `@@@ MEMORY` lines and compacted turn summaries |
+| `src/memory.rs` | Repository AI memory, note parsing and compacted turn summaries |
+| `src/memory/store.rs` | Shared memory lock, atomic memory writes |
 | `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |
 | `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` parser, apply-once that keeps CRLF |
 | `src/run.rs` | Commands the AI asks to run: shell-free parsing, the `ai_commands` allowlist, running with a time limit |

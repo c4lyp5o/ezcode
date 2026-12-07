@@ -311,6 +311,10 @@ impl App {
         self.chat.open = true;
         let text = text.trim().to_string();
         if text.eq_ignore_ascii_case("/memory") {
+            if !self.refresh_memory() {
+                return;
+            }
+            self.shown_memory_notes = Some(self.memory.notes.clone());
             self.chat.items.push(Item::Info(self.memory.display()));
             self.chat.scroll = 0;
             return;
@@ -331,16 +335,20 @@ impl App {
                 self.msg = "usage: /remember <project fact or preference>".into();
                 return;
             }
-            match self.memory.remember(note) {
-                Some(saved) => {
-                    memory::save(&self.root, &self.memory);
+            match memory::update(&self.root, false, |mem| mem.remember(note)) {
+                Ok((latest, Some(saved))) => {
+                    self.memory = latest;
                     self.chat
                         .items
                         .push(Item::Info(format!("remembered: {saved}")));
                     self.chat.scroll = 0;
                     self.msg = "saved to folder memory".into();
                 }
-                None => self.msg = "already in folder memory".into(),
+                Ok((latest, None)) => {
+                    self.memory = latest;
+                    self.msg = "already in folder memory".into();
+                }
+                Err(e) => self.msg = format!("could not save folder memory: {e}"),
             }
             return;
         }
@@ -353,16 +361,39 @@ impl App {
                 self.msg = "usage: /forget <number | text | all> (see /memory)".into();
                 return;
             }
-            let removed = self.memory.forget(query);
-            if removed > 0 {
-                memory::save(&self.root, &self.memory);
-                self.chat.items.push(Item::Info(format!(
-                    "removed {removed} memory item(s) for this folder"
-                )));
-                self.chat.scroll = 0;
-                self.msg = format!("removed {removed} memory item(s)");
-            } else {
-                self.msg = "no matching folder memory found".into();
+            let numbered = query.parse::<usize>().ok();
+            let shown = self
+                .shown_memory_notes
+                .as_ref()
+                .unwrap_or(&self.memory.notes);
+            let target = numbered
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| shown.get(i));
+            let forget_all = query.eq_ignore_ascii_case("all");
+            match memory::update(&self.root, forget_all, |mem| {
+                if let Some(note) = target {
+                    let before = mem.notes.len();
+                    mem.notes.retain(|saved| saved != note);
+                    before - mem.notes.len()
+                } else if numbered.is_some() {
+                    0
+                } else {
+                    mem.forget(query)
+                }
+            }) {
+                Ok((latest, removed)) => {
+                    self.memory = latest;
+                    if removed > 0 {
+                        self.chat.items.push(Item::Info(format!(
+                            "removed {removed} memory item(s) for this folder"
+                        )));
+                        self.chat.scroll = 0;
+                        self.msg = format!("removed {removed} memory item(s)");
+                    } else {
+                        self.msg = "no matching folder memory found".into();
+                    }
+                }
+                Err(e) => self.msg = format!("could not remove folder memory: {e}"),
             }
             return;
         }
@@ -412,6 +443,9 @@ impl App {
         };
         if self.chat.busy {
             self.msg = "AI is working — Ctrl-C cancels".into();
+            return;
+        }
+        if !self.refresh_memory() {
             return;
         }
         let mut msgs = self.chat.msgs.clone();
@@ -476,6 +510,9 @@ impl App {
             self.msg = "nothing to compact yet".into();
             return;
         }
+        if !self.refresh_memory() {
+            return;
+        }
         let Some(cfg) = self.chat.cfg.clone() else {
             let first_user = self
                 .chat
@@ -483,8 +520,11 @@ impl App {
                 .iter()
                 .position(|m| m["role"] == "user")
                 .unwrap_or(0);
-            llm::record_turns_locally(&self.chat.msgs[first_user..], &mut self.memory);
-            memory::save(&self.root, &self.memory);
+            let mut next = self.memory.clone();
+            llm::record_turns_locally(&self.chat.msgs[first_user..], &mut next);
+            if !self.save_memory(&next) {
+                return;
+            }
             self.chat.msgs.clear();
             chat::save(&self.root, &self.chat);
             self.chat.items.push(Item::Info(format!(
@@ -555,8 +595,7 @@ impl App {
                     .push(Item::Info(llm::stats(rounds, elapsed, usage))),
                 Ev::Info(s) => self.chat.items.push(Item::Info(s)),
                 Ev::Memory(mem) => {
-                    self.memory = mem;
-                    memory::save(&self.root, &self.memory);
+                    self.save_memory(&mem);
                 }
                 Ev::Ask(ask) => {
                     self.chat.live = false;
@@ -572,6 +611,35 @@ impl App {
                     self.finish_fix(true);
                 }
                 Ev::Err(e) => self.end_run_with_error(e),
+            }
+        }
+    }
+
+    fn refresh_memory(&mut self) -> bool {
+        match memory::load(&self.root) {
+            Ok(latest) => {
+                self.memory = latest;
+                true
+            }
+            Err(e) => {
+                self.msg = format!("could not load folder memory: {e}");
+                self.chat.items.push(Item::Error(self.msg.clone()));
+                false
+            }
+        }
+    }
+
+    fn save_memory(&mut self, next: &Memory) -> bool {
+        match memory::save(&self.root, next) {
+            Ok(saved) => {
+                self.memory = saved;
+                true
+            }
+            Err(e) => {
+                self.chat
+                    .items
+                    .push(Item::Error(format!("could not save folder memory: {e}")));
+                false
             }
         }
     }
