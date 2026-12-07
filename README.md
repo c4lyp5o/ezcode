@@ -348,8 +348,10 @@ amber past half, the most ezcode aims to use, and red when full. Set the window 
 
 ezcode keeps folder memory in your config directory and shares it across worktrees of the
 same repository. Start a line in your message with `Project fact:` or `Preference:` to save
-it automatically when the AI finishes. The AI can also save a standard test or build
-command after ezcode sees it succeed.
+it automatically when the AI finishes. The AI can also save a test, build, lint or
+type-check command, such as `cargo clippy` or `npm run test`, after ezcode sees it succeed.
+A command that matches your `ai_commands` counts too. Commands that rewrite files, such as
+`eslint --fix`, are never saved.
 
 1. Type `/memory` to see saved notes and earlier conversation.
 2. Type `/remember bun test runs the suite` to save a note right away.

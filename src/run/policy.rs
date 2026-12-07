@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 /// The program's name, lowercased, without folders or a Windows extension.
-fn base(w: &str) -> String {
+pub(crate) fn base(w: &str) -> String {
     let name = w.rsplit(['/', '\\']).next().unwrap_or(w).to_lowercase();
     for ext in [".exe", ".cmd", ".bat", ".ps1"] {
         if let Some(n) = name.strip_suffix(ext) {

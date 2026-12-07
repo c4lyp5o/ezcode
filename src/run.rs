@@ -187,6 +187,84 @@ pub fn allowed(words: &[String], allowlist: &[String]) -> bool {
     })
 }
 
+/// Test, build, lint and type-check commands: the program, after wrappers such as `npx`,
+/// `uv run` or `timeout`, and its first words. Any options may follow.
+const CHECKS: &[&[&str]] = &[
+    &["cargo", "test"],
+    &["cargo", "build"],
+    &["cargo", "check"],
+    &["cargo", "clippy"],
+    &["cargo", "fmt", "--check"],
+    &["cargo", "nextest", "run"],
+    &["go", "test"],
+    &["go", "build"],
+    &["go", "vet"],
+    &["pytest"],
+    &["python", "-m", "pytest"],
+    &["python3", "-m", "pytest"],
+    &["py", "-m", "pytest"],
+    &["ruff", "check"],
+    &["ruff", "format", "--check"],
+    &["mypy"],
+    &["pyright"],
+    &["tsc", "--noEmit"],
+    &["eslint"],
+    &["biome", "check"],
+    &["biome", "lint"],
+    &["biome", "ci"],
+    &["prettier", "--check"],
+    &["deno", "test"],
+    &["deno", "check"],
+    &["deno", "lint"],
+    &["dotnet", "test"],
+    &["dotnet", "build"],
+    &["mvn", "test"],
+    &["mvn", "verify"],
+    &["mvnw", "test"],
+    &["mvnw", "verify"],
+    &["gradle", "test"],
+    &["gradle", "build"],
+    &["gradle", "check"],
+    &["gradlew", "test"],
+    &["gradlew", "build"],
+    &["gradlew", "check"],
+];
+
+/// Package-manager scripts that count as checks: `npm test`, `pnpm run lint`.
+const CHECK_SCRIPTS: &[&str] = &["test", "build", "lint", "check", "typecheck", "type-check"];
+
+/// True for a standard test, build, lint or type-check command (see [`CHECKS`]), which
+/// may be kept as a "Verified command" note when it passes. Options that rewrite files,
+/// such as `--fix` or `--write`, make it a change rather than a check.
+pub fn is_check(words: &[String]) -> bool {
+    let Ok(w) = policy::unwrap(words) else {
+        return false;
+    };
+    let Some(prog) = w.first().map(|p| policy::base(p)) else {
+        return false;
+    };
+    if w.iter().any(|a| {
+        ["--fix", "--write", "--apply"]
+            .iter()
+            .any(|f| a.starts_with(f))
+    }) {
+        return false;
+    }
+    let sub = |i: usize| w.get(i).map_or("", String::as_str);
+    match prog.as_str() {
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let script = if sub(1) == "run" { sub(2) } else { sub(1) };
+            CHECK_SCRIPTS.contains(&script)
+        }
+        "make" => CHECK_SCRIPTS.contains(&sub(1)),
+        _ => CHECKS.iter().any(|check| {
+            check[0] == prog
+                && w.len() >= check.len()
+                && check[1..].iter().zip(&w[1..]).all(|(a, b)| a == b)
+        }),
+    }
+}
+
 /// Find the program. A bare name is looked up on `PATH` (on Windows also as `.exe`,
 /// `.cmd` and `.bat`, which npm-style tools use). A name with a slash is a path inside
 /// the repository.
@@ -684,6 +762,51 @@ fn stdout_container_id(stdout: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_checks_are_recognised_and_fixes_are_not() {
+        let w = |s: &str| parse(s).unwrap();
+        for yes in [
+            "cargo test",
+            "cargo test -p acme --lib",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo fmt --check",
+            "go test ./...",
+            "npm test",
+            "npm run build",
+            "pnpm lint",
+            "bun run typecheck",
+            "yarn test --watch=false",
+            "uv run pytest -q",
+            "python -m pytest tests",
+            "npx tsc --noEmit",
+            "timeout 600 cargo test",
+            "make test",
+            "dotnet test",
+            "./gradlew test",
+            "gradlew.bat build",
+            "mvn verify",
+        ] {
+            assert!(is_check(&w(yes)), "{yes}");
+        }
+        for no in [
+            "cargo fmt",
+            "cargo run",
+            "cargo clippy --fix",
+            "ruff check --fix .",
+            "eslint --fix src",
+            "biome check --write",
+            "npm install",
+            "npm run deploy",
+            "make install",
+            "docker compose up",
+            "python script.py",
+            "git status",
+            "npx",
+        ] {
+            assert!(!is_check(&w(no)), "{no}");
+        }
+    }
 
     #[test]
     fn shutdown_rejects_new_commands_and_waits_for_the_active_command() {
