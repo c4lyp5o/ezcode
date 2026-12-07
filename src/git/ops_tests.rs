@@ -243,6 +243,23 @@ fn renamed_file_stages_unstages_and_discards_whole() {
 }
 
 #[test]
+fn renamed_file_discard_reports_a_failed_removal() {
+    let r = Repo::new("ren-fail");
+    r.commit(&[("old.txt", "old\n")]);
+    r.run(&["mv", "old.txt", "new.txt"]);
+    std::fs::remove_file(r.0.join("new.txt")).unwrap();
+    std::fs::create_dir(r.0.join("new.txt")).unwrap();
+    std::fs::write(r.0.join("new.txt/child"), "keep").unwrap();
+
+    let err = discard_worktree_file(&r.0, "new.txt", Some("old.txt"), Status::Renamed)
+        .expect_err("removal must not be reported as success");
+    assert!(!err.is_empty());
+    assert!(r.0.join("new.txt/child").is_file());
+    assert_eq!(r.index("old.txt"), None);
+    assert_eq!(r.worktree("old.txt"), None);
+}
+
+#[test]
 fn whole_file_actions_on_unborn_head() {
     let r = Repo::new("unborn");
     r.write("first.txt", "hello\n");

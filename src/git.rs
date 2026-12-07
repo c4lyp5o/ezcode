@@ -815,7 +815,7 @@ pub fn discard_worktree_file(
     if !has_rev(root, "HEAD") || status == Status::Added {
         git_run(root, &["rm", "-q", "-f", "--", path])
     } else if status == Status::Renamed {
-        let _ = git_run(root, &["rm", "-q", "-f", "--", path]);
+        git_run(root, &["rm", "-q", "-f", "--", path])?;
         if let Some(old) = old_path {
             git_run(root, &["checkout", "-q", "HEAD", "--", old])
         } else {
