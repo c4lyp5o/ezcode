@@ -867,6 +867,10 @@ fn recover_from_overflow(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
 ) -> bool {
+    // Shrink the current batch first when it may have caused the overflow.
+    if attempt == 0 && !trim_latest_tool_batch(msgs, TRIM_TARGET).is_empty() {
+        return true;
+    }
     let before_bytes = msgs_bytes(msgs);
     let before_cap = *max_tokens_cap;
     let users = user_turn_indices(msgs);
@@ -1750,9 +1754,59 @@ const TRIM_TRIGGER: usize = 16_000;
 const TRIM_TARGET: usize = 8_000;
 const TOOL_STUB_MAX_CHARS: usize = 200;
 
-/// Leave small batches append-only for prefix caching. Once tool output reaches 16 KiB,
-/// replace older results with short stubs down to 8 KiB, returning the stubbed indices.
+/// Share a byte budget among the latest tool results, leaving small results whole.
+fn trim_latest_tool_batch(msgs: &mut [Value], budget: usize) -> Vec<usize> {
+    let Some(batch) = msgs.iter().rposition(|m| m["role"] == "assistant") else {
+        return Vec::new();
+    };
+    let mut sizes: Vec<_> = msgs[batch + 1..]
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str().map(str::len))
+        .collect();
+    if sizes.iter().sum::<usize>() <= budget {
+        return Vec::new();
+    }
+    sizes.sort_unstable();
+    let mut remaining = budget;
+    let mut per_result = budget;
+    for (i, size) in sizes.iter().enumerate() {
+        per_result = remaining / (sizes.len() - i);
+        if *size > per_result {
+            break;
+        }
+        remaining -= size;
+    }
+
+    let mut changed = Vec::new();
+    for (i, m) in msgs
+        .iter_mut()
+        .enumerate()
+        .skip(batch + 1)
+        .filter(|(_, m)| m["role"] == "tool")
+    {
+        let Some(text) = m["content"].as_str().filter(|s| s.len() > per_result) else {
+            continue;
+        };
+        let suffix = if text.ends_with("</tool_result>") {
+            "\n…[batch limit; request a smaller result]\n</tool_result>"
+        } else {
+            "\n…[batch limit; request a smaller result]"
+        };
+        let mut end = per_result.saturating_sub(suffix.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        m["content"] = json!(format!("{}{suffix}", &text[..end]));
+        changed.push(i);
+    }
+    changed
+}
+
+/// Cap the latest batch, then shorten older results when the turn reaches 16 KB.
+/// Return the changed indices so a read whose result was cut can be requested again.
 fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
+    let mut stubbed = trim_latest_tool_batch(msgs, TRIM_TRIGGER);
     let start = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
     let recent = msgs[start..]
         .iter()
@@ -1765,9 +1819,8 @@ fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
         .map(str::len)
         .sum();
     if bytes < TRIM_TRIGGER {
-        return Vec::new();
+        return stubbed;
     }
-    let mut stubbed = Vec::new();
     for (idx, m) in msgs
         .iter_mut()
         .enumerate()
@@ -2187,7 +2240,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_results_arrive_whole_together_and_trim_next_round() {
+    fn oversized_parallel_results_share_the_batch_budget() {
         let big = "x".repeat(24_000);
         let mut msgs = vec![
             json!({"role":"user","content":"q"}),
@@ -2196,20 +2249,25 @@ mod tests {
         for id in ["a", "b", "c"] {
             msgs.push(json!({"role":"tool","tool_call_id":id,"content":big}));
         }
-        let before = msgs.clone();
+        assert_eq!(trim_run(&mut msgs), vec![2, 3, 4]);
+        assert_eq!(msgs[2]["tool_call_id"], "a");
+        let batch_bytes: usize = msgs[2..]
+            .iter()
+            .map(|msg| msg["content"].as_str().unwrap().len())
+            .sum();
+        assert!(batch_bytes <= TRIM_TRIGGER);
         assert!(trim_run(&mut msgs).is_empty());
-        assert_eq!(msgs, before);
 
-        // Next round adds one small result: the 72 KB batch from round 1 must now stub cleanly.
+        // The next small batch stays whole while older results are stubbed if needed.
         msgs.push(json!({"role":"assistant","tool_calls":[{"id":"d"}]}));
         msgs.push(json!({"role":"tool","tool_call_id":"d","content":"small"}));
         let stubbed = trim_run(&mut msgs);
-        assert_eq!(stubbed, vec![2, 3, 4]);
+        assert!(stubbed.iter().all(|i| *i < 6));
         assert_eq!(msgs[6]["content"], "small");
     }
 
     #[test]
-    fn trim_run_keeps_the_latest_tool_results_whole() {
+    fn trim_run_preserves_more_content_in_the_latest_batch() {
         let big = "猫".repeat(8_000);
         let mut msgs = vec![
             json!({"role": "system", "content": "sys"}),
@@ -2220,7 +2278,7 @@ mod tests {
             msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": big}));
         }
         let stubbed = trim_run(&mut msgs);
-        assert_eq!(stubbed.len(), 11);
+        assert_eq!(stubbed.len(), 12);
         let lens: Vec<usize> = msgs
             .iter()
             .filter(|m| m["role"] == "tool")
@@ -2245,7 +2303,7 @@ mod tests {
                     .as_str()
                     .is_some_and(|s| s.ends_with("already seen; rerun if needed]")))
         );
-        assert_eq!(lens[11], 24_000);
+        assert!(lens[11] <= TRIM_TRIGGER && lens[11] > 8_000);
         let before = msgs.clone();
         assert!(trim_run(&mut msgs).is_empty());
         assert_eq!(msgs, before);
