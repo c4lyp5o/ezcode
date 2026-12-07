@@ -3433,6 +3433,10 @@ fn overflow_shortens_the_newest_batch_without_using_a_compaction_retry() {
     // instead of the run failing with the overflow.
     let (last, answer) = run(0);
     assert_eq!(last["max_completion_tokens"], 1_024);
-    assert!(tool_text(&last).contains("rerun"));
+    let tool = tool_text(&last);
+    assert!(
+        tool.contains("not shown: context limit") && !tool.contains("already"),
+        "the model never received this result: {tool}"
+    );
     assert_eq!(answer.as_deref(), Some("Recovered."));
 }

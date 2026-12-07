@@ -1049,24 +1049,22 @@ fn stub_current_turn_tools(msgs: &mut [Value], include_latest: bool) {
     let Some(start) = msgs.iter().rposition(|m| m["role"] == "user") else {
         return;
     };
-    let end = if include_latest {
-        msgs.len()
-    } else {
-        let rel = msgs[start..]
+    let latest = start
+        + msgs[start..]
             .iter()
             .rposition(|m| m["role"] == "assistant")
             .unwrap_or(0);
-        start + rel
-    };
-    for m in &mut msgs[start..end] {
+    let end = if include_latest { msgs.len() } else { latest };
+    for (i, m) in msgs.iter_mut().enumerate().take(end).skip(start) {
         if m["role"] != "tool" {
             continue;
         }
         let Some(text) = m["content"].as_str() else {
             continue;
         };
+        // results after the newest calls went out only in the request that overflowed
         if text.chars().count() > TOOL_STUB_MAX_CHARS {
-            m["content"] = json!(tool_stub(text));
+            m["content"] = json!(tool_stub(text, i < latest));
         }
     }
 }
@@ -2067,7 +2065,7 @@ fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
         if text.chars().count() <= TOOL_STUB_MAX_CHARS {
             continue;
         }
-        let stub = tool_stub(text);
+        let stub = tool_stub(text, true);
         bytes = bytes.saturating_sub(text.len().saturating_sub(stub.len()));
         m["content"] = json!(stub);
         stubbed.push(idx);
@@ -2075,7 +2073,9 @@ fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
     stubbed
 }
 
-fn tool_stub(text: &str) -> String {
+/// A short stand-in for a tool result. `seen` says whether the model was sent it in
+/// full; a result dropped at the context limit before it arrived must not claim it was.
+fn tool_stub(text: &str, seen: bool) -> String {
     let (name, body) = text
         .strip_prefix("<tool_result name=\"")
         .and_then(|rest| rest.split_once("\">"))
@@ -2084,8 +2084,12 @@ fn tool_stub(text: &str) -> String {
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && *line != "</tool_result>")
-        .unwrap_or("output already shown");
-    let suffix = " …[already seen; rerun if needed]";
+        .unwrap_or("output not kept");
+    let suffix = if seen {
+        " …[already seen; rerun if needed]"
+    } else {
+        " …[not shown: context limit; rerun with a narrower request]"
+    };
     let mut prefix = format!("{name}: {first}");
     let keep = TOOL_STUB_MAX_CHARS.saturating_sub(suffix.chars().count());
     if prefix.chars().count() > keep {
