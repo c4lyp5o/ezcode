@@ -6,7 +6,10 @@ tab_width = 4
 base_url = https://api.openai.com/v1
 api_key = sk-your-key
 model = gpt-4o-mini
-ai_max_steps = 40
+ai_max_steps = 15
+ai_prompt_cache = true
+ai_max_output_tokens = 4096
+; ai_reasoning_effort = low
 ai_commands = bun test, cargo test
 
 format.ts,tsx,js,jsx,json = biome

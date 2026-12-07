@@ -1228,6 +1228,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("a", "ask the AI in the chat panel"),
             ("A", "show / hide the AI panel"),
             ("e", "explain the current diff"),
+            ("E  Ctrl-E", "cycle AI reasoning effort"),
             ("R", "review: findings become notes"),
             ("y  n  Esc", "apply / skip / stop an AI edit"),
             ("U", "undo the last AI edit you applied"),
@@ -1458,14 +1459,78 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         .as_ref()
         .map(|c| c.model.clone())
         .unwrap_or_else(|| "not configured".into());
+    let (effort_title, effort_cols) = if let Some(cfg) = &c.cfg
+        && area.width >= 26
+    {
+        let (eff_name, filled) = chat::effort_meter(cfg.reasoning_effort.as_deref());
+        let label = if area.width >= 48 { " effort " } else { " " };
+        let lit = "━".repeat(filled);
+        let unlit = "─".repeat(4 - filled);
+        let val = format!(" {eff_name} ");
+        let w = (label.len() + 4 + val.len()) as u16;
+        let x1 = area.right().saturating_sub(1);
+        let x0 = x1.saturating_sub(w);
+        let lit_style = if filled == 4 {
+            Style::new().fg(p.accent).bold()
+        } else {
+            Style::new().fg(p.accent)
+        };
+        let val_style = if filled == 0 {
+            Style::new().fg(p.mute)
+        } else if filled == 4 {
+            Style::new().fg(p.accent).bold()
+        } else {
+            Style::new().fg(p.accent)
+        };
+        let line = Line::from(vec![
+            Span::styled(label, Style::new().fg(p.mute)),
+            Span::styled(lit, lit_style),
+            Span::styled(unlit, Style::new().fg(p.mute)),
+            Span::styled(val, val_style),
+        ]);
+        (Some(line), Some((x0, x1)))
+    } else {
+        (None, None)
+    };
+    let max_model_w = (area.width as usize)
+        .saturating_sub(10 + effort_cols.map_or(0, |(x0, x1)| (x1 - x0) as usize))
+        .max(4);
+    let model_fit: String = model.chars().take(max_model_w).collect();
     let title = Line::from(vec![
         Span::styled(" AI ", Style::new().fg(p.ink).bold()),
-        Span::styled(format!("· {model} "), Style::new().fg(p.mute)),
+        Span::styled(format!("· {model_fit} "), Style::new().fg(p.mute)),
     ]);
-    let block = pane_block(title, c.typing, p.surface, p);
+    let mut block = pane_block(title, c.typing, p.surface, p);
+    if let Some(et) = effort_title {
+        block = block.title_top(et.right_aligned());
+    }
     let inner = area.inner(Margin::new(1, 1));
     f.render_widget(block, area);
-    let [log, input] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+    app.chat.effort_cols = effort_cols;
+    let slash = if app.chat.typing && !app.chat.busy {
+        chat::slash_matches(&app.chat.input)
+    } else {
+        Vec::new()
+    };
+    let max_menu_rows = inner.height.saturating_sub(4) as usize;
+    let menu_rows = if max_menu_rows == 0 {
+        0
+    } else {
+        slash.len().min(max_menu_rows)
+    };
+    let (log, menu, input) = if menu_rows > 0 {
+        let [log, menu, input] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(menu_rows as u16 + 1),
+            Constraint::Length(2),
+        ])
+        .areas(inner);
+        (log, Some(menu), input)
+    } else {
+        let [log, input] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+        (log, None, input)
+    };
     app.chat.rect = area;
     let c = &app.chat;
     let w = log.width as usize;
@@ -1580,18 +1645,87 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         log,
     );
 
+    if let Some(menu_area) = menu {
+        let sel = app.chat.slash_sel.min(slash.len() - 1);
+        app.chat.slash_sel = sel;
+        let top = sel
+            .saturating_sub(menu_rows - 1)
+            .min(slash.len() - menu_rows);
+        let mw = menu_area.width as usize;
+        let mut menu_lines = Vec::with_capacity(menu_rows + 1);
+        let title = "─ commands · ↑↓ move · Tab fill · Enter ";
+        let title_fit: String = title.chars().take(mw).collect();
+        let pad = mw.saturating_sub(disp_width(&title_fit));
+        menu_lines.push(Line::styled(
+            format!("{title_fit}{}", "─".repeat(pad)),
+            Style::new().fg(p.mute).bg(p.surface),
+        ));
+        let mut rows = Vec::with_capacity(menu_rows);
+        let show_arg = mw >= 44;
+        let col_w: usize = if show_arg { 18 } else { 15 };
+        for (off, (idx, cmd)) in slash
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(menu_rows)
+            .enumerate()
+        {
+            rows.push((menu_area.y + 1 + off as u16, idx));
+            let cur = idx == sel;
+            let mark = if cur { " ▸ " } else { "   " };
+            let mut cmd_style = Style::new().fg(p.accent).bold();
+            let mut arg_style = Style::new().fg(p.mute);
+            let mut desc_style = Style::new().fg(if cur { p.ink } else { p.dim });
+            if cur {
+                cmd_style = cmd_style.add_modifier(Modifier::UNDERLINED);
+                arg_style = arg_style.add_modifier(Modifier::UNDERLINED);
+                desc_style = desc_style.add_modifier(Modifier::UNDERLINED);
+            }
+            let arg_part = if show_arg && !cmd.arg.is_empty() {
+                format!(" {}", cmd.arg)
+            } else {
+                String::new()
+            };
+            let used_left = cmd.name.len() + arg_part.len();
+            let gap = " ".repeat(col_w.saturating_sub(used_left).max(1));
+            let desc_cap = mw.saturating_sub(3 + used_left + gap.len());
+            let desc: String = cmd.desc.chars().take(desc_cap).collect();
+            let mut spans = vec![
+                Span::styled(mark, Style::new().fg(p.accent).bold()),
+                Span::styled(cmd.name, cmd_style),
+            ];
+            if !arg_part.is_empty() {
+                spans.push(Span::styled(arg_part, arg_style));
+            }
+            spans.push(Span::raw(gap));
+            spans.push(Span::styled(desc, desc_style));
+            menu_lines.push(Line::from(spans));
+        }
+        app.chat.slash_rows = rows;
+        f.render_widget(
+            Paragraph::new(menu_lines).style(Style::new().bg(p.raised).fg(p.ink)),
+            menu_area,
+        );
+    } else {
+        app.chat.slash_rows.clear();
+    }
+
     app.chat.input_row = input.y + 1;
     let c = &app.chat;
     let [sep, line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(input);
     f.render_widget(
-        Paragraph::new(if c.folds.blocks.is_empty() {
+        Paragraph::new(if menu.is_some() || c.folds.blocks.is_empty() {
             "─".repeat(sep.width as usize)
         } else if c.typing {
             "Ctrl-O show/hide · Tab next block".into()
         } else {
             "Click code or press a for keys".into()
         })
-        .style(Style::new().fg(p.mute).bg(p.surface)),
+        .style(Style::new().fg(p.mute).bg(if menu.is_some() {
+            p.raised
+        } else {
+            p.surface
+        })),
         sep,
     );
     let cap = line.width.saturating_sub(3) as usize;

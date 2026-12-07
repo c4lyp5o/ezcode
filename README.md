@@ -286,7 +286,8 @@ deletes the new file again.
 | `request failed: …` | ezcode cannot reach `base_url`, even after 3 retries. Check the address. For Ollama, check it is running. |
 | `⚙ retrying in 3s (HTTP 502)` | The server is busy or failing for a moment. ezcode tries 3 more times on its own; `Ctrl-C` stops it. |
 | `bad response (HTTP …)` | `base_url` is not an OpenAI-compatible API. It must be the part before `/chat/completions`. |
-| `(the AI used all 40 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
+| `(the AI used all 15 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
+| `HTTP 400: … prompt_cache_key …`, `HTTP 400: … max_completion_tokens …` or `HTTP 400: … reasoning_effort …` | Your server does not support one of the optional request fields. Set `ai_prompt_cache = false`, set `ai_max_output_tokens = 0`, or remove `ai_reasoning_effort`. |
 | An answer takes too long | Press `Enter` on an empty input while the AI works: it answers with what it has after the current step. |
 | `the model sent nothing for 600s, so ezcode stopped waiting…` | The model was still thinking, or the server stalled. Ask again with a smaller request, or raise `ai_timeout`. The line `thinking… 2m 14s` shows how long the current wait has lasted. |
 | `AI proposed no edits — see the AI panel (A)` | The model answered without edits. Read its reason in the panel (`A`), or use a stronger model. |
@@ -297,7 +298,7 @@ deletes the new file again.
 ezcode reads settings in this order. The first one that is set wins:
 
 1. Environment variables.
-2. `.ezcode` or `.ezcode.conf` in the repository's top folder, for one repository (`model`, `model_fast` and `ai_max_steps` only).
+2. `.ezcode` or `.ezcode.conf` in the repository's top folder, for one repository (`model` and `ai_max_steps` only).
 3. The global config file from step 1.
 
 | Setting | Environment variable | Default |
@@ -306,8 +307,10 @@ ezcode reads settings in this order. The first one that is set wins:
 | `api_key` | `EZCODE_API_KEY` or `OPENAI_API_KEY` | none: no `Authorization` header is sent |
 | `model` | `EZCODE_MODEL` | none: the AI stays off |
 | `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files, and gives its commands secret-looking variables |
-| `model_fast` | `EZCODE_MODEL_FAST` | none: an optional quicker model for commit drafts, explain and summary |
-| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `40`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 30, explain 12, commit draft 4 |
+| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `15`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 15, explain and summary 8, commit draft 4 |
+| `ai_prompt_cache` | `EZCODE_AI_PROMPT_CACHE` | `true`: sends a stable `prompt_cache_key`; set it to `false` if your server rejects that field |
+| `ai_max_output_tokens` | `EZCODE_AI_MAX_OUTPUT_TOKENS` | `4096`: sends `max_completion_tokens`; set it to `0` if your server rejects that field |
+| `ai_reasoning_effort` | `EZCODE_AI_REASONING_EFFORT` | none: `low`, `medium`, `high` or `xhigh` (`low` uses low effort for tool rounds and medium for the final answer). You can also switch it live with `E`, `Ctrl+E`, clicking `effort` on the AI header, or `/effort` |
 | `ai_commands` | `EZCODE_AI_COMMANDS` | none: commands the AI may run without asking, separated by commas. See [Let the AI run commands](#let-the-ai-run-commands) |
 | `ai_run_commands` | `EZCODE_AI_RUN_COMMANDS` | `true`: `false` stops the AI from asking to run commands at all |
 | `ai_timeout` | `EZCODE_AI_TIMEOUT` | `600`: seconds the model may stay silent before ezcode stops waiting (30 to 3600). Reasoning models can think for minutes before they write |
@@ -319,8 +322,9 @@ EZCODE_MODEL=gpt-4o-mini EZCODE_API_KEY=sk-your-key ezcode
 ```
 
 A repository's `.ezcode` cannot set `base_url`, `api_key`, `ai_read_secrets`, `ai_commands`,
-`ai_run_commands` or `ai_timeout`, so cloning a repository cannot redirect your key, expose ignored files
-or let itself run commands.
+`ai_run_commands`, `ai_timeout`, `ai_prompt_cache`, `ai_max_output_tokens` or
+`ai_reasoning_effort`, so cloning a repository cannot redirect your key, expose ignored files,
+change provider request controls or let itself run commands.
 
 ### How it works
 
@@ -332,9 +336,17 @@ when you press `y`. It can also ask to run a command, such as your tests: see
 [Let the AI run commands](#let-the-ai-run-commands).
 
 The chat is saved for each repository. When you open ezcode again, it comes back, and it is
-sent along with your next question so the AI remembers it. Type `/new` to start over: it
-clears the chat on screen and what the AI remembers. Long chats are trimmed on their own:
-old tool output is shortened and the oldest questions are dropped first.
+sent along with your next question so the AI remembers it. Type `/` in the chat box to pick
+from the command list (`↑`/`↓`, `Tab`, `Enter`, or click). `/new` starts over: it clears the
+chat on screen while keeping your saved folder memory.
+
+ezcode also keeps a small memory for each folder in your config directory, shared across
+git worktrees of the same repository. The AI adds durable project facts when it learns
+them, and when a long chat grows large (or reaches a model's context limit) ezcode
+summarizes older turns into folder memory on its own so the chat can keep going. Type
+`/compact` (or `/compact <what to keep>`) to summarize the current chat at any time,
+`/memory` to read what is saved, `/remember bun test runs the suite` to add a note
+yourself, and `/forget 1` or `/forget all` to remove notes.
 
 ### Let the AI run commands
 
@@ -461,7 +473,9 @@ tab_width = 4
 base_url = https://api.openai.com/v1
 api_key = sk-your-key
 model = gpt-4o-mini
-ai_max_steps = 40
+ai_max_steps = 15
+ai_prompt_cache = true
+ai_max_output_tokens = 4096
 
 format.ts,tsx,js,jsx,json = biome
 format.css,html,md,yaml = prettier

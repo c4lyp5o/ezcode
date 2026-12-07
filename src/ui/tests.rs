@@ -706,7 +706,9 @@ fn streamed_text_grows_live_and_tool_calls_run() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -758,7 +760,9 @@ fn ai_proposes_edits_for_picked_notes_and_user_applies() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -829,7 +833,9 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -890,7 +896,9 @@ fn ai_can_propose_a_new_file_and_u_removes_it() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -1019,7 +1027,9 @@ fn commits_staged_changes_with_typed_or_ai_message() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -1429,7 +1439,9 @@ fn ai_answers_when_its_tool_rounds_run_out() {
             model: "test".into(),
             read_secrets: false,
             max_steps: 2,
-            model_fast: None,
+            prompt_cache: true,
+            max_output_tokens: Some(1234),
+            reasoning_effort: Some("low".into()),
             run_commands: false,
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -1453,6 +1465,16 @@ fn ai_answers_when_its_tool_rounds_run_out() {
         "none",
         "tools off for the answer"
     );
+    let repo_name = d.file_name().unwrap().to_string_lossy();
+    assert_eq!(
+        req(&bodies[0])["prompt_cache_key"],
+        format!("ezcode:{repo_name}:test")
+    );
+    assert_eq!(req(&bodies[0])["max_completion_tokens"], 1234);
+    assert_eq!(req(&bodies[0])["reasoning_effort"], "low");
+    assert_eq!(req(&bodies[1])["reasoning_effort"], "medium");
+    assert_eq!(req(&bodies[2])["reasoning_effort"], "medium");
+    assert_eq!(req(&bodies[0])["tools"], req(&bodies[1])["tools"]);
     assert!(
         bodies[2].contains("used all 2 rounds"),
         "the model is told why"
@@ -1516,7 +1538,9 @@ fn enter_makes_the_ai_answer_now() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -1570,7 +1594,9 @@ fn ai_is_reminded_to_wrap_up_midway() {
         model: "test".into(),
         read_secrets: false,
         max_steps: 6,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -1595,13 +1621,13 @@ fn ai_is_reminded_to_wrap_up_midway() {
     let nudged: Vec<bool> = bodies.iter().map(|b| b.contains("Wrap up")).collect();
     assert_eq!(
         nudged,
-        vec![false, false, false, true],
-        "reminded once, at round 3 of 6"
+        vec![false, false, true, false],
+        "reminded once, at 40 percent of the budget"
     );
-    assert!(bodies[3].contains("used 3 of 6 rounds"));
-    let last: serde_json::Value = serde_json::from_str(&bodies[3]).unwrap();
+    assert!(bodies[2].contains("used 2 of 6 rounds"));
+    let nudged_request: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
     assert!(
-        last["tool_choice"].is_null(),
+        nudged_request["tool_choice"].is_null(),
         "a reminder, not a stop: tools stay on"
     );
     std::fs::remove_dir_all(&d).ok();
@@ -1621,7 +1647,9 @@ fn busy_server_is_retried_and_other_errors_are_not() {
             model: "test".into(),
             read_secrets: false,
             max_steps: crate::llm::DEFAULT_MAX_STEPS,
-            model_fast: None,
+            prompt_cache: false,
+            max_output_tokens: None,
+            reasoning_effort: None,
             run_commands: false,
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -1670,7 +1698,7 @@ fn busy_server_is_retried_and_other_errors_are_not() {
 }
 
 #[test]
-fn light_tasks_use_the_fast_model() {
+fn light_tasks_use_the_same_model() {
     use serde_json::json;
     let d = std::env::temp_dir().join(format!("ezcode-fm-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
@@ -1684,7 +1712,9 @@ fn light_tasks_use_the_fast_model() {
             model: "strong".into(),
             read_secrets: false,
             max_steps: crate::llm::DEFAULT_MAX_STEPS,
-            model_fast: Some("quick".into()),
+            prompt_cache: false,
+            max_output_tokens: None,
+            reasoning_effort: None,
             run_commands: false,
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -1699,14 +1729,19 @@ fn light_tasks_use_the_fast_model() {
         body
     };
     let summary = request_for("/summary");
-    assert_eq!(summary["model"], "quick");
+    let review = request_for("/review");
+    assert_eq!(summary["model"], "strong");
+    assert_eq!(review["model"], "strong");
+    assert_eq!(
+        summary["messages"][0]["content"], review["messages"][0]["content"],
+        "system prompt stays identical across task budgets so prompt caching hits"
+    );
     assert!(
-        summary["messages"][0]["content"]
+        summary["messages"][1]["content"]
             .as_str()
             .unwrap()
-            .contains("at most 12 rounds")
+            .contains("Budget for this request: 8 rounds")
     );
-    assert_eq!(request_for("/review")["model"], "strong");
     assert_eq!(request_for("why is this slow?")["model"], "strong");
     std::fs::remove_dir_all(&d).ok();
 }
@@ -1963,7 +1998,9 @@ fn notes_deletion_keeps_picked_indices_and_renamed_secrets_hide_in_context() {
         model: "test".into(),
         read_secrets: false,
         max_steps: 4,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -2267,10 +2304,13 @@ fn qol_commit_picker_and_chat_persistence() {
     assert!(app.compare.is_none());
 
     // Chat persistence: run a fake AI turn with a tool call, reopen App, verify saved & `/clear`
-    let tool_call = sse(&[
-        json!({"tool_calls": [{"index": 0, "id": "t1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}}]}),
+    let tool_call = sse(&[json!({"tool_calls": [
+        {"index": 0, "id": "t1", "type": "function", "function": {"name": "list_files", "arguments": "{}"}},
+        {"index": 1, "id": "t2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"first.txt\"}"}}
+    ]})]);
+    let answer = sse(&[
+        json!({"content": "Look at first.txt:1 for details.\n@@@ MEMORY tests use cargo test\n"}),
     ]);
-    let answer = sse(&[json!({"content": "Look at first.txt:1 for details."})]);
     let (url, _seen) = fake_llm_rec(vec![tool_call, answer]);
     app.chat.cfg = Some(crate::config::AiConfig {
         base_url: url,
@@ -2278,7 +2318,9 @@ fn qol_commit_picker_and_chat_persistence() {
         model: "test".into(),
         read_secrets: false,
         max_steps: 4,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -2295,8 +2337,9 @@ fn qol_commit_picker_and_chat_persistence() {
     );
     assert!(
         crate::git::untracked(&d).is_empty(),
-        "saved chat never shows as untracked"
+        "saved chat and memory never show as untracked"
     );
+    assert_eq!(app.memory.notes, vec!["tests use cargo test"]);
 
     let mut reopened = App::new(d.clone());
     assert_eq!(
@@ -2306,10 +2349,60 @@ fn qol_commit_picker_and_chat_persistence() {
     );
     assert!(!reopened.chat.msgs.is_empty());
     assert_eq!(reopened.chat.refs, vec![("first.txt".into(), 1)]);
+    assert_eq!(reopened.memory.notes, vec!["tests use cargo test"]);
 
+    // `/clear` wipes `.git/ezcode-chat.json` while keeping per-folder memory.
     reopened.chat_send("/clear".into());
     assert!(!d.join(".git/ezcode-chat.json").exists());
-    assert!(App::new(d.clone()).chat.items.is_empty());
+    let mut after_clear = App::new(d.clone());
+    assert!(after_clear.chat.items.is_empty());
+    assert_eq!(after_clear.memory.notes, vec!["tests use cargo test"]);
+    after_clear.chat_send("/remember target branch is development".into());
+    assert_eq!(after_clear.memory.notes.len(), 2);
+
+    // Next AI turn receives `<folder_memory>` in `msgs[0]` and survives a strict HTTP 400
+    // rejecting `prompt_cache_key` by stripping it automatically.
+    let reject_400 = (
+        "400|application/json",
+        r#"{"error":{"message":"Unknown parameter: 'prompt_cache_key'"}}"#.to_string(),
+    );
+    let ok_reply = sse(&[json!({"content": "All set."})]);
+    let (url2, seen2) = fake_llm_rec(vec![reject_400, ok_reply]);
+    after_clear.chat.cfg = Some(crate::config::AiConfig {
+        base_url: url2,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: 8,
+        prompt_cache: true,
+        max_output_tokens: Some(512),
+        reasoning_effort: Some("high".into()),
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+    });
+    after_clear.chat_send("/explain".into());
+    let start = std::time::Instant::now();
+    while after_clear.chat.busy && start.elapsed().as_secs() < 10 {
+        after_clear.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let bodies2 = seen2.lock().unwrap().clone();
+    assert_eq!(bodies2.len(), 2, "retried once without prompt_cache_key");
+    let first_req: serde_json::Value = serde_json::from_str(&bodies2[0]).unwrap();
+    let second_req: serde_json::Value = serde_json::from_str(&bodies2[1]).unwrap();
+    assert!(first_req["prompt_cache_key"].is_string());
+    assert!(second_req["prompt_cache_key"].is_null());
+    assert_eq!(second_req["reasoning_effort"], "high");
+    let sys_sent = second_req["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        sys_sent.contains("<folder_memory>")
+            && sys_sent.contains("tests use cargo test")
+            && sys_sent.contains("target branch is development")
+    );
+
+    after_clear.chat_send("/forget all".into());
+    assert!(after_clear.memory.is_empty());
 
     std::fs::remove_dir_all(&d).ok();
 }
@@ -2516,7 +2609,9 @@ fn ai_runs_a_command_only_after_y_or_an_allowlist_match() {
             model: "test".into(),
             read_secrets: false,
             max_steps: crate::llm::DEFAULT_MAX_STEPS,
-            model_fast: None,
+            prompt_cache: false,
+            max_output_tokens: None,
+            reasoning_effort: None,
             run_commands: true,
             commands: allow.iter().map(|s| s.to_string()).collect(),
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
@@ -2704,7 +2799,9 @@ fn a_silent_model_times_out_once_and_cancel_stops_at_once() {
         model: "test".into(),
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
-        model_fast: None,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
         run_commands: false,
         commands: vec![],
         timeout_secs,
@@ -2760,4 +2857,352 @@ fn a_silent_model_times_out_once_and_cancel_stops_at_once() {
     assert!(t0.elapsed().as_millis() < 500);
     assert!(cancel.load(Ordering::Relaxed), "the worker is told to stop");
     assert!(matches!(app.chat.items.last(), Some(Item::Error(e)) if e == "cancelled"));
+}
+
+#[test]
+fn auto_compact_overflow_recovery_and_manual_compact() {
+    use serde_json::json;
+    let d = TempDir(std::env::temp_dir().join(format!("ezcode-ac-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*d);
+    std::fs::create_dir_all(&*d).unwrap();
+    sh(&d, &["init", "-q"]);
+
+    let mk_cfg = |url: String| crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: 4,
+        prompt_cache: false,
+        max_output_tokens: Some(4_096),
+        reasoning_effort: Some("high".into()),
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+    };
+    let wait_done = |app: &mut App| {
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!app.chat.busy);
+    };
+
+    // 1. Auto-compact triggers at size threshold (> 60 KB), summarizes older turns + extracts
+    // `@@@ MEMORY`, refreshes `<folder_memory>` in `msgs[0]`, and answers without leaking summary
+    // text into the assistant reply.
+    let mut app = App::new(d.to_path_buf());
+    app.chat
+        .msgs
+        .push(json!({"role": "system", "content": "sys"}));
+    for i in 0..16 {
+        app.chat
+            .msgs
+            .push(json!({"role": "user", "content": format!("question {i}")}));
+        app.chat.msgs.push(json!({
+            "role": "assistant",
+            "content": format!("answer {i} {}", "x".repeat(4_200)),
+        }));
+    }
+    let summary_reply = sse(&[json!({
+        "content": "- Reviewed parser edge cases in src/git.rs:42\n@@@ MEMORY run cargo test before commit\n"
+    })]);
+    let final_reply = sse(&[json!({"content": "Fresh answer."})]);
+    let (url, seen) = fake_llm_rec(vec![summary_reply, final_reply]);
+    app.chat.cfg = Some(mk_cfg(url));
+    app.chat_send("what is next?".into());
+    wait_done(&mut app);
+
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "1 compaction call + 1 answer call");
+    let sum_req: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert!(sum_req["tools"].is_null(), "summarizer runs without tools");
+    assert_eq!(sum_req["reasoning_effort"], "low");
+    let answer_req: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    let sys_text = answer_req["messages"][0]["content"].as_str().unwrap();
+    assert!(sys_text.contains("Reviewed parser edge cases in src/git.rs:42"));
+    assert!(sys_text.contains("run cargo test before commit"));
+    assert_eq!(app.memory.notes, vec!["run cargo test before commit"]);
+    let kept_bytes: usize = app.chat.msgs.iter().map(|m| m.to_string().len()).sum();
+    assert!(
+        kept_bytes < 30_000,
+        "compacted well below 60 KB: {kept_bytes}"
+    );
+    assert!(matches!(
+        app.chat.items.iter().rev().find(|i| matches!(i, Item::Assistant(_))),
+        Some(Item::Assistant(t)) if t == "Fresh answer."
+    ));
+
+    // 2. Manual `/compact <focus>` summarizes remaining turns down to `[system]` and passes focus.
+    let manual_sum = sse(&[json!({
+        "content": "- Focused on auth token checks in src/config.rs:18\n@@@ MEMORY auth keys stay global\n"
+    })]);
+    let (url2, seen2) = fake_llm_rec(vec![manual_sum]);
+    app.chat.cfg = Some(mk_cfg(url2));
+    app.chat_send("/compact focus on auth".into());
+    wait_done(&mut app);
+    let bodies2 = seen2.lock().unwrap().clone();
+    assert_eq!(bodies2.len(), 1);
+    assert!(bodies2[0].contains("Compaction focus from user: focus on auth"));
+    assert_eq!(crate::llm::turn_count(&app.chat.msgs), 0);
+    assert!(app.memory.summary.contains("Focused on auth token checks"));
+    assert!(
+        app.memory
+            .notes
+            .contains(&"auth keys stay global".to_string())
+    );
+    app.chat_send("/compact".into());
+    assert_eq!(app.msg, "nothing to compact yet");
+
+    // 3. HTTP context-overflow recovery (even when 400 mentions `max_completion_tokens` and the
+    // summarizer itself hits 413, falling back to local summary) compacts and succeeds on retry.
+    app.chat
+        .msgs
+        .push(json!({"role": "user", "content": "first small turn"}));
+    app.chat
+        .msgs
+        .push(json!({"role": "assistant", "content": "first small reply"}));
+    let overflow_400 = (
+        "400|application/json",
+        r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 4096 tokens (however messages + max_completion_tokens exceeded it)"}}"#.to_string(),
+    );
+    let sum_413 = ("413|text/plain", "Payload Too Large".to_string());
+    let recovered = sse(&[json!({"content": "Recovered answer."})]);
+    let (url3, seen3) = fake_llm_rec(vec![overflow_400, sum_413, recovered]);
+    app.chat.cfg = Some(mk_cfg(url3));
+    app.chat_send("second turn?".into());
+    wait_done(&mut app);
+    assert_eq!(seen3.lock().unwrap().len(), 3);
+    assert!(app.memory.summary.contains("first small turn"));
+    assert!(matches!(
+        app.chat.items.iter().rev().find(|i| matches!(i, Item::Assistant(_))),
+        Some(Item::Assistant(t)) if t == "Recovered answer."
+    ));
+}
+
+#[test]
+fn slash_command_list_filters_completes_runs_and_clicks() {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let d = TempDir(std::env::temp_dir().join(format!("ezcode-slash-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*d);
+    std::fs::create_dir_all(&*d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.rs"), "fn main() {}\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+
+    let mut app = App::new(d.to_path_buf());
+    app.memory = crate::memory::Memory::default();
+    app.key(KeyCode::Char('a').into());
+    assert!(app.chat.open && app.chat.typing);
+
+    // Typing `/` opens the command list with `/review` selected first.
+    app.key(KeyCode::Char('/').into());
+    let mut t = Terminal::new(TestBackend::new(140, 28)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert!(
+        s.contains("commands")
+            && s.contains("▸ /review")
+            && s.contains("/compact [focus]")
+            && s.contains("/remember <note>")
+            && s.contains("/new"),
+        "{s}"
+    );
+    assert_eq!(app.chat.slash_rows.len(), chat::SLASH_CMDS.len());
+
+    // Typing `re` narrows the list to `/review` and `/remember`; Down + Enter on `/remember`
+    // inserts `/remember ` (needs_arg) and hides the menu so the user can type the note.
+    app.key(KeyCode::Char('r').into());
+    app.key(KeyCode::Char('e').into());
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert_eq!(app.chat.slash_rows.len(), 2);
+    assert!(
+        s.contains("▸ /review") && s.contains("/remember <note>") && !s.contains("/compact"),
+        "{s}"
+    );
+    app.key(KeyCode::Down.into());
+    app.key(KeyCode::Enter.into());
+    assert_eq!(app.chat.input, "/remember ");
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(
+        app.chat.slash_rows.is_empty(),
+        "menu closes once trailing space begins the argument"
+    );
+    for c in "use bun test".chars() {
+        app.key(KeyCode::Char(c).into());
+    }
+    app.key(KeyCode::Enter.into());
+    assert_eq!(app.memory.notes, vec!["use bun test"]);
+
+    // Tab fills `/compact`, and a second Tab appends a space because `/compact` accepts `[focus]`.
+    for c in "/co".chars() {
+        app.key(KeyCode::Char(c).into());
+    }
+    app.key(KeyCode::Tab.into());
+    assert_eq!(app.chat.input, "/compact");
+    app.key(KeyCode::Tab.into());
+    assert_eq!(app.chat.input, "/compact ");
+
+    // Clear with Ctrl-U, type `/`, and click `/memory` in `slash_rows` with the mouse.
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    app.key(KeyCode::Char('/').into());
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let mem_idx = chat::SLASH_CMDS
+        .iter()
+        .position(|c| c.name == "/memory")
+        .unwrap();
+    let mem_row = app
+        .chat
+        .slash_rows
+        .iter()
+        .find(|(_, idx)| *idx == mem_idx)
+        .unwrap()
+        .0;
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: app.chat.rect.x + 4,
+        row: mem_row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.chat.input.is_empty());
+    assert!(
+        app.chat
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Info(t) if t.contains("use bun test")))
+    );
+
+    // Narrow and short terminal renders the scrolled `/` menu without panicking or overflowing.
+    app.key(KeyCode::Char('/').into());
+    let new_idx = chat::SLASH_CMDS
+        .iter()
+        .position(|c| c.name == "/new")
+        .unwrap();
+    for _ in 0..new_idx {
+        app.key(KeyCode::Down.into());
+    }
+    let mut tiny = Terminal::new(TestBackend::new(80, 10)).unwrap();
+    tiny.draw(|f| draw(f, &mut app)).unwrap();
+    let ts = screen(&tiny);
+    assert!(ts.contains("▸ /new"), "{ts}");
+
+    app.chat_send("/forget all".into());
+}
+
+#[test]
+fn reasoning_effort_lever_cycles_by_keys_mouse_and_slash_menu() {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use serde_json::json;
+    let d = TempDir(std::env::temp_dir().join(format!("ezcode-eff-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*d);
+    std::fs::create_dir_all(&*d).unwrap();
+    sh(&d, &["init", "-q"]);
+
+    let reject_xhigh = (
+        "400|application/json",
+        r#"{"error":{"message":"Invalid value: 'xhigh' for 'reasoning_effort'. Supported values: 'low', 'medium', 'high'."}}"#.to_string(),
+    );
+    let ok_reply = sse(&[json!({"content": "Checked with high effort."})]);
+    let (url, seen) = fake_llm_rec(vec![reject_xhigh, ok_reply]);
+
+    let mut app = App::new(d.to_path_buf());
+    app.chat.cfg = Some(crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "gpt-5".into(),
+        read_secrets: false,
+        max_steps: 4,
+        prompt_cache: false,
+        max_output_tokens: Some(512),
+        reasoning_effort: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+    });
+
+    // `E` in normal mode opens the AI pane and advances off -> low.
+    let mut t = Terminal::new(TestBackend::new(140, 24)).unwrap();
+    app.key(KeyCode::Char('E').into());
+    assert!(app.chat.open);
+    assert_eq!(
+        app.chat
+            .cfg
+            .as_ref()
+            .and_then(|c| c.reasoning_effort.as_deref()),
+        Some("low")
+    );
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&t).contains("effort ━─── low"));
+
+    // Clicking the top-border effort lever advances low -> medium.
+    let (x0, x1) = app.chat.effort_cols.expect("effort lever rendered");
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: (x0 + x1) / 2,
+        row: app.chat.rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        app.chat
+            .cfg
+            .as_ref()
+            .and_then(|c| c.reasoning_effort.as_deref()),
+        Some("medium")
+    );
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&t).contains("effort ━━── medium"));
+
+    // `Ctrl-E` inside the chat input advances medium -> high, and `/effort` + Tab opens
+    // the level picker pre-selected on `high`, then Down + Enter picks `xhigh`.
+    app.key(KeyCode::Char('a').into());
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+    assert_eq!(
+        app.chat
+            .cfg
+            .as_ref()
+            .and_then(|c| c.reasoning_effort.as_deref()),
+        Some("high")
+    );
+    for c in "/ef".chars() {
+        app.key(KeyCode::Char(c).into());
+    }
+    app.key(KeyCode::Tab.into());
+    assert_eq!(app.chat.input, "/effort");
+    app.key(KeyCode::Tab.into());
+    assert_eq!(app.chat.input, "/effort ");
+    assert_eq!(app.chat.slash_sel, 3, "pre-selects current level (high)");
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&t).contains("▸ /effort high"));
+    app.key(KeyCode::Down.into());
+    app.key(KeyCode::Enter.into());
+    assert_eq!(
+        app.chat
+            .cfg
+            .as_ref()
+            .and_then(|c| c.reasoning_effort.as_deref()),
+        Some("xhigh")
+    );
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&t).contains("effort ━━━━ xhigh"));
+
+    // Sending a request when `xhigh` is rejected by an older model gracefully falls back to `high`.
+    app.chat_send("hello".into());
+    let start = std::time::Instant::now();
+    while app.chat.busy && start.elapsed().as_secs() < 10 {
+        app.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    let r1: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    let r2: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(r1["reasoning_effort"], "xhigh");
+    assert_eq!(r2["reasoning_effort"], "high");
 }

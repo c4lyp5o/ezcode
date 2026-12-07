@@ -97,12 +97,19 @@ impl App {
             m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
         };
         let c = self.chat.rect;
-        // the answer log: inside the border, above the input separator
+        // the answer log: inside the border, above the slash menu or input separator
+        let log_bottom = self
+            .chat
+            .slash_rows
+            .first()
+            .map_or(self.chat.input_row.saturating_sub(1), |(r, _)| {
+                r.saturating_sub(1)
+            });
         let log = Rect::new(
             c.x + 1,
             c.y + 1,
             c.width.saturating_sub(2),
-            self.chat.input_row.saturating_sub(c.y + 2),
+            log_bottom.saturating_sub(c.y + 1),
         );
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -289,17 +296,48 @@ impl App {
             && m.row < c.y + c.height;
         match m.kind {
             MouseEventKind::ScrollDown if in_chat => {
-                self.chat.scroll = self.chat.scroll.saturating_sub(3)
+                if let Some(&(first_row, _)) = self.chat.slash_rows.first()
+                    && m.row >= first_row.saturating_sub(1)
+                {
+                    let len = chat::slash_matches(&self.chat.input).len();
+                    if len > 0 {
+                        self.chat.slash_sel = (self.chat.slash_sel + 1) % len;
+                    }
+                } else {
+                    self.chat.scroll = self.chat.scroll.saturating_sub(3);
+                }
             }
-            MouseEventKind::ScrollUp if in_chat => self.chat.scroll += 3,
+            MouseEventKind::ScrollUp if in_chat => {
+                if let Some(&(first_row, _)) = self.chat.slash_rows.first()
+                    && m.row >= first_row.saturating_sub(1)
+                {
+                    let len = chat::slash_matches(&self.chat.input).len();
+                    if len > 0 {
+                        self.chat.slash_sel = (self.chat.slash_sel + len - 1) % len;
+                    }
+                } else {
+                    self.chat.scroll += 3;
+                }
+            }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if in_list => {
                 self.select_delta(wheel)
             }
             MouseEventKind::ScrollDown => self.scroll_by(3),
             MouseEventKind::ScrollUp => self.scroll_by(-3),
             MouseEventKind::Down(MouseButton::Left) if in_chat => {
-                if m.row == self.chat.input_row {
+                if m.row == c.y
+                    && self
+                        .chat
+                        .effort_cols
+                        .is_some_and(|(x0, x1)| (x0..x1).contains(&m.column))
+                {
+                    self.cycle_effort();
+                } else if m.row == self.chat.input_row {
                     self.chat.typing = true;
+                } else if let Some(&(_, idx)) =
+                    self.chat.slash_rows.iter().find(|(row, _)| *row == m.row)
+                {
+                    self.slash_pick(idx);
                 } else if let Some(&(_, id)) =
                     self.chat.folds.rows.iter().find(|(row, _)| *row == m.row)
                 {

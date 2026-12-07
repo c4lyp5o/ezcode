@@ -10,12 +10,20 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Some commands are refused before you are asked, whatever `ai_commands` says: paths outside the repository or in `.git`, secret-looking files such as `.env` (unless `ai_read_secrets` is on), deleting files, git commands that change the repository or reach a remote, admin rights, remote shells, killing processes, system services, system and global installs, database clients outside the AI's own containers, network requests beyond `localhost` (also through a proxy or `--resolve`), shells with inline commands (also `bash -lc` or `pwsh -enc`), options, variables and wrappers that make a program run another one (`rg --pre`, `env GIT_PAGER=…`, `xargs`), and docker commands on containers the AI did not start in this session. The chat shows each refusal and its reason.
 - `ai_commands` in your global config lists commands that run without asking, such as `bun test, cargo test`. An entry must name the program, so `npx` on its own allows nothing. `ai_run_commands = false` turns the feature off. A repository's `.ezcode` can set neither.
 - The AI can propose a new file: an edit block with no lines to replace. It opens as `AI new file`, is created only when you press `y`, never replaces an existing file, and `U` deletes it again. Edits ezcode cannot apply are now reported instead of dropped without a word.
-- `/new` starts a fresh chat (same as `/clear`).
+- Typing `/` in the AI input box opens a live command list (`/review`, `/explain`, `/summary`, `/effort`, `/compact`, `/memory`, `/remember`, `/forget`, `/new`, `/clear`) with `↑`/`↓`, `Tab`, `Enter`, and mouse selection.
+- Live reasoning-effort lever (`off` / `low` / `medium` / `high` / `xhigh`): shown on the AI panel border and adjustable with `E`, `Ctrl-E`, clicking the header lever, or `/effort [level]` (automatically falling back from `xhigh` to `high` if a model caps at `high`).
+- `/new` starts a fresh chat (same as `/clear`), while keeping saved folder memory.
+- Per-folder AI memory in your config folder (`memory/`), shared across git worktrees and kept across `/clear`. Add or manage notes with `/remember <note>`, `/memory`, and `/forget <number|text|all>`; the AI can also save durable project facts with `@@@ MEMORY`.
+- Auto-compaction and `/compact`: when a chat grows large or hits a model's context limit (`HTTP 400` / `413`), ezcode summarizes older turns and extracts durable `@@@ MEMORY` facts into folder memory (falling back to a local summary if offline) instead of failing or forgetting. Type `/compact` or `/compact <focus>` to compact at any time.
 - `ai_timeout` sets how many seconds the model may stay silent (default 600).
 
 ### Changed
-- A chat question may use up to 30 rounds of tool calls (was 16), so the AI has room to run tests, read the failure and run them again. `ai_max_steps` (default 40) is still the ceiling.
-- The line after each AI answer also shows cached input tokens, cache writes and reasoning tokens when the server reports them, such as `85k tokens in (60k cached), 592 out`.
+- AI requests now keep a stable prompt prefix across turns and task budgets, scope `prompt_cache_key` per repository, run read-only tool batches in parallel, cap repeated tool output, and deduplicate unchanged file reads within one run. Strict servers that reject optional OpenAI fields (`prompt_cache_key`, `max_completion_tokens`, `reasoning_effort`) are retried automatically without them. The line after an answer shows the cache hit ratio too, such as `85k tokens in (60k cached (71%), 3k cache write), 592 out`, including Anthropic-style split token counts.
+- `ai_max_steps` defaults to 15. Chat uses 15 rounds, explain and summary use 8, and commit drafts still use 4.
+- `ai_max_output_tokens` caps each reply at 4096 by default. `ai_prompt_cache` enables cache keys by default, and `ai_reasoning_effort = low` opts reasoning models into low effort for tool rounds and medium effort for the final answer. Each request field can be disabled for stricter OpenAI-compatible servers.
+
+### Removed
+- The optional `model_fast` setting. Every AI task now uses `model`.
 
 ### Fixed
 - A model that thinks for minutes before it writes no longer fails after 3 minutes: ezcode now waits up to 10 minutes of silence (`ai_timeout`), and the chat shows how long it has waited, such as `thinking… 2m 14s`. A request that times out is no longer retried, since the same request would wait just as long again.
