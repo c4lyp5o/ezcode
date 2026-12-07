@@ -73,15 +73,9 @@ pub const SLASH_CMDS: &[SlashCmd] = &[
         needs_arg: true,
     },
     SlashCmd {
-        name: "/new",
-        arg: "",
-        desc: "start a fresh chat (keeps saved notes)",
-        needs_arg: false,
-    },
-    SlashCmd {
         name: "/clear",
         arg: "",
-        desc: "clear chat (same as /new)",
+        desc: "start a fresh chat (keeps saved notes)",
         needs_arg: false,
     },
 ];

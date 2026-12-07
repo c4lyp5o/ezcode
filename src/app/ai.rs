@@ -406,7 +406,7 @@ impl App {
             return;
         }
         let prompt = match text.as_str() {
-            "/clear" | "/new" => {
+            "/clear" => {
                 match memory::clear_chat(&self.root, self.chat.saved_revision) {
                     Ok(latest) => self.memory = latest,
                     Err(e) => {

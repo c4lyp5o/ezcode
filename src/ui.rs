@@ -1282,7 +1282,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("U", "undo the last AI edit you applied"),
             ("1-9", "jump to a path:line in the answer"),
             ("Esc  Ctrl-C", "leave the input / cancel a run"),
-            ("/review  /explain", "chat commands, plus /summary /new"),
+            ("/review  /explain", "chat commands, plus /summary /clear"),
         ],
     ),
     (
@@ -1588,9 +1588,9 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     if c.items.is_empty() {
         let can_run = c.cfg.as_ref().is_some_and(|a| a.run_commands);
         let hint = if can_run {
-            "Ask about the code or the diff. Try /review, /explain, /summary, and /new to start over. The AI can read files, search and inspect git history, and run commands such as tests after you press y."
+            "Ask about the code or the diff. Try /review, /explain, /summary, and /clear to start over. The AI can read files, search and inspect git history, and run commands such as tests after you press y."
         } else {
-            "Ask about the code or the diff. Try /review, /explain, /summary, and /new to start over. The AI can read files, search and inspect git history (read-only)."
+            "Ask about the code or the diff. Try /review, /explain, /summary, and /clear to start over. The AI can read files, search and inspect git history (read-only)."
         };
         for l in chat::wrap(hint, w) {
             lines.push(Line::styled(l, Style::new().fg(p.mute)));

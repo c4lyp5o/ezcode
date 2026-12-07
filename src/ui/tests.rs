@@ -2684,8 +2684,8 @@ fn ai_runs_a_command_only_after_y_or_an_allowlist_match() {
             commands: allow.iter().map(|s| s.to_string()).collect(),
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         });
-        // the last scenario's chat is restored from disk; /new starts clean
-        app.chat_send("/new".into());
+        // the last scenario's chat is restored from disk; /clear starts clean
+        app.chat_send("/clear".into());
         assert!(app.chat.msgs.is_empty() && app.chat.items.is_empty());
         app.chat_send("are the tests green?".into());
         let start = std::time::Instant::now();
@@ -2879,7 +2879,7 @@ fn a_silent_model_times_out_once_and_cancel_stops_at_once() {
     let (url, seen) = silent_llm();
     let mut app = App::new(d.to_path_buf());
     app.chat.cfg = Some(cfg(url, 1));
-    app.chat_send("/new".into());
+    app.chat_send("/clear".into());
     app.chat_send("hello?".into());
     let start = std::time::Instant::now();
     while app.chat.busy && start.elapsed().as_secs() < 20 {
@@ -3138,7 +3138,7 @@ fn slash_command_list_filters_completes_runs_and_clicks() {
             && s.contains("▸ /review")
             && s.contains("/compact [focus]")
             && s.contains("/remember <note>")
-            && s.contains("/new"),
+            && s.contains("/clear"),
         "{s}"
     );
     assert_eq!(app.chat.slash_rows.len(), chat::SLASH_CMDS.len());
@@ -3210,7 +3210,7 @@ fn slash_command_list_filters_completes_runs_and_clicks() {
     app.key(KeyCode::Char('/').into());
     let new_idx = chat::SLASH_CMDS
         .iter()
-        .position(|c| c.name == "/new")
+        .position(|c| c.name == "/clear")
         .unwrap();
     for _ in 0..new_idx {
         app.key(KeyCode::Down.into());
@@ -3218,7 +3218,7 @@ fn slash_command_list_filters_completes_runs_and_clicks() {
     let mut tiny = Terminal::new(TestBackend::new(80, 10)).unwrap();
     tiny.draw(|f| draw(f, &mut app)).unwrap();
     let ts = screen(&tiny);
-    assert!(ts.contains("▸ /new"), "{ts}");
+    assert!(ts.contains("▸ /clear"), "{ts}");
 
     app.chat_send("/forget all".into());
 }

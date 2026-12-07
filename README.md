@@ -337,7 +337,7 @@ when you press `y`. It can also ask to run a command, such as your tests: see
 
 The chat is saved for each repository. When you open ezcode again, it comes back, and it is
 sent along with your next question so the AI remembers it. Type `/` in the chat box to pick
-from the command list (`↑`/`↓`, `Tab`, `Enter`, or click). `/new` starts over: it clears the
+from the command list (`↑`/`↓`, `Tab`, `Enter`, or click). `/clear` starts over: it clears the
 chat and its summary of earlier turns, and keeps your saved notes.
 
 ezcode keeps folder memory in your config directory and shares it across worktrees of the
@@ -513,7 +513,7 @@ change. Delete a file to reset it.
 |---|---|
 | `.git/ezcode-viewed` | Which files you marked reviewed |
 | `.git/ezcode-notes.json` | Your notes, and the AI's |
-| `.git/ezcode-chat.json` | Your AI chat history for this repository (`/new` resets it) |
+| `.git/ezcode-chat.json` | Your AI chat history for this repository (`/clear` resets it) |
 | `.git/ezcode-review.md` | The notes you last copied with `M` |
 
 The list of repositories you trusted to run a formatter is `trusted-repos`, next to your
