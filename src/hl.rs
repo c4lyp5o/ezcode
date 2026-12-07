@@ -6,6 +6,10 @@ use syntect::highlighting::{HighlightState, Highlighter as SynHighlighter, Theme
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
+/// Lines longer than this (in bytes) are shown without syntax colours. Minified bundles
+/// carry lines of 100k+ characters, and highlighting one can take minutes.
+const MAX_HL_LINE: usize = 2_000;
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct LineState {
     parse: ParseState,
@@ -72,6 +76,9 @@ impl Highlighter {
     }
 
     fn step_line(&self, h: &mut HighlightLines, line_no_nl: &str, fallback_fg: Color) -> Vec<Seg> {
+        if line_no_nl.len() > MAX_HL_LINE {
+            return vec![(fallback_fg, clean(line_no_nl))];
+        }
         let mut with_nl = String::with_capacity(line_no_nl.len() + 1);
         with_nl.push_str(line_no_nl);
         with_nl.push('\n');
@@ -197,6 +204,10 @@ impl Highlighter {
         let mut out = Vec::with_capacity(lines.len());
         let fallback_fg = Self::fallback_fg(mode);
         for l in LinesWithEndings::from(&joined) {
+            if l.len() > MAX_HL_LINE {
+                out.push(vec![(fallback_fg, l.trim_end_matches('\n').to_string())]);
+                continue;
+            }
             let segs = match h.highlight_line(l, &self.ss) {
                 Ok(r) => r
                     .into_iter()
@@ -372,5 +383,25 @@ mod tests {
         );
         let (full, _) = h.lines_stateful("src/lib.rs", &raw, ThemeMode::Dark);
         assert_eq!(inc, full);
+    }
+
+    #[test]
+    fn very_long_lines_stay_plain_and_fast() {
+        let h = Highlighter::new();
+        let long = format!("var a=1;{}", "x=f(a,\"s\")+[1,2];".repeat(20_000));
+        let t = std::time::Instant::now();
+        let out = h.lines(
+            "app.min.js",
+            &["let x = 1;", &long, "let y = 2;"],
+            ThemeMode::Dark,
+        );
+        assert!(t.elapsed().as_secs() < 2, "took {:?}", t.elapsed());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].len(), 1, "one plain segment");
+        assert_eq!(out[1][0].1, long);
+        assert!(
+            out[0].len() > 1 && out[2].len() > 1,
+            "short lines keep colours"
+        );
     }
 }
