@@ -15,6 +15,152 @@ pub enum Item {
     Info(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashCmd {
+    pub name: &'static str,
+    pub arg: &'static str,
+    pub desc: &'static str,
+    pub needs_arg: bool,
+}
+
+pub const SLASH_CMDS: &[SlashCmd] = &[
+    SlashCmd {
+        name: "/review",
+        arg: "",
+        desc: "review changes and flag bugs",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/explain",
+        arg: "",
+        desc: "explain the change in view",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/summary",
+        arg: "",
+        desc: "summarize all current changes",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort",
+        arg: "[level]",
+        desc: "cycle or set reasoning effort",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/compact",
+        arg: "[focus]",
+        desc: "summarize chat into folder memory",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/memory",
+        arg: "",
+        desc: "show saved folder memory",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/remember",
+        arg: "<note>",
+        desc: "save a fact to folder memory",
+        needs_arg: true,
+    },
+    SlashCmd {
+        name: "/forget",
+        arg: "<item>",
+        desc: "remove a folder memory item",
+        needs_arg: true,
+    },
+    SlashCmd {
+        name: "/new",
+        arg: "",
+        desc: "start a fresh chat (keeps memory)",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/clear",
+        arg: "",
+        desc: "clear chat (same as /new)",
+        needs_arg: false,
+    },
+];
+
+pub const EFFORT_CMDS: &[SlashCmd] = &[
+    SlashCmd {
+        name: "/effort off",
+        arg: "",
+        desc: "omit reasoning_effort (server default)",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort low",
+        arg: "",
+        desc: "fast tool rounds, medium final answer",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort medium",
+        arg: "",
+        desc: "balanced reasoning on every round",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort high",
+        arg: "",
+        desc: "deep reasoning on every round",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort xhigh",
+        arg: "",
+        desc: "maximum reasoning (falls back to high)",
+        needs_arg: false,
+    },
+];
+
+/// Display label and 0..=4 notch count for the AI header effort lever.
+pub fn effort_meter(effort: Option<&str>) -> (&'static str, usize) {
+    match effort.map(|e| e.to_ascii_lowercase()).as_deref() {
+        None => ("off", 0),
+        Some("minimal") => ("minimal", 1),
+        Some("low") => ("low", 1),
+        Some("medium") => ("medium", 2),
+        Some("high") => ("high", 3),
+        Some("xhigh") => ("xhigh", 4),
+        Some(_) => ("medium", 2),
+    }
+}
+
+/// Matching `/` commands while typing a command token or `/effort <level>`.
+pub fn slash_matches(input: &str) -> Vec<&'static SlashCmd> {
+    if !input.starts_with('/') {
+        return Vec::new();
+    }
+    let q = input.to_ascii_lowercase();
+    if let Some(rest) = q.strip_prefix("/effort")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let arg = rest.trim();
+        return EFFORT_CMDS
+            .iter()
+            .filter(|c| {
+                c.name
+                    .strip_prefix("/effort ")
+                    .unwrap_or("")
+                    .starts_with(arg)
+            })
+            .collect();
+    }
+    if input.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    SLASH_CMDS
+        .iter()
+        .filter(|c| c.name.starts_with(&q))
+        .collect()
+}
+
 /// Transcript item and source line of a collapsible code block.
 pub type BlockId = (usize, usize);
 
@@ -88,6 +234,11 @@ pub struct Chat {
     /// screen row of the input line, and of each visible `[n] path:line` ref (for clicks)
     pub input_row: u16,
     pub ref_rows: Vec<(u16, usize)>,
+    /// highlighted index and visible `(row, match_idx)` rows of the `/` command menu
+    pub slash_sel: usize,
+    pub slash_rows: Vec<(u16, usize)>,
+    /// clickable `[x0, x1)` column span of the effort lever on the AI panel's top border
+    pub effort_cols: Option<(u16, u16)>,
 }
 
 impl Chat {
@@ -113,6 +264,9 @@ impl Chat {
             rect: Default::default(),
             input_row: 0,
             ref_rows: vec![],
+            slash_sel: 0,
+            slash_rows: vec![],
+            effort_cols: None,
         }
     }
 
@@ -179,7 +333,7 @@ pub fn save(root: &std::path::Path, chat: &Chat) {
     let start = saved_items.len().saturating_sub(80);
     let items: Vec<Value> = saved_items[start..].to_vec();
     let mut msgs = chat.msgs.clone();
-    crate::llm::compact(&mut msgs);
+    crate::llm::compact_for_save(&mut msgs);
     let refs: Vec<Value> = chat
         .refs
         .iter()

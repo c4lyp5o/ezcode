@@ -8,6 +8,7 @@ mod fmt;
 mod git;
 mod hl;
 mod llm;
+mod memory;
 mod notes;
 mod propose;
 mod run;

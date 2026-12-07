@@ -1,12 +1,49 @@
 use crate::git::{self, Base};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
-const MAX_OUT: usize = 24_000;
+const MAX_OUT: usize = 12_000;
+
+#[derive(Default)]
+pub struct ReadCache {
+    seen: Mutex<HashMap<(String, u64), usize>>,
+}
+
+impl ReadCache {
+    fn insert(&self, request: &Value, hash: u64, msg_idx: usize) -> bool {
+        let Ok(mut seen) = self.seen.lock() else {
+            return true;
+        };
+        let key = (request.to_string(), hash);
+        if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(key) {
+            e.insert(msg_idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn evict_messages(&self, indices: &[usize]) {
+        if indices.is_empty() {
+            return;
+        }
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.retain(|_, idx| !indices.contains(idx));
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut seen) = self.seen.lock() {
+            seen.clear();
+        }
+    }
+}
 
 /// Tool definitions sent to the model. `run_command` is offered only when `run_commands`.
-pub fn specs(run_commands: bool, has_command_output: bool) -> Value {
+pub fn specs(run_commands: bool) -> Value {
     let f = |name: &str, desc: &str, props: Value, req: Value| {
         json!({"type":"function","function":{"name":name,"description":desc,
             "parameters":{"type":"object","properties":props,"required":req}}})
@@ -14,9 +51,9 @@ pub fn specs(run_commands: bool, has_command_output: bool) -> Value {
     let mut all = json!([
         f(
             "read_file",
-            "Read a file from the repository with line numbers. Returns 80 lines by default (400 max); use start/end to page, or ranges to read several parts at once.",
-            json!({"path":{"type":"string"},"start":{"type":"integer","description":"1-based first line"},"end":{"type":"integer","description":"1-based last line"},
-                "ranges":{"type":"array","description":"several [start, end] line ranges, e.g. [[10,40],[200,230]]","items":{"type":"array","items":{"type":"integer"}}}}),
+            "Read a file with line numbers. Returns 40 lines by default (150 max); use 1-based start/end to page, or ranges such as [[10,40],[200,230]] to read several parts at once.",
+            json!({"path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},
+                "ranges":{"type":"array","items":{"type":"array","items":{"type":"integer"}}}}),
             json!(["path"])
         ),
         f(
@@ -34,13 +71,13 @@ pub fn specs(run_commands: bool, has_command_output: bool) -> Value {
         f(
             "search",
             "Search file contents with git grep (regex). Returns path:line:text matches.",
-            json!({"pattern":{"type":"string"},"path":{"type":"string","description":"optional path/dir to limit the search"},"ignore_case":{"type":"boolean"}}),
+            json!({"pattern":{"type":"string"},"path":{"type":"string"},"ignore_case":{"type":"boolean"}}),
             json!(["pattern"])
         ),
         f(
             "git_diff",
             "Show a unified diff. base: worktree (all changes vs HEAD, default), staged, unstaged, last_commit, branch (vs main/master merge-base). Untracked files are included in worktree, unstaged and branch.",
-            json!({"base":{"type":"string","enum":["worktree","staged","unstaged","last_commit","branch"]},"path":{"type":"string","description":"only this file"}}),
+            json!({"base":{"type":"string","enum":["worktree","staged","unstaged","last_commit","branch"]},"path":{"type":"string"}}),
             json!([])
         ),
         f(
@@ -59,13 +96,16 @@ pub fn specs(run_commands: bool, has_command_output: bool) -> Value {
     if run_commands && let Some(list) = all.as_array_mut() {
         list.push(f(
             "run_command",
-            "Run one program in the repository root, such as a test suite, build or linter, and get its exit code and output. The user approves each run first and may decline. One program with plain arguments: no shell, so no pipes, &&, ;, redirects or $VARS. Long successes return a tail and a log ID. Failures include diagnostics.",
-            json!({"command":{"type":"string","description":"the program and its arguments, e.g. `cargo test parser` or `bun test tests/qr.test.js`"}}),
+            "Run one program with plain args (no shell). User approves each run.",
+            json!({"command":{"type":"string"}}),
             json!(["command"]),
         ));
-        if has_command_output {
-            list.push(f("read_command_output", "Read a saved command preview by ID without rerunning it. The latest 8 previews are available this turn.", json!({"id":{"type":"integer"}}), json!(["id"])));
-        }
+        list.push(f(
+            "read_command_output",
+            "Read a saved command preview by ID without rerunning it. The latest 8 previews are available this turn.",
+            json!({"id":{"type":"integer"}}),
+            json!(["id"]),
+        ));
     }
     all
 }
@@ -492,12 +532,33 @@ fn redact_diff(root: Option<&Path>, raw: &str) -> String {
 
 /// Run one AI tool. Unless `allow_secrets`, gitignored and secret-looking files are
 /// refused, left out of search results, and hidden in diffs.
+#[cfg(test)]
 pub fn run_with(
     root: &Path,
     name: &str,
     args_json: &Value,
     default_base: &Base,
     allow_secrets: bool,
+) -> String {
+    run_with_cached(
+        root,
+        name,
+        args_json,
+        default_base,
+        allow_secrets,
+        &ReadCache::default(),
+        0,
+    )
+}
+
+pub fn run_with_cached(
+    root: &Path,
+    name: &str,
+    args_json: &Value,
+    default_base: &Base,
+    allow_secrets: bool,
+    reads: &ReadCache,
+    msg_idx: usize,
 ) -> String {
     let s = |k: &str| args_json.get(k).and_then(Value::as_str).map(str::to_string);
     let n = |k: &str| args_json.get(k).and_then(Value::as_u64);
@@ -527,8 +588,14 @@ pub fn run_with(
                 let (rel_path, text) = open_text(root, &path, allow_secrets)?;
                 let lines: Vec<&str> = text.lines().collect();
                 if let Some(rs) = args_json.get("ranges").and_then(Value::as_array) {
+                    let request = json!({"path": rel_path, "ranges": rs});
+                    if !reads.insert(&request, crate::config::fnv64(text.as_bytes()), msg_idx) {
+                        return Ok(format!(
+                            "already in context: {rel_path} requested ranges (unchanged)"
+                        ));
+                    }
                     let mut out = format!("{rel_path} ({} lines)\n", lines.len());
-                    let mut budget = 400usize;
+                    let mut budget = 150usize;
                     for r in rs {
                         let a = r.get(0).and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
                         let b = r.get(1).and_then(Value::as_u64).map_or(a, |b| b as usize);
@@ -545,16 +612,30 @@ pub fn run_with(
                         budget -= b + 1 - a;
                     }
                     if budget == 0 {
-                        out.push_str("…400-line limit reached; ask for fewer or smaller ranges\n");
+                        out.push_str("…150-line limit reached; ask for fewer or smaller ranges\n");
                     }
                     return Ok(out);
                 }
                 let start = n("start").unwrap_or(1).max(1) as usize;
                 let mut end = (n("end")
                     .map(|e| e as usize)
-                    .unwrap_or(start.saturating_add(79)))
-                .min(start.saturating_add(399))
+                    .unwrap_or(start.saturating_add(39)))
+                .min(start.saturating_add(149))
                 .min(lines.len());
+                let request = json!({"path": rel_path, "start": start, "end": end});
+                let take = end.checked_sub(start).map_or(0, |n| n + 1);
+                let window = lines
+                    .iter()
+                    .skip(start - 1)
+                    .take(take)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !reads.insert(&request, crate::config::fnv64(window.as_bytes()), msg_idx) {
+                    return Ok(format!(
+                        "already in context: {rel_path} lines {start}-{end} (unchanged)"
+                    ));
+                }
                 let mut out = format!("{rel_path} ({} lines)\n", lines.len());
                 for (i, l) in lines.iter().enumerate().take(end).skip(start - 1) {
                     // Reserve space for the continuation. A single long line must
@@ -782,7 +863,7 @@ mod tests {
     #[test]
     fn default_read_pages_preserve_continuation_and_explicit_ranges() {
         let root = std::env::current_dir().unwrap();
-        for (end, next) in [(None, 81), (Some(400), 401)] {
+        for (end, next) in [(None, 41), (Some(150), 151)] {
             let out = run_with(
                 &root,
                 "read_file",
@@ -792,6 +873,83 @@ mod tests {
             );
             assert!(out.contains(&format!("call again with start={next}")));
         }
+    }
+
+    #[test]
+    fn read_cache_deduplicates_unchanged_pages_and_notices_changes() {
+        let root = std::env::temp_dir().join(format!("ezcode-read-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lines.txt"), "one\ntwo\nthree\n").unwrap();
+        let args = json!({"path":"lines.txt","start":1,"end":2});
+        let cache = ReadCache::default();
+        let first = run_with_cached(&root, "read_file", &args, &Base::Worktree, true, &cache, 3);
+        let second = run_with_cached(&root, "read_file", &args, &Base::Worktree, true, &cache, 4);
+        assert!(first.contains("one") && !first.contains("three"));
+        assert_eq!(
+            second,
+            "already in context: lines.txt lines 1-2 (unchanged)"
+        );
+
+        // Evicting an unrelated message keeps slot 3 cached; evicting slot 3 lets it re-read.
+        cache.evict_messages(&[99]);
+        assert_eq!(
+            run_with_cached(&root, "read_file", &args, &Base::Worktree, true, &cache, 5),
+            "already in context: lines.txt lines 1-2 (unchanged)"
+        );
+        cache.evict_messages(&[3]);
+        assert!(
+            run_with_cached(&root, "read_file", &args, &Base::Worktree, true, &cache, 6)
+                .contains("one")
+        );
+
+        std::fs::write(root.join("lines.txt"), "ONE\ntwo\nthree\n").unwrap();
+        let changed = run_with_cached(&root, "read_file", &args, &Base::Worktree, true, &cache, 7);
+        assert!(changed.contains("ONE"));
+
+        let ranges = json!({"path":"lines.txt","ranges":[[1,1],[3,3]]});
+        assert!(
+            !run_with_cached(
+                &root,
+                "read_file",
+                &ranges,
+                &Base::Worktree,
+                true,
+                &cache,
+                8,
+            )
+            .starts_with("already in context")
+        );
+        assert_eq!(
+            run_with_cached(
+                &root,
+                "read_file",
+                &ranges,
+                &Base::Worktree,
+                true,
+                &cache,
+                9,
+            ),
+            "already in context: lines.txt requested ranges (unchanged)"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn command_tool_schema_stays_fixed_for_the_whole_run() {
+        let first = specs(true);
+        let second = specs(true);
+        assert_eq!(first, second);
+        let names: Vec<&str> = first
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"run_command") && names.contains(&"read_command_output"));
+        assert!(
+            specs(false).to_string().contains("read_file")
+                && !specs(false).to_string().contains("read_command_output")
+        );
     }
 
     #[test]

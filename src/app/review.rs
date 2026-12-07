@@ -276,7 +276,7 @@ impl App {
         self.notes_list.open = false;
         self.notes_list.picked.clear();
         self.fixing = Some(sent.clone());
-        self.chat_request(shown, propose::prompt(&sent), 12, false);
+        self.chat_request(shown, propose::prompt(&sent), 12);
         if !self.chat.busy {
             self.fixing = None;
         } else {
@@ -324,6 +324,7 @@ impl App {
             })
             .collect();
         let added = if sent.is_none() {
+            self.add_ai_memories(&text);
             self.add_ai_notes(&text)
         } else {
             0
@@ -388,6 +389,22 @@ impl App {
             && let Err(e) = notes::save(&self.root, &self.notes)
         {
             self.msg = format!("could not save notes: {e}");
+        }
+        added
+    }
+
+    pub(super) fn add_ai_memories(&mut self, text: &str) -> usize {
+        let mut added = 0;
+        for fact in memory::parse_ai(text) {
+            if let Some(saved) = self.memory.remember(&fact) {
+                self.chat
+                    .items
+                    .push(Item::Info(format!("remembered: {saved}")));
+                added += 1;
+            }
+        }
+        if added > 0 {
+            memory::save(&self.root, &self.memory);
         }
         added
     }

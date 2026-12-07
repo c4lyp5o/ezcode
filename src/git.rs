@@ -171,6 +171,21 @@ pub fn git_dir_file(root: &Path, name: &str) -> Option<std::path::PathBuf> {
     })
 }
 
+/// Shared git directory across worktrees of the same repository.
+pub fn common_git_dir(root: &Path) -> Option<std::path::PathBuf> {
+    git(root, &["rev-parse", "--git-common-dir"]).map(|s| {
+        let raw = Path::new(s.trim())
+            .components()
+            .collect::<std::path::PathBuf>();
+        let joined = if raw.is_absolute() {
+            raw
+        } else {
+            root.join(raw)
+        };
+        joined.canonicalize().unwrap_or(joined)
+    })
+}
+
 fn viewed_file(root: &Path) -> Option<std::path::PathBuf> {
     git_dir_file(root, "ezcode-viewed")
 }

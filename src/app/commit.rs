@@ -70,7 +70,7 @@ impl App {
 Reply with only the message inside a ```commit fenced block: a subject line in the imperative, at most 72 characters, \
 then a blank line and a short body only if it helps explain why. Follow the style of recent commits (git_log). No notes, edits or other text outside the block."
             .to_string();
-        self.chat_request("draft a commit message".into(), prompt, 4, true);
+        self.chat_request("draft a commit message".into(), prompt, 4);
         if self.chat.busy {
             self.commit_box.drafting = true;
             self.msg = "AI is drafting a message…".into();

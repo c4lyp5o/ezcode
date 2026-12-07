@@ -5,6 +5,7 @@ use crate::fmt;
 use crate::git::{self, Base, FileDiff, Kind, Seg};
 use crate::hl::Highlighter;
 use crate::llm::{self, Ev};
+use crate::memory::{self, Memory};
 use crate::notes::{self, Note};
 use crate::propose::{self, Proposal};
 use crate::theme::{Palette, ThemeMode};
@@ -162,6 +163,7 @@ pub struct App {
     pub quit: bool,
     pub hl: Highlighter,
     pub chat: Chat,
+    pub memory: Memory,
     last_check: Instant,
     /// target armed by `confirm_twice`, waiting for the same key again
     confirm: Option<(String, String)>,
@@ -218,6 +220,7 @@ impl App {
         let viewed = git::load_viewed(&root);
         let saved_notes = notes::load(&root);
         let saved_chat = Chat::load(&root, ai_cfg);
+        let saved_memory = memory::load(&root);
         let mut a = App {
             branch: git::branch_name(&root),
             cfg,
@@ -255,6 +258,7 @@ impl App {
             quit: false,
             hl: Highlighter::new(),
             chat: saved_chat,
+            memory: saved_memory,
             last_check: Instant::now(),
             confirm: None,
             compare: None,
@@ -853,6 +857,14 @@ impl App {
                 self.chat.open = !self.chat.open;
                 self.chat.typing = false;
             }
+            KeyCode::Char('E') => {
+                self.chat.open = true;
+                self.cycle_effort();
+            }
+            KeyCode::Char('e') if ctrl => {
+                self.chat.open = true;
+                self.cycle_effort();
+            }
             KeyCode::Char('e') if self.view == View::Diff => self.chat_send("/explain".into()),
             KeyCode::Char('R') => self.chat_send("/review".into()),
             KeyCode::Char(c @ '1'..='9') if self.chat.open && !self.chat.refs.is_empty() => {
@@ -898,11 +910,27 @@ impl App {
             KeyCode::Char('r') => {
                 let old_theme = self.theme;
                 let prev_cfg_theme = self.cfg.theme;
+                let cur_effort = self
+                    .chat
+                    .cfg
+                    .as_ref()
+                    .and_then(|c| c.reasoning_effort.clone());
+                let prev_cfg_effort = self
+                    .cfg
+                    .ai
+                    .as_ref()
+                    .and_then(|c| c.reasoning_effort.clone());
                 self.cfg = AppConfig::load(&self.root);
                 if self.theme == prev_cfg_theme {
                     self.theme = self.cfg.theme;
                 }
-                self.chat.cfg = self.cfg.ai.clone();
+                let mut next_ai = self.cfg.ai.clone();
+                if let Some(ai) = &mut next_ai
+                    && ai.reasoning_effort == prev_cfg_effort
+                {
+                    ai.reasoning_effort = cur_effort;
+                }
+                self.chat.cfg = next_ai;
                 self.reload(true);
                 if self.theme != old_theme {
                     self.hl.diff(&mut self.files, self.theme);

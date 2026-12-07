@@ -5,6 +5,14 @@ use super::*;
 impl App {
     pub(super) fn chat_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let slash = if self.chat.busy {
+            Vec::new()
+        } else {
+            chat::slash_matches(&self.chat.input)
+        };
+        if !slash.is_empty() && self.chat.slash_sel >= slash.len() {
+            self.chat.slash_sel = 0;
+        }
         match k.code {
             KeyCode::Esc => self.chat.typing = false,
             KeyCode::Char('c') if ctrl => {
@@ -14,11 +22,50 @@ impl App {
                     self.chat.typing = false;
                 }
             }
-            KeyCode::Char('u') if ctrl => self.chat.input.clear(),
+            KeyCode::Up if !slash.is_empty() => {
+                self.chat.slash_sel = (self.chat.slash_sel + slash.len() - 1) % slash.len();
+            }
+            KeyCode::Down if !slash.is_empty() => {
+                self.chat.slash_sel = (self.chat.slash_sel + 1) % slash.len();
+            }
+            KeyCode::Char('p') if ctrl && !slash.is_empty() => {
+                self.chat.slash_sel = (self.chat.slash_sel + slash.len() - 1) % slash.len();
+            }
+            KeyCode::Char('n') if ctrl && !slash.is_empty() => {
+                self.chat.slash_sel = (self.chat.slash_sel + 1) % slash.len();
+            }
+            KeyCode::Char('e') if ctrl => self.cycle_effort(),
+            KeyCode::Char('u') if ctrl => {
+                self.chat.input.clear();
+                self.chat.slash_sel = 0;
+            }
             KeyCode::Char('w') if ctrl => {
                 let t = self.chat.input.trim_end().len();
                 let cut = self.chat.input[..t].rfind(' ').map_or(0, |i| i + 1);
                 self.chat.input.truncate(cut);
+                self.chat.slash_sel = 0;
+            }
+            KeyCode::Tab if !slash.is_empty() => {
+                let cmd = slash[self.chat.slash_sel];
+                if cmd.needs_arg
+                    || (self.chat.input.eq_ignore_ascii_case(cmd.name) && !cmd.arg.is_empty())
+                {
+                    self.chat.input = format!("{} ", cmd.name);
+                    self.chat.slash_sel = if cmd.name == "/effort" {
+                        self.current_effort_idx()
+                    } else {
+                        0
+                    };
+                } else if self.chat.input.eq_ignore_ascii_case(cmd.name) && slash.len() > 1 {
+                    self.chat.slash_sel = (self.chat.slash_sel + 1) % slash.len();
+                    self.chat.input = slash[self.chat.slash_sel].name.to_string();
+                } else {
+                    self.chat.input = cmd.name.to_string();
+                    self.chat.slash_sel = 0;
+                }
+            }
+            KeyCode::BackTab if !slash.is_empty() => {
+                self.chat.slash_sel = (self.chat.slash_sel + slash.len() - 1) % slash.len();
             }
             KeyCode::Tab => self.chat.folds.select_next(false),
             KeyCode::BackTab => self.chat.folds.select_next(true),
@@ -34,23 +81,111 @@ impl App {
             }
             KeyCode::Backspace => {
                 self.chat.input.pop();
+                self.chat.slash_sel = 0;
             }
             KeyCode::PageUp => self.chat.scroll += 8,
             KeyCode::PageDown => self.chat.scroll = self.chat.scroll.saturating_sub(8),
             KeyCode::Enter => {
-                if self.chat.busy && self.chat.input.trim().is_empty() {
+                if !self.chat.busy && !slash.is_empty() {
+                    let sel = self.chat.slash_sel;
+                    self.slash_pick(sel);
+                } else if self.chat.busy && self.chat.input.trim().is_empty() {
                     self.chat.wrap.store(true, Ordering::Relaxed);
                     self.msg = "the AI will answer with what it has after this step".into();
                 } else if self.chat.busy {
                     self.msg = "AI is working — Enter on an empty line makes it answer now".into();
                 } else if !self.chat.input.trim().is_empty() {
                     let t = std::mem::take(&mut self.chat.input);
+                    self.chat.slash_sel = 0;
                     self.chat_send(t);
                 }
             }
-            KeyCode::Char(c) if !ctrl => self.chat.input.push(c),
+            KeyCode::Char(c) if !ctrl => {
+                self.chat.input.push(c);
+                self.chat.slash_sel = if self.chat.input.eq_ignore_ascii_case("/effort ") {
+                    self.current_effort_idx()
+                } else {
+                    0
+                };
+            }
             _ => {}
         }
+    }
+
+    pub(super) fn slash_pick(&mut self, idx: usize) {
+        let slash = chat::slash_matches(&self.chat.input);
+        let Some(cmd) = slash.get(idx).copied() else {
+            return;
+        };
+        self.chat.slash_sel = 0;
+        if cmd.needs_arg {
+            self.chat.input = format!("{} ", cmd.name);
+            self.chat.typing = true;
+        } else {
+            self.chat.input.clear();
+            self.chat_send(cmd.name.to_string());
+        }
+    }
+
+    fn current_effort_idx(&self) -> usize {
+        match self
+            .chat
+            .cfg
+            .as_ref()
+            .and_then(|c| c.reasoning_effort.as_deref())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None => 0,
+            Some("minimal" | "low") => 1,
+            Some("medium") => 2,
+            Some("high") => 3,
+            Some("xhigh") => 4,
+            Some(_) => 2,
+        }
+    }
+
+    pub fn cycle_effort(&mut self) {
+        let Some(cfg) = &mut self.chat.cfg else {
+            self.msg = "AI is not configured — see README to set model and api_key".into();
+            return;
+        };
+        cfg.reasoning_effort = match cfg
+            .reasoning_effort
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None => Some("low".into()),
+            Some("minimal" | "low") => Some("medium".into()),
+            Some("medium") => Some("high".into()),
+            Some("high") => Some("xhigh".into()),
+            Some(_) => None,
+        };
+        self.msg = effort_status(cfg.reasoning_effort.as_deref());
+    }
+
+    pub fn set_effort(&mut self, raw: &str) {
+        let Some(cfg) = &mut self.chat.cfg else {
+            self.msg = "AI is not configured — see README to set model and api_key".into();
+            return;
+        };
+        let arg = raw.trim().to_ascii_lowercase();
+        if arg.is_empty() {
+            self.cycle_effort();
+            return;
+        }
+        match arg.as_str() {
+            "off" | "none" | "0" | "default" => cfg.reasoning_effort = None,
+            "minimal" | "low" | "medium" | "high" | "xhigh" => {
+                cfg.reasoning_effort = Some(arg);
+            }
+            _ => {
+                self.msg = "usage: /effort [off | low | medium | high | xhigh]".into();
+                return;
+            }
+        }
+        self.msg = effort_status(cfg.reasoning_effort.as_deref());
     }
 
     pub(super) fn cursor_line(&self) -> Option<u32> {
@@ -175,6 +310,69 @@ impl App {
     pub fn chat_send(&mut self, text: String) {
         self.chat.open = true;
         let text = text.trim().to_string();
+        if text.eq_ignore_ascii_case("/memory") {
+            self.chat.items.push(Item::Info(self.memory.display()));
+            self.chat.scroll = 0;
+            return;
+        }
+        if let Some(arg) = text
+            .strip_prefix("/effort")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        {
+            self.set_effort(arg);
+            return;
+        }
+        if let Some(arg) = text
+            .strip_prefix("/remember")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        {
+            let note = arg.trim();
+            if note.is_empty() {
+                self.msg = "usage: /remember <project fact or preference>".into();
+                return;
+            }
+            match self.memory.remember(note) {
+                Some(saved) => {
+                    memory::save(&self.root, &self.memory);
+                    self.chat
+                        .items
+                        .push(Item::Info(format!("remembered: {saved}")));
+                    self.chat.scroll = 0;
+                    self.msg = "saved to folder memory".into();
+                }
+                None => self.msg = "already in folder memory".into(),
+            }
+            return;
+        }
+        if let Some(arg) = text
+            .strip_prefix("/forget")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        {
+            let query = arg.trim();
+            if query.is_empty() {
+                self.msg = "usage: /forget <number | text | all> (see /memory)".into();
+                return;
+            }
+            let removed = self.memory.forget(query);
+            if removed > 0 {
+                memory::save(&self.root, &self.memory);
+                self.chat.items.push(Item::Info(format!(
+                    "removed {removed} memory item(s) for this folder"
+                )));
+                self.chat.scroll = 0;
+                self.msg = format!("removed {removed} memory item(s)");
+            } else {
+                self.msg = "no matching folder memory found".into();
+            }
+            return;
+        }
+        if let Some(arg) = text
+            .strip_prefix("/compact")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        {
+            self.compact_chat(text.clone(), arg.trim().to_string());
+            return;
+        }
         let prompt = match text.as_str() {
             "/clear" | "/new" => {
                 self.chat.items.clear();
@@ -182,7 +380,11 @@ impl App {
                 self.chat.msgs.clear();
                 self.chat.refs.clear();
                 chat::clear_saved(&self.root);
-                self.msg = "chat cleared".into();
+                self.msg = if self.memory.is_empty() {
+                    "chat cleared".into()
+                } else {
+                    "chat cleared (folder memory kept — /memory to view)".into()
+                };
                 return;
             }
             "/review" => llm::REVIEW_PROMPT.to_string(),
@@ -193,16 +395,14 @@ impl App {
         // tool-round budgets by task; ai_max_steps is the ceiling
         let steps = match text.as_str() {
             "/review" => usize::MAX,
-            "/explain" | "/summary" => 12,
-            _ => 30,
+            "/explain" | "/summary" => 8,
+            _ => 15,
         };
-        let fast = matches!(text.as_str(), "/explain" | "/summary");
-        self.chat_request(text, prompt, steps, fast);
+        self.chat_request(text, prompt, steps);
     }
 
     /// Send `prompt` to the AI; the chat shows `text` as the user's message.
-    /// `fast` uses `model_fast` when it is set, for light tasks.
-    pub(super) fn chat_request(&mut self, text: String, prompt: String, steps: usize, fast: bool) {
+    pub(super) fn chat_request(&mut self, text: String, prompt: String, steps: usize) {
         if !self.chat.busy {
             self.run_text.clear();
         }
@@ -221,23 +421,25 @@ impl App {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let sys = llm::system_prompt(&repo, &self.branch, budget, cfg.run_commands);
-        if msgs.is_empty() {
-            msgs.push(json!({"role": "system", "content": sys}));
-        } else if msgs[0].get("role").and_then(|r| r.as_str()) == Some("system") {
-            msgs[0]["content"] = json!(sys);
-        }
         let ask = format!(
             "{prompt}\n\n(Budget for this request: {budget} rounds of tool calls.){}",
             self.chat_context()
         );
         msgs.push(json!({"role": "user", "content": ask}));
+        llm::trim_prior_turns(&mut msgs);
+        let sys = llm::system_prompt(
+            &repo,
+            &self.branch,
+            &self.memory.prompt_block(),
+            cfg.run_commands,
+        );
+        if msgs.first().and_then(|m| m["role"].as_str()) == Some("system") {
+            msgs[0]["content"] = json!(sys);
+        } else {
+            msgs.insert(0, json!({"role": "system", "content": sys}));
+        }
         let mut cfg = cfg;
         cfg.max_steps = budget;
-        if fast && let Some(m) = cfg.model_fast.clone() {
-            cfg.model = m;
-        }
-        llm::compact(&mut msgs);
         self.chat.items.push(Item::User(text));
         self.chat.refs.clear();
         self.chat.scroll = 0;
@@ -258,6 +460,62 @@ impl App {
                 cancel: self.chat.cancel.clone(),
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
+                branch: self.branch.clone(),
+                memory: self.memory.clone(),
+            },
+        );
+    }
+
+    pub(super) fn compact_chat(&mut self, shown: String, focus: String) {
+        if self.chat.busy {
+            self.msg = "AI is working — Ctrl-C cancels".into();
+            return;
+        }
+        let turns = llm::turn_count(&self.chat.msgs);
+        if turns == 0 {
+            self.msg = "nothing to compact yet".into();
+            return;
+        }
+        let Some(cfg) = self.chat.cfg.clone() else {
+            let first_user = self
+                .chat
+                .msgs
+                .iter()
+                .position(|m| m["role"] == "user")
+                .unwrap_or(0);
+            llm::record_turns_locally(&self.chat.msgs[first_user..], &mut self.memory);
+            memory::save(&self.root, &self.memory);
+            self.chat.msgs.clear();
+            chat::save(&self.root, &self.chat);
+            self.chat.items.push(Item::Info(format!(
+                "compacted {turns} turn(s) locally into folder memory (/memory to view)"
+            )));
+            self.chat.scroll = 0;
+            self.msg = "compacted chat into folder memory".into();
+            return;
+        };
+        self.run_text.clear();
+        self.chat.items.push(Item::User(shown));
+        self.chat.scroll = 0;
+        self.chat.busy = true;
+        self.chat.started = Instant::now();
+        self.chat.last_ev = Instant::now();
+        self.chat.cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.chat.wrap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.chat.rx = Some(rx);
+        llm::spawn_compact(
+            cfg,
+            self.root.clone(),
+            self.chat.msgs.clone(),
+            focus,
+            tx,
+            llm::Controls {
+                cancel: self.chat.cancel.clone(),
+                wrap: self.chat.wrap.clone(),
+                owned: self.chat.owned.clone(),
+                branch: self.branch.clone(),
+                memory: self.memory.clone(),
             },
         );
     }
@@ -296,6 +554,10 @@ impl App {
                     .items
                     .push(Item::Info(llm::stats(rounds, elapsed, usage))),
                 Ev::Info(s) => self.chat.items.push(Item::Info(s)),
+                Ev::Memory(mem) => {
+                    self.memory = mem;
+                    memory::save(&self.root, &self.memory);
+                }
                 Ev::Ask(ask) => {
                     self.chat.live = false;
                     self.run_ask = Some(ask);
@@ -386,5 +648,13 @@ impl App {
         self.scroll = (line as usize).saturating_sub(4);
         self.focus = Focus::Content;
         self.clamp();
+    }
+}
+
+fn effort_status(effort: Option<&str>) -> String {
+    match effort {
+        None => "reasoning effort: off".into(),
+        Some("low") => "reasoning effort: low (medium on final answer)".into(),
+        Some(lvl) => format!("reasoning effort: {lvl}"),
     }
 }

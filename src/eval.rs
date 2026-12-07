@@ -115,7 +115,7 @@ fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
         ..cfg.clone()
     };
     let root = make_repo(c);
-    let sys = llm::system_prompt(c.name, "master", cfg.max_steps, cfg.run_commands);
+    let sys = llm::system_prompt(c.name, "master", "", cfg.run_commands);
     let user = format!(
         "{}\n\n[IDE context]\nDiff base: all changes vs HEAD. Changed files (1): M {}\n",
         llm::REVIEW_PROMPT,
@@ -157,7 +157,7 @@ fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
                 let _ = ask.reply.send(false);
             }
             Ev::Stats(_, _, u) => usage = u,
-            Ev::Delta(_) | Ev::Info(_) => {}
+            Ev::Delta(_) | Ev::Info(_) | Ev::Memory(_) => {}
         }
     }
     let secs = started.elapsed().as_secs_f64();
