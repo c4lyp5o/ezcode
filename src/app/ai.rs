@@ -51,11 +51,7 @@ impl App {
                     || (self.chat.input.eq_ignore_ascii_case(cmd.name) && !cmd.arg.is_empty())
                 {
                     self.chat.input = format!("{} ", cmd.name);
-                    self.chat.slash_sel = if cmd.name == "/effort" {
-                        self.current_effort_idx()
-                    } else {
-                        0
-                    };
+                    self.chat.slash_sel = self.choice_sel(cmd.name);
                 } else if self.chat.input.eq_ignore_ascii_case(cmd.name) && slash.len() > 1 {
                     self.chat.slash_sel = (self.chat.slash_sel + 1) % slash.len();
                     self.chat.input = slash[self.chat.slash_sel].name.to_string();
@@ -102,10 +98,9 @@ impl App {
             }
             KeyCode::Char(c) if !ctrl => {
                 self.chat.input.push(c);
-                self.chat.slash_sel = if self.chat.input.eq_ignore_ascii_case("/effort ") {
-                    self.current_effort_idx()
-                } else {
-                    0
+                self.chat.slash_sel = match self.chat.input.strip_suffix(' ') {
+                    Some(cmd) if !cmd.contains(' ') => self.choice_sel(cmd),
+                    _ => 0,
                 };
             }
             _ => {}
@@ -125,6 +120,48 @@ impl App {
             self.chat.input.clear();
             self.chat_send(cmd.name.to_string());
         }
+    }
+
+    /// The choice to preselect when `/effort` or `/context` opens its list: the current one.
+    fn choice_sel(&self, cmd: &str) -> usize {
+        if cmd.eq_ignore_ascii_case("/effort") {
+            return self.current_effort_idx();
+        }
+        if !cmd.eq_ignore_ascii_case("/context") {
+            return 0;
+        }
+        let current = self
+            .chat
+            .cfg
+            .as_ref()
+            .map_or(llm::DEFAULT_CONTEXT, |c| c.context);
+        let label = format!("/context {}", llm::context_label(current));
+        chat::CONTEXT_CMDS
+            .iter()
+            .position(|c| c.name == label)
+            .unwrap_or(0)
+    }
+
+    /// `/context` shows the model's context window, `/context 128k` sets it for this session.
+    pub fn set_context(&mut self, raw: &str) {
+        let Some(cfg) = &mut self.chat.cfg else {
+            self.msg = "AI is not configured — see README to set model and api_key".into();
+            return;
+        };
+        let arg = raw.trim();
+        if !arg.is_empty() {
+            match llm::parse_context(arg) {
+                Some(tokens) => cfg.context = tokens,
+                None => {
+                    self.msg = "usage: /context <size>, such as 128k or 1m".into();
+                    return;
+                }
+            }
+        }
+        self.msg = format!(
+            "context window {}: ezcode keeps each request to about half (ai_context keeps it)",
+            llm::context_label(cfg.context)
+        );
     }
 
     fn current_effort_idx(&self) -> usize {
@@ -321,6 +358,13 @@ impl App {
             return;
         }
         if let Some(arg) = text
+            .strip_prefix("/context")
+            .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        {
+            self.set_context(arg);
+            return;
+        }
+        if let Some(arg) = text
             .strip_prefix("/effort")
             .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
         {
@@ -419,6 +463,7 @@ impl App {
                 self.chat.folds = Default::default();
                 self.chat.msgs.clear();
                 self.chat.refs.clear();
+                self.chat.context_used = None;
                 self.msg = if self.memory.notes.is_empty() {
                     "chat cleared".into()
                 } else {
@@ -534,6 +579,8 @@ impl App {
         if !self.refresh_memory() {
             return;
         }
+        // the history is about to shrink, so the last measured size no longer holds
+        self.chat.context_used = None;
         let Some(cfg) = self.chat.cfg.clone() else {
             let mut next = self.memory.clone();
             llm::record_turns_locally(&self.chat.msgs, &mut next);
@@ -604,10 +651,14 @@ impl App {
                     self.chat.live = false;
                     self.chat.items.push(Item::Tool(l));
                 }
-                Ev::Stats(rounds, elapsed, usage) => self
-                    .chat
-                    .items
-                    .push(Item::Info(llm::stats(rounds, elapsed, usage))),
+                Ev::Stats(rounds, elapsed, usage) => {
+                    if let Some(tokens) = usage.last_prompt() {
+                        self.chat.context_used = Some(tokens);
+                    }
+                    self.chat
+                        .items
+                        .push(Item::Info(llm::stats(rounds, elapsed, usage)));
+                }
                 Ev::Info(s) => self.chat.items.push(Item::Info(s)),
                 Ev::Ask(ask) => {
                     self.chat.live = false;

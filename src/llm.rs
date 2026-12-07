@@ -55,12 +55,77 @@ const MAX_PARALLEL_TOOLS: usize = 8;
 const OLD_TOOL_KEEP: usize = 400;
 const OLD_TOOL_SUFFIX: &str = "\n…[older tool output trimmed; call the tool again if you need it]";
 const IDE_CONTEXT_TRIMMED: &str = "\n\n[IDE context trimmed]";
+/// The model context window, in tokens, ezcode plans for when `ai_context` is not set.
+pub const DEFAULT_CONTEXT: usize = 200_000;
+/// The window the byte limits below are tuned for; [`Limits`] scales them to `ai_context`.
+const BASE_CONTEXT: usize = 64_000;
+const MIN_CONTEXT: usize = 16_000;
+const MAX_CONTEXT: usize = 2_000_000;
 /// Auto-compact triggers once the serialized history crosses this size, compacting older
 /// turns down to [`COMPACT_TARGET`] so prompt caching stays stable across subsequent turns.
 const HISTORY_MAX: usize = 60_000;
 const COMPACT_TARGET: usize = 24_000;
 /// Cap for `.git/ezcode-chat.json` so uncompacted turns survive a restart for AI compaction.
 const SAVED_HISTORY_MAX: usize = 120_000;
+
+/// Byte limits for the history and tool output, scaled from the model's context window
+/// so a request stays near half of it, leaving room for the answer and its reasoning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    history: usize,
+    compact_target: usize,
+    saved_history: usize,
+    batch: usize,
+    batch_target: usize,
+}
+
+impl Limits {
+    pub fn for_context(tokens: usize) -> Self {
+        let tokens = tokens.clamp(MIN_CONTEXT, MAX_CONTEXT) as u64;
+        let scale = |base: usize| (base as u64 * tokens / BASE_CONTEXT as u64) as usize;
+        Self {
+            history: scale(HISTORY_MAX),
+            compact_target: scale(COMPACT_TARGET),
+            saved_history: scale(SAVED_HISTORY_MAX),
+            batch: scale(TRIM_TRIGGER),
+            batch_target: scale(TRIM_TARGET),
+        }
+    }
+}
+
+/// Read a context window such as `200000`, `200k` or `1m`, kept within what ezcode supports.
+pub fn parse_context(raw: &str) -> Option<usize> {
+    let s = raw.trim().to_ascii_lowercase().replace(['_', ','], "");
+    let (digits, unit) = match s.strip_suffix('k') {
+        Some(d) => (d, 1_000),
+        None => match s.strip_suffix('m') {
+            Some(d) => (d, 1_000_000),
+            None => (s.as_str(), 1),
+        },
+    };
+    let n = digits.trim().parse::<usize>().ok()?.checked_mul(unit)?;
+    (n > 0).then(|| n.clamp(MIN_CONTEXT, MAX_CONTEXT))
+}
+
+/// `850`, `42k`: a token count as the chat shows it.
+pub fn tokens_short(n: u64) -> String {
+    if n >= 1000 {
+        format!("{}k", n.saturating_add(500) / 1000)
+    } else {
+        n.to_string()
+    }
+}
+
+/// `200k`, `1m`: how ezcode shows a context window.
+pub fn context_label(tokens: usize) -> String {
+    if tokens.is_multiple_of(1_000_000) {
+        format!("{}m", tokens / 1_000_000)
+    } else if tokens.is_multiple_of(1_000) {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
 const COMPACT_TRANSCRIPT_MAX: usize = 24_000;
 const OVERFLOW_TRANSCRIPT_MAX: usize = 10_000;
 
@@ -105,10 +170,10 @@ fn trim_turn_slice(slice: &mut [Value]) {
     }
 }
 
-/// Bound saved `.git/ezcode-chat.json` without eagerly dropping turns below `SAVED_HISTORY_MAX`.
-pub fn compact_for_save(msgs: &mut Vec<Value>) {
+/// Bound saved `.git/ezcode-chat.json` without eagerly dropping turns below the saved cap.
+pub fn compact_for_save(msgs: &mut Vec<Value>, limits: Limits) {
     trim_prior_turns(msgs);
-    drop_turns_over(msgs, SAVED_HISTORY_MAX, None);
+    drop_turns_over(msgs, limits.saved_history, None);
 }
 
 /// Make the history cheaper to re-send. Before the newest user message, tool output is
@@ -380,6 +445,7 @@ pub fn spawn(
         let url = format!("{}/chat/completions", cfg.base_url);
         let tool_specs = tools::specs(cfg.run_commands);
         let cache_key = prompt_cache_key(&root, &cfg.model);
+        let limits = Limits::for_context(cfg.context);
         let mut max_tokens_cap = cfg.max_output_tokens;
         let mut overflow_retries = 0usize;
         let original_memory = memory.clone();
@@ -424,7 +490,7 @@ pub fn spawn(
             } else {
                 None
             };
-            let stubbed = trim_run(&mut msgs);
+            let stubbed = trim_run(&mut msgs, limits);
             reads.evict_messages(&stubbed);
             let elevate_effort = last || (step > 0 && step >= nudge);
             // shortening the newest batch is cheap, so it is tried first and does not
@@ -450,7 +516,7 @@ pub fn spawn(
                     Err(SendError::ContextOverflow(err)) => {
                         if !batch_trimmed {
                             batch_trimmed = true;
-                            let cut = trim_latest_tool_batch(&mut msgs, TRIM_TARGET);
+                            let cut = trim_latest_tool_batch(&mut msgs, limits.batch_target);
                             if !cut.is_empty() {
                                 reads.evict_messages(&cut);
                                 if !send_event(
@@ -509,6 +575,7 @@ pub fn spawn(
                     }
                 }
             };
+            let before = used.chat.input;
             let msg = match read_reply(&mut resp, &tx, &cancel, &mut used.chat, cfg.timeout_secs) {
                 Ok(m) => m,
                 Err(e) => {
@@ -516,6 +583,9 @@ pub fn spawn(
                     return;
                 }
             };
+            if used.chat.input > before {
+                used.last_prompt = used.chat.input - before;
+            }
             if msg.is_null() {
                 let _ = tx.send(Ev::Err("empty response from model".into()));
                 return;
@@ -922,7 +992,8 @@ fn auto_compact_if_needed(
 ) -> bool {
     let sizes: Vec<usize> = msgs.iter().map(|m| m.to_string().len()).collect();
     let total: usize = sizes.iter().sum();
-    if total <= HISTORY_MAX {
+    let limits = Limits::for_context(cfg.context);
+    if total <= limits.history {
         return true;
     }
     let users = user_turn_indices(msgs);
@@ -933,7 +1004,7 @@ fn auto_compact_if_needed(
     let mut k = 1usize;
     while k < max_drop_turns {
         let dropped: usize = sizes[users[0]..users[k]].iter().sum();
-        if total.saturating_sub(dropped) <= COMPACT_TARGET {
+        if total.saturating_sub(dropped) <= limits.compact_target {
             break;
         }
         k += 1;
@@ -1729,6 +1800,15 @@ impl Usage {
 pub struct RunUsage {
     chat: Usage,
     compaction: Usage,
+    /// prompt tokens of the newest chat request, as the server counted them
+    last_prompt: u64,
+}
+
+impl RunUsage {
+    /// How full the context was on the newest request, when the server reported it.
+    pub fn last_prompt(&self) -> Option<u64> {
+        (self.last_prompt > 0).then_some(self.last_prompt)
+    }
 }
 
 #[cfg(test)]
@@ -1814,13 +1894,7 @@ pub fn stats(rounds: usize, took: Duration, used: RunUsage) -> String {
 }
 
 fn format_usage(used: Usage) -> String {
-    let k = |n: u64| {
-        if n >= 1000 {
-            format!("{}k", n.saturating_add(500) / 1000)
-        } else {
-            n.to_string()
-        }
-    };
+    let k = tokens_short;
     let mut cache = vec![];
     if used.cache_read > 0 {
         let ratio = ((u128::from(used.cache_read) * 100 + u128::from(used.input) / 2)
@@ -2066,8 +2140,8 @@ fn cut_middle(text: &str, budget: usize) -> String {
 /// Cap the latest batch, then shorten older results once they reach 16 KB on their own.
 /// The turn's first `git_diff` result stays whole: a review cites it until the end.
 /// Return the changed indices so a read whose result was cut can be requested again.
-fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
-    let mut stubbed = trim_latest_tool_batch(msgs, TRIM_TRIGGER);
+fn trim_run(msgs: &mut [Value], limits: Limits) -> Vec<usize> {
+    let mut stubbed = trim_latest_tool_batch(msgs, limits.batch);
     let start = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
     let recent = start
         + msgs[start..]
@@ -2086,7 +2160,7 @@ fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
         .filter_map(|i| msgs[i]["content"].as_str())
         .map(str::len)
         .sum();
-    if bytes < TRIM_TRIGGER {
+    if bytes < limits.batch {
         return stubbed;
     }
     for (idx, m) in msgs
@@ -2096,7 +2170,7 @@ fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
         .skip(start)
         .filter(|(i, m)| Some(*i) != pinned && m["role"] == "tool")
     {
-        if bytes <= TRIM_TARGET {
+        if bytes <= limits.batch_target {
             break;
         }
         let Some(text) = m["content"].as_str() else {
@@ -2313,6 +2387,10 @@ fn merge_delta_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn base() -> Limits {
+        Limits::for_context(BASE_CONTEXT)
+    }
 
     #[test]
     fn failures_stay_full_and_evicted_preview_ids_do_not_alias() {
@@ -2567,19 +2645,19 @@ mod tests {
         for id in ["a", "b", "c"] {
             msgs.push(json!({"role":"tool","tool_call_id":id,"content":big}));
         }
-        assert_eq!(trim_run(&mut msgs), vec![2, 3, 4]);
+        assert_eq!(trim_run(&mut msgs, base()), vec![2, 3, 4]);
         assert_eq!(msgs[2]["tool_call_id"], "a");
         let batch_bytes: usize = msgs[2..]
             .iter()
             .map(|msg| msg["content"].as_str().unwrap().len())
             .sum();
         assert!(batch_bytes <= TRIM_TRIGGER);
-        assert!(trim_run(&mut msgs).is_empty());
+        assert!(trim_run(&mut msgs, base()).is_empty());
 
         // The next small batch stays whole while older results are stubbed if needed.
         msgs.push(json!({"role":"assistant","tool_calls":[{"id":"d"}]}));
         msgs.push(json!({"role":"tool","tool_call_id":"d","content":"small"}));
-        let stubbed = trim_run(&mut msgs);
+        let stubbed = trim_run(&mut msgs, base());
         assert!(stubbed.iter().all(|i| *i < 6));
         assert_eq!(msgs[6]["content"], "small");
     }
@@ -2595,7 +2673,7 @@ mod tests {
             msgs.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}")}]}));
             msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": big}));
         }
-        let stubbed = trim_run(&mut msgs);
+        let stubbed = trim_run(&mut msgs, base());
         assert_eq!(stubbed.len(), 12);
         let lens: Vec<usize> = msgs
             .iter()
@@ -2623,13 +2701,48 @@ mod tests {
         );
         assert!(lens[11] <= TRIM_TRIGGER && lens[11] > 8_000);
         let before = msgs.clone();
-        assert!(trim_run(&mut msgs).is_empty());
+        assert!(trim_run(&mut msgs, base()).is_empty());
         assert_eq!(msgs, before);
         assert_eq!(
             msgs.len(),
             26,
             "nothing removed, so every call keeps its answer"
         );
+    }
+
+    #[test]
+    fn limits_scale_with_the_context_window() {
+        let at_base = base();
+        assert_eq!(at_base.history, HISTORY_MAX);
+        assert_eq!(at_base.batch, TRIM_TRIGGER);
+        let default = Limits::for_context(DEFAULT_CONTEXT);
+        assert_eq!(default.history, HISTORY_MAX * 200 / 64);
+        assert_eq!(default.batch_target, TRIM_TARGET * 200 / 64);
+        assert_eq!(Limits::for_context(1), Limits::for_context(MIN_CONTEXT));
+        assert_eq!(
+            Limits::for_context(usize::MAX),
+            Limits::for_context(MAX_CONTEXT)
+        );
+
+        for (raw, want) in [
+            ("200000", Some(200_000)),
+            ("200k", Some(200_000)),
+            (" 128K ", Some(128_000)),
+            ("1m", Some(1_000_000)),
+            ("1_000_000", Some(1_000_000)),
+            ("4k", Some(MIN_CONTEXT)),
+            ("10m", Some(MAX_CONTEXT)),
+            ("0", None),
+            ("lots", None),
+            ("1.5m", None),
+        ] {
+            assert_eq!(parse_context(raw), want, "{raw}");
+        }
+        assert_eq!(context_label(200_000), "200k");
+        assert_eq!(context_label(1_000_000), "1m");
+        assert_eq!(context_label(16_384), "16384");
+        assert_eq!(tokens_short(850), "850");
+        assert_eq!(tokens_short(41_600), "42k");
     }
 
     #[test]
@@ -2665,7 +2778,7 @@ mod tests {
             wrap_tool_msg(&json!("a"), "run_command", &out),
             wrap_tool_msg(&json!("b"), "read_file", &"y".repeat(30_000)),
         ];
-        assert_eq!(trim_run(&mut msgs), vec![2, 3]);
+        assert_eq!(trim_run(&mut msgs, base()), vec![2, 3]);
         let cmd = msgs[2]["content"].as_str().unwrap();
         assert!(cmd.len() <= TRIM_TRIGGER / 2, "{}", cmd.len());
         assert!(cmd.starts_with("<tool_result name=\"run_command\">\n$ cargo test\nexit 101"));
@@ -2689,16 +2802,16 @@ mod tests {
             wrap("read_file", 3_000),
         ];
         // Diff plus one batch of reads used to cross 16 KB and stub the diff.
-        assert!(trim_run(&mut msgs).is_empty());
+        assert!(trim_run(&mut msgs, base()).is_empty());
 
         msgs.extend([call(), wrap("read_file", 6_000), wrap("read_file", 6_000)]);
         msgs.extend([call(), wrap("read_file", 6_000)]);
         let diff = msgs[2].clone();
-        assert_eq!(trim_run(&mut msgs), vec![4, 5, 6, 8]);
+        assert_eq!(trim_run(&mut msgs, base()), vec![4, 5, 6, 8]);
         assert_eq!(msgs[2], diff, "the turn's first diff stays whole");
         assert!(msgs[9]["content"].as_str().unwrap().len() > 6_000);
         assert!(msgs[11]["content"].as_str().unwrap().len() > 6_000);
-        assert!(trim_run(&mut msgs).is_empty());
+        assert!(trim_run(&mut msgs, base()).is_empty());
     }
 
     #[test]
@@ -2736,7 +2849,8 @@ mod tests {
                 Duration::from_millis(29_500),
                 RunUsage {
                     chat: full,
-                    compaction: u(500, 70)
+                    compaction: u(500, 70),
+                    last_prompt: 0,
                 }
             ),
             "8 rounds · 29.5s · 85k tokens in (60k cached (71%), 25k uncached, 3k cache write), 592 out (450 reasoning) · compaction 500 tokens in, 70 out"

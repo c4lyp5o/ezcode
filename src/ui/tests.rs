@@ -712,6 +712,7 @@ fn streamed_text_grows_live_and_tool_calls_run() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
     app.key(ratatui::crossterm::event::KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -766,6 +767,7 @@ fn ai_proposes_edits_for_picked_notes_and_user_applies() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
     let note = |line, text: &str| crate::notes::Note {
         path: "a.txt".into(),
@@ -839,6 +841,7 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
     app.key(KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -902,6 +905,7 @@ fn ai_can_propose_a_new_file_and_u_removes_it() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
     app.key(KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -1033,6 +1037,7 @@ fn commits_staged_changes_with_typed_or_ai_message() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
     app.key(KeyCode::Char('C').into());
     app.key(KeyCode::Tab.into());
@@ -1445,6 +1450,7 @@ fn ai_answers_when_its_tool_rounds_run_out() {
             run_commands: false,
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+            context: 64_000,
         });
         app.chat_send("review the repo".into());
         let start = std::time::Instant::now();
@@ -1544,6 +1550,7 @@ fn enter_makes_the_ai_answer_now() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let wrap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1600,6 +1607,7 @@ fn ai_is_reminded_to_wrap_up_midway() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let msgs = vec![json!({"role": "user", "content": "review"})];
@@ -1653,6 +1661,7 @@ fn busy_server_is_retried_and_other_errors_are_not() {
             run_commands: false,
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+            context: 64_000,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let msgs = vec![json!({"role": "user", "content": "hi"})];
@@ -1718,6 +1727,7 @@ fn light_tasks_use_the_same_model() {
             run_commands: false,
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+            context: 64_000,
         });
         app.chat_send(ask.into());
         let start = std::time::Instant::now();
@@ -2004,6 +2014,7 @@ fn notes_deletion_keeps_picked_indices_and_renamed_secrets_hide_in_context() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
     app.chat_send("what changed?".into());
     let start = std::time::Instant::now();
@@ -2324,6 +2335,7 @@ fn qol_commit_picker_and_chat_persistence() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
     app.chat_send("Project fact: tests use cargo test\nWhere does it start?".into());
     let start = std::time::Instant::now();
@@ -2392,6 +2404,7 @@ fn qol_commit_picker_and_chat_persistence() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
     after_clear.chat_send("/explain".into());
     let start = std::time::Instant::now();
@@ -2683,6 +2696,7 @@ fn ai_runs_a_command_only_after_y_or_an_allowlist_match() {
             run_commands: true,
             commands: allow.iter().map(|s| s.to_string()).collect(),
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+            context: 64_000,
         });
         // the last scenario's chat is restored from disk; /clear starts clean
         app.chat_send("/clear".into());
@@ -2873,6 +2887,7 @@ fn a_silent_model_times_out_once_and_cancel_stops_at_once() {
         run_commands: false,
         commands: vec![],
         timeout_secs,
+        context: 64_000,
     };
 
     // silent for the whole timeout: one clear error, no retry
@@ -2947,6 +2962,7 @@ fn auto_compact_overflow_recovery_and_manual_compact() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     };
     let wait_done = |app: &mut App| {
         let start = std::time::Instant::now();
@@ -3169,13 +3185,49 @@ fn slash_command_list_filters_completes_runs_and_clicks() {
     assert_eq!(app.memory.notes, vec!["use bun test"]);
 
     // Tab fills `/compact`, and a second Tab appends a space because `/compact` accepts `[focus]`.
-    for c in "/co".chars() {
+    for c in "/com".chars() {
         app.key(KeyCode::Char(c).into());
     }
     app.key(KeyCode::Tab.into());
     assert_eq!(app.chat.input, "/compact");
     app.key(KeyCode::Tab.into());
     assert_eq!(app.chat.input, "/compact ");
+
+    // `/context ` lists window sizes with the current one picked; picking one sets it.
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    for c in "/context ".chars() {
+        app.key(KeyCode::Char(c).into());
+    }
+    assert_eq!(
+        chat::slash_matches(&app.chat.input).len(),
+        chat::CONTEXT_CMDS.len()
+    );
+    assert_eq!(
+        chat::CONTEXT_CMDS[app.chat.slash_sel].name,
+        "/context 200k",
+        "the default window is preselected"
+    );
+    app.chat.cfg = Some(crate::config::AiConfig {
+        base_url: "http://127.0.0.1:9".into(),
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: 4,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: crate::llm::DEFAULT_CONTEXT,
+    });
+    app.key(KeyCode::Up.into());
+    app.key(KeyCode::Enter.into());
+    assert_eq!(app.chat.cfg.as_ref().unwrap().context, 128_000);
+    assert!(app.msg.starts_with("context window 128k"), "{}", app.msg);
+    app.chat_send("/context 3 million".into());
+    assert!(app.msg.starts_with("usage: /context"), "{}", app.msg);
+    app.chat.cfg = None;
 
     // Clear with Ctrl-U, type `/`, and click `/memory` in `slash_rows` with the mouse.
     app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
@@ -3254,6 +3306,7 @@ fn reasoning_effort_lever_cycles_by_keys_mouse_and_slash_menu() {
         run_commands: false,
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
     });
 
     // `E` in normal mode opens the AI pane and advances off -> low.
@@ -3391,6 +3444,7 @@ fn overflow_shortens_the_newest_batch_without_using_a_compaction_retry() {
             run_commands: false,
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+            context: 64_000,
         });
         app.chat_send("read big.txt".into());
         let start = std::time::Instant::now();
@@ -3439,4 +3493,52 @@ fn overflow_shortens_the_newest_batch_without_using_a_compaction_retry() {
         "the model never received this result: {tool}"
     );
     assert_eq!(answer.as_deref(), Some("Recovered."));
+}
+
+#[test]
+fn context_gauge_shows_how_full_the_window_is() {
+    use serde_json::json;
+    let d = TempDir::new("ctx-gauge");
+    sh(&d, &["init", "-q"]);
+    let mut app = App::new(d.path());
+    app.chat.open = true;
+    app.chat.cfg = Some(crate::config::AiConfig {
+        base_url: "http://127.0.0.1:9".into(),
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: 4,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: crate::llm::DEFAULT_CONTEXT,
+    });
+    let gauge = |app: &mut App| {
+        let mut t = Terminal::new(TestBackend::new(140, 24)).unwrap();
+        t.draw(|f| draw(f, app)).unwrap();
+        let s = screen(&t);
+        s.lines()
+            .find(|l| l.contains(" context "))
+            .map(|l| l.split(" context ").nth(1).unwrap().to_string())
+            .unwrap_or_else(|| panic!("no gauge in\n{s}"))
+    };
+
+    // the server's count for the newest request: 42k of 200k fills 2 of 8 cells
+    app.chat.context_used = Some(42_000);
+    assert!(gauge(&mut app).starts_with("━━────── 42k/200k "));
+
+    // with no count yet, it estimates from the history and says so with `~`
+    app.chat.context_used = None;
+    app.chat.msgs = vec![json!({"role": "user", "content": "x".repeat(8_000)})];
+    assert!(gauge(&mut app).starts_with("━─────── ~2k/200k "));
+
+    // /context changes the window it is measured against; /clear empties it
+    app.chat_send("/context 64k".into());
+    app.chat.context_used = Some(40_000);
+    assert!(gauge(&mut app).starts_with("━━━━━─── 40k/64k "));
+    app.chat_send("/clear".into());
+    assert!(gauge(&mut app).starts_with("──────── ~0/64k "));
 }

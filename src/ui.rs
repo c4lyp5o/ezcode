@@ -1553,6 +1553,37 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     if let Some(et) = effort_title {
         block = block.title_top(et.right_aligned());
     }
+    // context gauge: how full the model's window was on the newest request (`~` estimates
+    // it from the history). Past half, the share ezcode aims for, it turns to a warning.
+    if let Some(cfg) = &c.cfg
+        && area.width >= 30
+    {
+        const CELLS: u64 = 8;
+        let (used, estimated) = chat::context_use(c);
+        let window = (cfg.context as u64).max(1);
+        let filled = used.saturating_mul(CELLS).div_ceil(window).min(CELLS) as usize;
+        let color = if used >= window {
+            p.bad
+        } else if used.saturating_mul(2) > window {
+            p.warn
+        } else {
+            p.accent
+        };
+        let label = if area.width >= 48 { " context " } else { " " };
+        let val = format!(
+            " {}{}/{} ",
+            if estimated { "~" } else { "" },
+            crate::llm::tokens_short(used),
+            crate::llm::context_label(cfg.context)
+        );
+        let gauge = Line::from(vec![
+            Span::styled(label, Style::new().fg(p.mute)),
+            Span::styled("━".repeat(filled), Style::new().fg(color)),
+            Span::styled("─".repeat(CELLS as usize - filled), Style::new().fg(p.mute)),
+            Span::styled(val, Style::new().fg(if used == 0 { p.mute } else { color })),
+        ]);
+        block = block.title_bottom(gauge.right_aligned());
+    }
     let inner = area.inner(Margin::new(1, 1));
     f.render_widget(block, area);
     app.chat.effort_cols = effort_cols;

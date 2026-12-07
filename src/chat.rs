@@ -49,6 +49,12 @@ pub const SLASH_CMDS: &[SlashCmd] = &[
         needs_arg: false,
     },
     SlashCmd {
+        name: "/context",
+        arg: "[size]",
+        desc: "show or set the model's context window",
+        needs_arg: false,
+    },
+    SlashCmd {
         name: "/compact",
         arg: "[focus]",
         desc: "summarize chat into folder memory",
@@ -76,6 +82,45 @@ pub const SLASH_CMDS: &[SlashCmd] = &[
         name: "/clear",
         arg: "",
         desc: "start a fresh chat (keeps saved notes)",
+        needs_arg: false,
+    },
+];
+
+pub const CONTEXT_CMDS: &[SlashCmd] = &[
+    SlashCmd {
+        name: "/context 32k",
+        arg: "",
+        desc: "small local models",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 64k",
+        arg: "",
+        desc: "mid-size local models",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 128k",
+        arg: "",
+        desc: "128k-window models",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 200k",
+        arg: "",
+        desc: "200k-window models (default)",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 400k",
+        arg: "",
+        desc: "400k-window models",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 1m",
+        arg: "",
+        desc: "1M-window models",
         needs_arg: false,
     },
 ];
@@ -113,6 +158,19 @@ pub const EFFORT_CMDS: &[SlashCmd] = &[
     },
 ];
 
+/// Tokens the conversation fills, for the AI panel's context gauge: the newest request as
+/// the server counted it, or else an estimate from the history (about 4 bytes a token).
+/// The flag is true for an estimate.
+pub fn context_use(chat: &Chat) -> (u64, bool) {
+    match chat.context_used {
+        Some(tokens) => (tokens, false),
+        None => {
+            let bytes: usize = chat.msgs.iter().map(|m| m.to_string().len()).sum();
+            (bytes as u64 / 4, true)
+        }
+    }
+}
+
 /// Display label and 0..=4 notch count for the AI header effort lever.
 pub fn effort_meter(effort: Option<&str>) -> (&'static str, usize) {
     match effort.map(|e| e.to_ascii_lowercase()).as_deref() {
@@ -126,25 +184,23 @@ pub fn effort_meter(effort: Option<&str>) -> (&'static str, usize) {
     }
 }
 
-/// Matching `/` commands while typing a command token or `/effort <level>`.
+/// Matching `/` commands while typing a command token, `/effort <level>` or
+/// `/context <size>`.
 pub fn slash_matches(input: &str) -> Vec<&'static SlashCmd> {
     if !input.starts_with('/') {
         return Vec::new();
     }
     let q = input.to_ascii_lowercase();
-    if let Some(rest) = q.strip_prefix("/effort")
-        && rest.starts_with(char::is_whitespace)
-    {
-        let arg = rest.trim();
-        return EFFORT_CMDS
-            .iter()
-            .filter(|c| {
-                c.name
-                    .strip_prefix("/effort ")
-                    .unwrap_or("")
-                    .starts_with(arg)
-            })
-            .collect();
+    for (cmd, choices) in [("/effort", EFFORT_CMDS), ("/context", CONTEXT_CMDS)] {
+        if let Some(rest) = q.strip_prefix(cmd)
+            && rest.starts_with(char::is_whitespace)
+        {
+            let arg = rest.trim();
+            return choices
+                .iter()
+                .filter(|c| c.name[cmd.len()..].trim_start().starts_with(arg))
+                .collect();
+        }
     }
     if input.contains(char::is_whitespace) {
         return Vec::new();
@@ -236,6 +292,8 @@ pub struct Chat {
     pub slash_rows: Vec<(u16, usize)>,
     /// clickable `[x0, x1)` column span of the effort lever on the AI panel's top border
     pub effort_cols: Option<(u16, u16)>,
+    /// prompt tokens of the newest request, as the server counted them
+    pub context_used: Option<u64>,
 }
 
 impl Chat {
@@ -267,6 +325,7 @@ impl Chat {
             slash_sel: 0,
             slash_rows: vec![],
             effort_cols: None,
+            context_used: None,
         }
     }
 
@@ -333,7 +392,11 @@ pub fn snapshot(chat: &Chat, msgs: &[Value], preserve_turns: bool) -> String {
     if preserve_turns {
         crate::llm::trim_prior_turns(&mut msgs);
     } else {
-        crate::llm::compact_for_save(&mut msgs);
+        let context = chat
+            .cfg
+            .as_ref()
+            .map_or(crate::llm::DEFAULT_CONTEXT, |c| c.context);
+        crate::llm::compact_for_save(&mut msgs, crate::llm::Limits::for_context(context));
     }
     let refs: Vec<Value> = chat
         .refs

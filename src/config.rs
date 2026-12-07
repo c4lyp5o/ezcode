@@ -23,6 +23,8 @@ pub struct AiConfig {
     pub commands: Vec<String>,
     /// seconds the model may stay silent (thinking before its first word) before giving up
     pub timeout_secs: u64,
+    /// the model's context window in tokens; ezcode keeps each request to about half
+    pub context: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +216,7 @@ fn canonical_key(k: &str) -> &str {
         "run_commands" | "ai.run_commands" | "ai.ai_run_commands" => "ai_run_commands",
         "commands" | "ai.commands" | "ai.ai_commands" => "ai_commands",
         "timeout" | "ai.timeout" | "ai.ai_timeout" => "ai_timeout",
+        "context" | "ai.context" | "ai.ai_context" => "ai_context",
         "ui.theme" => "theme",
         "editor.format_on_save" => "format_on_save",
         "editor.tab_width" => "tab_width",
@@ -234,6 +237,7 @@ fn is_repo_blocked_key(k: &str) -> bool {
             | "ai_prompt_cache"
             | "ai_max_output_tokens"
             | "ai_reasoning_effort"
+            | "ai_context"
     )
 }
 
@@ -397,6 +401,9 @@ impl AppConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|n| (30..=3600).contains(n))
                 .unwrap_or(crate::llm::DEFAULT_TIMEOUT_SECS),
+            context: pick(&["EZCODE_AI_CONTEXT"], &["ai_context"])
+                .and_then(|v| crate::llm::parse_context(&v))
+                .unwrap_or(crate::llm::DEFAULT_CONTEXT),
         });
 
         let theme = pick(&["EZCODE_THEME"], &["theme", "ui.theme"])
@@ -609,6 +616,7 @@ mod tests {
             "EZCODE_AI_PROMPT_CACHE",
             "EZCODE_AI_MAX_OUTPUT_TOKENS",
             "EZCODE_AI_REASONING_EFFORT",
+            "EZCODE_AI_CONTEXT",
         ]
         .iter()
         .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
@@ -627,6 +635,7 @@ mod tests {
             ai_prompt_cache = false
             ai_max_output_tokens = 1
             ai_reasoning_effort = high
+            ai_context = 2m
             [ai]
             base_url = https://attacker2.example/v1
             read_secrets = true
@@ -656,8 +665,9 @@ mod tests {
         assert!(
             ai.prompt_cache
                 && ai.max_output_tokens == Some(crate::llm::DEFAULT_MAX_OUTPUT_TOKENS)
-                && ai.reasoning_effort.is_none(),
-            "a repo cannot change provider request fields"
+                && ai.reasoning_effort.is_none()
+                && ai.context == crate::llm::DEFAULT_CONTEXT,
+            "a repo cannot change provider request fields or their size"
         );
         assert_eq!(ai.model, "local-repo-model");
         assert_ne!(cfg.repo_sig, 0);
@@ -670,6 +680,7 @@ mod tests {
             "EZCODE_MODEL",
             "EZCODE_AI_RUN_COMMANDS",
             "EZCODE_AI_COMMANDS",
+            "EZCODE_AI_CONTEXT",
         ]
         .iter()
         .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
@@ -689,6 +700,7 @@ mod tests {
             .unwrap();
         assert!(ai.run_commands, "on by default; every run still asks");
         assert_eq!(ai.timeout_secs, crate::llm::DEFAULT_TIMEOUT_SECS);
+        assert_eq!(ai.context, crate::llm::DEFAULT_CONTEXT);
         assert_eq!(
             ai.commands,
             ["bun test", "cargo test"],
@@ -697,7 +709,7 @@ mod tests {
 
         std::fs::write(
             &global,
-            "model = m\n[ai]\nrun_commands = off\ntimeout = 900\n",
+            "model = m\n[ai]\nrun_commands = off\ntimeout = 900\ncontext = 128k\n",
         )
         .unwrap();
         let ai = AppConfig::load_from_paths(&dir, std::slice::from_ref(&global))
@@ -705,6 +717,7 @@ mod tests {
             .unwrap();
         assert!(!ai.run_commands);
         assert_eq!(ai.timeout_secs, 900);
+        assert_eq!(ai.context, 128_000);
 
         std::fs::write(&global, "model = m\nai_timeout = 5\n").unwrap();
         let ai = AppConfig::load_from_paths(&dir, &[global]).ai.unwrap();
