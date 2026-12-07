@@ -671,62 +671,84 @@ impl OptionalParams {
 
     /// Turn off optional OpenAI request fields rejected by strict non-OpenAI servers.
     fn strip_rejected(&mut self, err_lower: &str, configured_effort: Option<&str>) -> bool {
-        let unknown_field = [
-            "unknown field",
-            "unknown parameter",
-            "unrecognized",
-            "extra_forbidden",
-            "extra inputs are not permitted",
-            "additional properties",
+        // Read only what the error is about, not the list of what the server accepts
+        // ("expected one of …", "Supported: …"), which names fields that were fine.
+        let cut = [
+            "expected one of",
+            ", expected",
+            "supported:",
+            "supported values",
+            "supported parameters",
+            "valid values",
+            "allowed values",
+            "must be one of",
         ]
         .iter()
-        .any(|p| err_lower.contains(p));
+        .filter_map(|p| err_lower.find(p))
+        .min()
+        .unwrap_or(err_lower.len());
+        let head = &err_lower[..cut];
+        // A rejected value ("unrecognized value 'xhigh'", "is not supported (max 8192)")
+        // does not prove the field is unsupported.
+        let value_error = ["value", "max ", "maximum", "at most", "must be", "range"]
+            .iter()
+            .any(|p| head.contains(p));
+        let unknown_field = !value_error
+            && [
+                "unknown field",
+                "unknown parameter",
+                "unknown name",
+                "unsupported parameter",
+                "unsupported_parameter",
+                "unrecognized",
+                "unexpected keyword",
+                "extra_forbidden",
+                "extra inputs are not permitted",
+                "additional properties",
+            ]
+            .iter()
+            .any(|p| head.contains(p));
         let unsupported = unknown_field
-            || err_lower.contains("not supported")
-            || err_lower.contains("unsupported");
-        // Remember named capability errors only. Generic fallback and rejected numeric
-        // values are useful to retry this request, but don't prove a field is unsupported.
+            || !value_error && (head.contains("not supported") || head.contains("unsupported"));
+        let xhigh = self.effort
+            && configured_effort.is_some_and(|e| e.eq_ignore_ascii_case("xhigh"))
+            && head.contains("xhigh");
+        // Remember named capability errors only. Generic fallback and rejected values
+        // are useful to retry this request, but don't prove a field is unsupported.
         if let Ok(mut rejected) = self.rejected.lock() {
             if unsupported {
                 for (sent, field) in [
                     (self.cache_key, "prompt_cache_key"),
                     (self.max_tokens, "max_completion_tokens"),
                     (self.stream_opts, "stream_options"),
-                    (self.effort && unknown_field, "reasoning_effort"),
+                    (self.effort && unknown_field && !xhigh, "reasoning_effort"),
                 ] {
-                    if sent && err_lower.contains(field) {
+                    if sent && head.contains(field) {
                         rejected.insert(field);
                     }
                 }
             }
-            if self.effort
-                && configured_effort.is_some_and(|e| e.eq_ignore_ascii_case("xhigh"))
-                && err_lower.contains("xhigh")
-            {
+            if xhigh {
                 rejected.insert("xhigh");
             }
         }
         let mut changed = false;
-        if self.cache_key && err_lower.contains("prompt_cache_key") {
+        if self.cache_key && head.contains("prompt_cache_key") {
             self.cache_key = false;
             changed = true;
         }
-        if self.max_tokens && err_lower.contains("max_completion_tokens") {
+        if self.max_tokens && head.contains("max_completion_tokens") {
             self.max_tokens = false;
             changed = true;
         }
-        if self.effort
-            && !self.effort_cap_high
-            && configured_effort.is_some_and(|e| e.eq_ignore_ascii_case("xhigh"))
-            && err_lower.contains("xhigh")
-        {
+        if xhigh && !self.effort_cap_high {
             self.effort_cap_high = true;
             changed = true;
-        } else if self.effort && err_lower.contains("reasoning_effort") {
+        } else if self.effort && head.contains("reasoning_effort") {
             self.effort = false;
             changed = true;
         }
-        if self.stream_opts && err_lower.contains("stream_options") {
+        if self.stream_opts && head.contains("stream_options") {
             self.stream_opts = false;
             changed = true;
         }
@@ -2729,6 +2751,71 @@ mod tests {
         assert!(opts.strip_rejected("extra inputs are not permitted", Some("xhigh")));
         assert!(!opts.max_tokens && !opts.effort && opts.stream_opts);
         assert!(!opts.strip_rejected("context_length_exceeded", None));
+    }
+
+    #[test]
+    fn only_a_rejected_field_is_remembered_not_a_rejected_value() {
+        let fresh = || OptionalParams {
+            rejected: Rejections::default(),
+            cache_key: true,
+            max_tokens: true,
+            effort: true,
+            effort_cap_high: false,
+            stream_opts: true,
+        };
+        let remembered = |err: &str, effort: &str| {
+            let mut opts = fresh();
+            assert!(
+                opts.strip_rejected(&err.to_lowercase(), Some(effort)),
+                "{err}"
+            );
+            let mut set: Vec<_> = opts.rejected.lock().unwrap().iter().copied().collect();
+            set.sort_unstable();
+            set
+        };
+        let none: Vec<&str> = vec![];
+        for (err, effort, want) in [
+            (
+                "Unrecognized value 'xhigh' for reasoning_effort",
+                "xhigh",
+                vec!["xhigh"],
+            ),
+            (
+                "max_completion_tokens 32768 is not supported (max 8192)",
+                "low",
+                none.clone(),
+            ),
+            (
+                "Unsupported parameter 'prompt_cache_key'. Supported: model, max_completion_tokens, stream_options",
+                "low",
+                vec!["prompt_cache_key"],
+            ),
+            (
+                "Unsupported parameter: 'reasoning_effort' is not supported with this model.",
+                "low",
+                vec!["reasoning_effort"],
+            ),
+            (
+                "unknown field `prompt_cache_key`, expected one of `model`, `max_completion_tokens`",
+                "low",
+                vec!["prompt_cache_key"],
+            ),
+        ] {
+            assert_eq!(remembered(err, effort), want, "{err}");
+        }
+
+        // a capped effort is remembered as a cap, so later rounds still send high
+        let mut opts = fresh();
+        opts.strip_rejected(
+            "unrecognized value 'xhigh' for reasoning_effort",
+            Some("xhigh"),
+        );
+        let mut next = OptionalParams {
+            rejected: opts.rejected.clone(),
+            ..fresh()
+        };
+        next.apply_rejections();
+        assert!(next.effort && next.effort_cap_high && next.max_tokens);
     }
 
     #[test]
