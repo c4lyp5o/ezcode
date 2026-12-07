@@ -4,6 +4,8 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 - The AI can ask to run a command, such as your tests, with the new `run_command` tool. Review the full command and warnings in the popup before pressing `y`; `n` or `Esc` skips it and the AI is told. Commands run in the repository's top folder without a shell (pipes, `&&`, `;`, redirects and `$VARIABLES` are refused), stop after 10 minutes, and never see your API key variables. Nor do they see other variables whose names look secret, such as `GITHUB_TOKEN` or `AWS_SECRET_ACCESS_KEY`, unless `ai_read_secrets` is on; their values are replaced with `[hidden]` if they show up in the output. ezcode stops the command process group or Windows job on completion, timeout, cancellation, or normal exit.
 - The command popup warns in red when a command runs inline code (`sh -c`, `bun -e`, `python -c`, also behind `env` or `timeout`) or contains encoded or generated code (long hex or base64, `eval`, `fromCodePoint`), since you cannot check those by reading them. The AI is told never to encode its commands, to stay within the repository and the task, and to stop anything it started.
