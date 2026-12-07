@@ -300,6 +300,10 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if in_chat => {
                 if m.row == self.chat.input_row {
                     self.chat.typing = true;
+                } else if let Some(&(_, id)) =
+                    self.chat.folds.rows.iter().find(|(row, _)| *row == m.row)
+                {
+                    self.chat.folds.toggle(id);
                 } else if let Some(&(_, i)) =
                     self.chat.ref_rows.iter().find(|(row, _)| *row == m.row)
                 {

@@ -94,6 +94,53 @@ fn renders_diff_split_and_files() {
 }
 
 #[test]
+fn long_chat_blocks_expand_independently_by_keyboard_and_mouse() {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let d = TempDir::new("fold-chat");
+    sh(&d, &["init", "-q"]);
+    let mut app = App::new(d.path());
+    app.chat.open = true;
+    app.chat.typing = true;
+    app.chat.input = "draft".into();
+    let reply = format!(
+        "Before\n```rust\n{}```\nMiddle\n~~~js\n{}~~~\nAfter",
+        "    fn first() {}\n".repeat(18),
+        "second();\n".repeat(20)
+    );
+    app.chat.items.push(Item::Assistant(reply.clone()));
+    let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&terminal);
+    assert!(
+        s.contains("Show rust · 18 lines")
+            && s.contains("Show js · 20 lines")
+            && s.contains("After"),
+        "{s}"
+    );
+    app.key(KeyCode::Tab.into());
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&terminal).contains("fn first()"));
+    let (row, _) = app.chat.folds.rows[0];
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: app.chat.rect.x + 3,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&terminal).contains("Show rust"));
+    app.key(KeyCode::Tab.into());
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&terminal).contains("second();"));
+    assert_eq!(app.chat.input, "draft");
+    assert!(matches!(&app.chat.items[0], Item::Assistant(t) if t == &reply));
+}
+
+#[test]
 fn renders_chat_panel_and_jumps_to_ref() {
     let d = std::env::temp_dir().join(format!("ezcode-c-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();

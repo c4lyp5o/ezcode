@@ -1359,6 +1359,97 @@ fn md_line(l: &str, in_code: bool, p: &Palette) -> Line<'static> {
     Line::from(spans)
 }
 
+fn draw_reply(
+    text: &str,
+    item_index: usize,
+    folds: &chat::CodeFolds,
+    w: usize,
+    p: &Palette,
+    lines: &mut Vec<Line<'static>>,
+    headers: &mut Vec<(usize, chat::BlockId)>,
+) {
+    let mut source = text.lines().enumerate();
+    while let Some((line_no, raw)) = source.next() {
+        let trimmed = raw.trim_start();
+        let fence = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let fence_len = trimmed.chars().take_while(|c| Some(*c) == fence).count();
+        let proposal = trimmed.starts_with("@@@ EDIT ");
+        if !proposal && fence_len < 3 {
+            for l in chat::wrap(raw, w) {
+                lines.push(md_line(&l, false, p));
+            }
+            continue;
+        }
+        let marker = &trimmed[..fence_len];
+        let mut block = Vec::new();
+        let mut closing = None;
+        for (_, line) in source.by_ref() {
+            let ends_block = if proposal {
+                line.trim() == "@@@ END"
+            } else {
+                let end = line.trim();
+                end.starts_with(marker) && end.chars().all(|c| Some(c) == fence)
+            };
+            if ends_block {
+                closing = Some(line);
+                break;
+            }
+            block.push(line);
+        }
+        let id = (item_index, line_no);
+        let large = block.len() > 8
+            || block
+                .iter()
+                .map(|l| {
+                    l.chars()
+                        .map(|c| {
+                            if c == '\t' {
+                                4
+                            } else {
+                                crate::editor::char_display_width(c)
+                            }
+                        })
+                        .sum::<usize>()
+                        .div_ceil(w.saturating_sub(1).max(8))
+                        .max(1)
+                })
+                .sum::<usize>()
+                > 8;
+        if large {
+            headers.push((lines.len(), id));
+            let expanded = folds.expanded.contains(&id);
+            let action = if expanded { "Hide" } else { "Show" };
+            let label = if proposal {
+                trimmed.trim_start_matches("@@@ EDIT ")
+            } else {
+                trimmed[fence_len..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("code")
+            };
+            let prefix = if folds.selected == Some(id) { "> " } else { "" };
+            lines.push(Line::styled(
+                format!("{prefix}{action} {label} · {} lines", block.len()),
+                Style::new().fg(p.accent).underlined(),
+            ));
+            if !expanded {
+                continue;
+            }
+        }
+        if proposal {
+            lines.push(md_line(raw, true, p));
+        }
+        for line in block {
+            for l in chat::wrap_code(line, w.saturating_sub(1)) {
+                lines.push(md_line(&l, true, p));
+            }
+        }
+        if proposal && let Some(end) = closing {
+            lines.push(md_line(end, true, p));
+        }
+    }
+}
+
 fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let p = app.palette();
     let c = &app.chat;
@@ -1391,7 +1482,8 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
             lines.push(Line::styled(l, Style::new().fg(p.mute)));
         }
     }
-    for it in &c.items {
+    let mut headers = Vec::new();
+    for (item_index, it) in c.items.iter().enumerate() {
         if !lines.is_empty() {
             lines.push(Line::raw(""));
         }
@@ -1405,21 +1497,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             Item::Assistant(t) => {
-                let mut code = false;
-                for raw in t.lines() {
-                    if raw.trim_start().starts_with("```") {
-                        code = !code;
-                        continue;
-                    }
-                    let wrapped = if code {
-                        chat::wrap_code(raw, w.saturating_sub(1))
-                    } else {
-                        chat::wrap(raw, w)
-                    };
-                    for l in wrapped {
-                        lines.push(md_line(&l, code, p));
-                    }
-                }
+                draw_reply(t, item_index, &c.folds, w, p, &mut lines, &mut headers);
             }
             Item::Tool(t) => {
                 lines.pop();
@@ -1474,9 +1552,20 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let h = log.height as usize;
     let max_up = lines.len().saturating_sub(h);
-    let up = c.scroll.min(max_up);
+    let up = c
+        .folds
+        .reveal
+        .and_then(|id| headers.iter().find(|h| h.1 == id))
+        .map_or(c.scroll.min(max_up), |(row, _)| max_up.saturating_sub(*row));
+    app.chat.folds.reveal = None;
+    app.chat.folds.blocks = headers.iter().map(|h| h.1).collect();
     app.chat.scroll = up;
     let start = lines.len().saturating_sub(h + up);
+    app.chat.folds.rows = headers
+        .iter()
+        .filter(|(row, _)| (start..start + h).contains(row))
+        .map(|(row, id)| (log.y + (row - start) as u16, *id))
+        .collect();
     let shown: Vec<Line> = lines.into_iter().skip(start).take(h).collect();
     app.chat.ref_rows = ref_start
         .map(|r0| {
@@ -1495,7 +1584,14 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let c = &app.chat;
     let [sep, line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(input);
     f.render_widget(
-        Paragraph::new("─".repeat(sep.width as usize)).style(Style::new().fg(p.line).bg(p.surface)),
+        Paragraph::new(if c.folds.blocks.is_empty() {
+            "─".repeat(sep.width as usize)
+        } else if c.typing {
+            "Ctrl-O show/hide · Tab next block".into()
+        } else {
+            "Click code or press a for keys".into()
+        })
+        .style(Style::new().fg(p.mute).bg(p.surface)),
         sep,
     );
     let cap = line.width.saturating_sub(3) as usize;

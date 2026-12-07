@@ -258,7 +258,10 @@ ezcode
 The panel title shows `AI · gpt-4o-mini`, with your model's name. Type `hi` and press
 `Enter`.
 
-You should see the model's answer. Press `Esc` to leave the input.
+You should see the model's answer. Long code blocks fold into a single line, such as
+`Show rust · 24 lines`. Click that line to open or close the block. With the chat input
+focused, use `Tab` or `Shift-Tab` to select a block and `Ctrl-O` to open or close it.
+Press `Esc` to leave the input.
 
 ### 3. Try a review
 

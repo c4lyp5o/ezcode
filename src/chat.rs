@@ -15,7 +15,52 @@ pub enum Item {
     Info(String),
 }
 
+/// Transcript item and source line of a collapsible code block.
+pub type BlockId = (usize, usize);
+
+#[derive(Default)]
+pub struct CodeFolds {
+    pub expanded: HashSet<BlockId>,
+    pub selected: Option<BlockId>,
+    pub blocks: Vec<BlockId>,
+    pub rows: Vec<(u16, BlockId)>,
+    /// Bring this header into view on the next draw.
+    pub reveal: Option<BlockId>,
+}
+
+impl CodeFolds {
+    pub fn toggle(&mut self, id: BlockId) {
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
+        }
+        self.selected = Some(id);
+        self.reveal = Some(id);
+    }
+
+    pub fn select_next(&mut self, backwards: bool) {
+        let n = self.blocks.len();
+        if n == 0 {
+            return;
+        }
+        let index = self
+            .selected
+            .and_then(|id| self.blocks.iter().position(|&b| b == id));
+        let next = match index {
+            Some(i) if backwards => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None => self
+                .rows
+                .first()
+                .and_then(|(_, id)| self.blocks.iter().position(|b| b == id))
+                .unwrap_or(n - 1),
+        };
+        self.selected = Some(self.blocks[next]);
+        self.reveal = self.selected;
+    }
+}
+
 pub struct Chat {
+    pub folds: CodeFolds,
     pub open: bool,
     pub typing: bool,
     pub input: String,
@@ -48,6 +93,7 @@ pub struct Chat {
 impl Chat {
     pub fn new(cfg: Option<AiConfig>) -> Self {
         Chat {
+            folds: Default::default(),
             open: false,
             typing: false,
             input: String::new(),

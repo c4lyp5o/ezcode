@@ -20,6 +20,18 @@ impl App {
                 let cut = self.chat.input[..t].rfind(' ').map_or(0, |i| i + 1);
                 self.chat.input.truncate(cut);
             }
+            KeyCode::Tab => self.chat.folds.select_next(false),
+            KeyCode::BackTab => self.chat.folds.select_next(true),
+            KeyCode::Char('o') if ctrl => {
+                let folds = &mut self.chat.folds;
+                if let Some(id) = folds
+                    .selected
+                    .or_else(|| folds.rows.last().map(|r| r.1))
+                    .or_else(|| folds.blocks.last().copied())
+                {
+                    folds.toggle(id);
+                }
+            }
             KeyCode::Backspace => {
                 self.chat.input.pop();
             }
@@ -166,6 +178,7 @@ impl App {
         let prompt = match text.as_str() {
             "/clear" | "/new" => {
                 self.chat.items.clear();
+                self.chat.folds = Default::default();
                 self.chat.msgs.clear();
                 self.chat.refs.clear();
                 chat::clear_saved(&self.root);
