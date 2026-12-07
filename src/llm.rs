@@ -762,6 +762,14 @@ impl OptionalParams {
         self.cache_key || self.max_tokens || self.effort || self.stream_opts
     }
 
+    /// Keep what another request learned about this server, so the next round does not
+    /// send a rejected field again. Effort is left alone: a summary asks for its own level.
+    fn learn_from(&mut self, other: &Self) {
+        self.cache_key &= other.cache_key;
+        self.max_tokens &= other.max_tokens;
+        self.stream_opts &= other.stream_opts;
+    }
+
     /// Turn off optional OpenAI request fields rejected by strict non-OpenAI servers.
     fn strip_rejected(&mut self, err_lower: &str, configured_effort: Option<&str>) -> bool {
         // Read only what the error is about, not the list of what the server accepts
@@ -1166,8 +1174,8 @@ fn summarize_turns(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let mut opts = opts.clone();
-    opts.apply_rejections();
+    let mut local = opts.clone();
+    local.apply_rejections();
     let transcript = build_compact_transcript(slice, &memory.summary, max_transcript_chars);
     if transcript.trim().is_empty() {
         return Err("empty transcript".into());
@@ -1196,29 +1204,31 @@ into one updated summary. Output no `@@@` blocks.";
             "messages": sum_msgs,
             "stream": true,
         });
-        if opts.stream_opts {
+        if local.stream_opts {
             body["stream_options"] = json!({"include_usage": true});
         }
-        if opts.max_tokens {
+        if local.max_tokens {
             let cap = cfg.max_output_tokens.unwrap_or(1_024).min(2_048);
             body["max_completion_tokens"] = json!(cap);
         }
-        if opts.effort && cfg.reasoning_effort.is_some() {
+        if local.effort && cfg.reasoning_effort.is_some() {
             body["reasoning_effort"] = json!("low");
         }
         let mut r = send_with_retry(agent, url, cfg, &body, tx, cancel)?;
-        if r.status().as_u16() == 400 && opts.any() {
+        if r.status().as_u16() == 400 && local.any() {
             let raw = r
                 .body_mut()
                 .read_to_string()
                 .map_err(|e| format!("bad response (HTTP 400): {e}"))?;
-            if opts.strip_rejected(&raw.to_lowercase(), Some("low")) {
+            if local.strip_rejected(&raw.to_lowercase(), Some("low")) {
                 continue;
             }
+            opts.learn_from(&local);
             return Err(format!("HTTP 400: {raw}"));
         }
         break r;
     };
+    opts.learn_from(&local);
     let msg = read_reply_inner(&mut resp, None, cancel, used, cfg.timeout_secs)?;
     let reply = msg["content"]
         .as_str()
@@ -3003,6 +3013,13 @@ mod tests {
         ] {
             assert_eq!(remembered(err, effort), want, "{err}");
         }
+
+        // a summary's fallback strip carries over to the chat, but not its effort
+        let mut chat = fresh();
+        let mut summary = fresh();
+        assert!(summary.strip_rejected("extra inputs are not permitted", Some("low")));
+        chat.learn_from(&summary);
+        assert!(!chat.cache_key && !chat.max_tokens && chat.effort && chat.stream_opts);
 
         // a capped effort is remembered as a cap, so later rounds still send high
         let mut opts = fresh();
