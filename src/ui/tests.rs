@@ -3059,23 +3059,46 @@ fn auto_compact_overflow_recovery_and_manual_compact() {
         Some(Item::Assistant(t)) if t == "Recovered answer."
     ));
 
-    // 4. A failure after summarizing must leave both saved files at the previous checkpoint.
-    let before = crate::memory::load_chat(&d).unwrap();
-    let old_msgs = app.chat.msgs.clone();
+    // 4. A summary the model wrote is saved even when the run then fails, so the next
+    // question does not pay for it again. The failed run's own notes are not saved.
     let overflow = (
         "400|application/json",
         r#"{"error":{"code":"context_length_exceeded","message":"context length exceeded"}}"#
             .to_string(),
     );
-    let prepared = sse(&[json!({"content": "This summary must not be committed."})]);
+    let prepared = sse(&[json!({"content": "- Summary kept after the failure."})]);
     let failed = ("401|application/json", r#"{"error":"bad key"}"#.to_string());
     let (url4, seen4) = fake_llm_rec(vec![overflow, prepared, failed]);
     app.chat.cfg = Some(mk_cfg(url4));
     app.chat_send("Preference: this note must not be committed".into());
     wait_done(&mut app);
     assert_eq!(seen4.lock().unwrap().len(), 3);
-    assert_eq!(app.chat.msgs, old_msgs);
-    assert_eq!(crate::memory::load_chat(&d).unwrap(), before);
+    assert!(matches!(app.chat.items.last(), Some(Item::Error(e)) if e.contains("401")));
+    assert_eq!(crate::llm::turn_count(&app.chat.msgs), 0);
+    assert!(
+        app.memory
+            .summary
+            .contains("Summary kept after the failure.")
+    );
+    assert_eq!(app.memory.notes, vec!["auth keys stay global"]);
+    let reopened = App::new(d.to_path_buf());
+    assert_eq!(reopened.memory.summary, app.memory.summary);
+    assert_eq!(crate::llm::turn_count(&reopened.chat.msgs), 0);
+
+    let (url4b, seen4b) = fake_llm_rec(vec![sse(&[json!({"content": "Answered."})])]);
+    app.chat.cfg = Some(mk_cfg(url4b));
+    app.chat_send("Try again?".into());
+    wait_done(&mut app);
+    let bodies4b = seen4b.lock().unwrap().clone();
+    assert_eq!(bodies4b.len(), 1, "no second compaction request");
+    let retry: serde_json::Value = serde_json::from_str(&bodies4b[0]).unwrap();
+    assert!(
+        retry["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Summary kept after the failure.")
+    );
+    assert_eq!(crate::llm::turn_count(&app.chat.msgs), 1);
 
     // 5. A concurrent memory edit must not discard a successful answer or revive stale notes.
     let (url5, _) = fake_llm_rec(vec![sse(&[json!({"content": "Answer still saved."})])]);

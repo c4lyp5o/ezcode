@@ -43,6 +43,16 @@ pub enum Ev {
     Ask(RunAsk),
     /// a line for the chat about what a command did
     Info(String),
+    /// Earlier turns were summarized by the model, which costs a request. The app saves
+    /// `history` (the conversation before this question) with `memory` right away, so a
+    /// run that fails later does not pay for the summary again. It answers with the memory
+    /// it saved, or `None` when it could not save it as given.
+    Compacted {
+        history: Vec<Value>,
+        memory: crate::memory::Memory,
+        turns: usize,
+        reply: Sender<Option<crate::memory::Memory>>,
+    },
     /// Successful conversation, staged memory, and number of earlier turns removed.
     Done(Vec<Value>, Option<crate::memory::Memory>, usize),
     Err(String),
@@ -448,8 +458,10 @@ pub fn spawn(
         let limits = Limits::for_context(cfg.context);
         let mut max_tokens_cap = cfg.max_output_tokens;
         let mut overflow_retries = 0usize;
-        let original_memory = memory.clone();
-        let original_turns = turn_count(&msgs);
+        let mut saved = Baseline {
+            memory: memory.clone(),
+            turns: turn_count(&msgs),
+        };
         let mut previews = CommandPreviews::default();
         let reads = tools::ReadCache::default();
         let max = cfg.max_steps.max(1);
@@ -465,6 +477,7 @@ pub fn spawn(
             &branch,
             &mut msgs,
             &mut memory,
+            &mut saved,
             &mut opts,
             &mut used.compaction,
             &tx,
@@ -541,6 +554,7 @@ pub fn spawn(
                                 &branch,
                                 &mut msgs,
                                 &mut memory,
+                                &mut saved,
                                 &mut max_tokens_cap,
                                 overflow_retries,
                                 &mut opts,
@@ -642,8 +656,8 @@ pub fn spawn(
                 if let Some(reply) = text {
                     previews.remember_verified(reply, &mut memory);
                 }
-                let compacted = original_turns.saturating_sub(turn_count(&msgs));
-                let proposed = (compacted > 0 || memory != original_memory).then_some(memory);
+                let compacted = saved.turns.saturating_sub(turn_count(&msgs));
+                let proposed = (compacted > 0 || memory != saved.memory).then_some(memory);
                 let _ = tx.send(Ev::Done(msgs, proposed, compacted));
                 return;
             }
@@ -984,6 +998,47 @@ fn user_turn_indices(msgs: &[Value]) -> Vec<usize> {
         .collect()
 }
 
+/// What the app has saved of this run: `Done` reports the turns removed and the memory
+/// changed since then.
+struct Baseline {
+    memory: crate::memory::Memory,
+    turns: usize,
+}
+
+/// Hand a summary the model just wrote to the app ([`Ev::Compacted`]) and wait for it to
+/// be saved. When it is, the run goes on from the saved memory, so `Done` reports only
+/// what changed after it. When it is not (another window changed memory, or saving
+/// failed), nothing moves and `Done` settles it as before. False when the run must stop.
+fn keep_compaction(
+    msgs: &[Value],
+    memory: &mut crate::memory::Memory,
+    saved: &mut Baseline,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> bool {
+    let question = msgs
+        .iter()
+        .rposition(|m| m["role"] == "user")
+        .unwrap_or(msgs.len());
+    let (reply, answer) = std::sync::mpsc::channel();
+    let ev = Ev::Compacted {
+        history: msgs[..question].to_vec(),
+        memory: memory.clone(),
+        turns: saved.turns.saturating_sub(turn_count(msgs)),
+        reply,
+    };
+    if !send_event(tx, cancel, ev) {
+        return false;
+    }
+    // the app answers at once; if it goes away instead, the sender drops and recv ends
+    if let Ok(Some(kept)) = answer.recv() {
+        *memory = kept;
+        saved.memory = memory.clone();
+        saved.turns = turn_count(msgs);
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn auto_compact_if_needed(
     agent: &ureq::Agent,
@@ -993,6 +1048,7 @@ fn auto_compact_if_needed(
     branch: &str,
     msgs: &mut Vec<Value>,
     memory: &mut crate::memory::Memory,
+    saved: &mut Baseline,
     opts: &mut OptionalParams,
     used: &mut Usage,
     tx: &Sender<Ev>,
@@ -1050,6 +1106,9 @@ fn auto_compact_if_needed(
     };
     msgs.drain(users[0]..drain_end);
     refresh_system_prompt(msgs, root, branch, memory, cfg.run_commands);
+    if outcome.is_ok() && !keep_compaction(msgs, memory, saved, tx, cancel) {
+        return false;
+    }
     send_event(tx, cancel, Ev::Info(info))
 }
 
@@ -1062,6 +1121,7 @@ fn recover_from_overflow(
     branch: &str,
     msgs: &mut Vec<Value>,
     memory: &mut crate::memory::Memory,
+    saved: &mut Baseline,
     max_tokens_cap: &mut Option<usize>,
     attempt: usize,
     opts: &mut OptionalParams,
@@ -1105,6 +1165,9 @@ fn recover_from_overflow(
         }
         msgs.drain(users[0]..drain_end);
         refresh_system_prompt(msgs, root, branch, memory, cfg.run_commands);
+        if outcome.is_ok() && !keep_compaction(msgs, memory, saved, tx, cancel) {
+            return false;
+        }
         stub_current_turn_tools(msgs, false);
     } else {
         stub_current_turn_tools(msgs, true);

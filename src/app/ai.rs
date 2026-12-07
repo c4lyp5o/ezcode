@@ -584,7 +584,10 @@ impl App {
         let Some(cfg) = self.chat.cfg.clone() else {
             let mut next = self.memory.clone();
             llm::record_turns_locally(&self.chat.msgs, &mut next);
-            if self.save_chat_checkpoint(Vec::new(), Some(next), turns) && self.chat.msgs.is_empty()
+            if self
+                .save_chat_checkpoint(Vec::new(), Some(next), turns)
+                .is_some()
+                && self.chat.msgs.is_empty()
             {
                 self.chat.items.push(Item::Info(format!(
                     "compacted {turns} turn(s) locally into folder memory (/memory to view)"
@@ -664,13 +667,23 @@ impl App {
                     self.chat.live = false;
                     self.run_ask = Some(ask);
                 }
+                Ev::Compacted {
+                    history,
+                    memory,
+                    turns,
+                    reply,
+                } => {
+                    let kept =
+                        self.save_chat_checkpoint(history, Some(memory), turns) == Some(true);
+                    let _ = reply.send(kept.then(|| self.memory.clone()));
+                }
                 Ev::Done(m, memory, compacted) => {
                     self.run_ask = None;
                     self.chat.live = false;
                     self.chat.busy = false;
                     self.chat.rx = None;
                     let saved = self.save_chat_checkpoint(m, memory, compacted);
-                    self.finish_fix(saved);
+                    self.finish_fix(saved.is_some());
                 }
                 Ev::Err(e) => self.end_run_with_error(e),
             }
@@ -691,12 +704,15 @@ impl App {
         }
     }
 
+    /// Save the chat with `proposed` memory. `None` when nothing could be saved, and
+    /// `Some(false)` when the chat was saved but another window had changed memory, so
+    /// `proposed` was not (the compacted turns are kept in the chat instead).
     fn save_chat_checkpoint(
         &mut self,
         msgs: Vec<serde_json::Value>,
         proposed: Option<Memory>,
         compacted: usize,
-    ) -> bool {
+    ) -> Option<bool> {
         let snapshot = chat::snapshot(&self.chat, &msgs, false);
         let mut restored = None;
         let changed_memory = proposed.is_some();
@@ -745,12 +761,12 @@ impl App {
                         "checkpoint saved, but chat recovery is pending: {e}"
                     )));
                 }
-                true
+                Some(!saved.memory_conflict)
             }
             Err(e) => {
                 self.msg = format!("could not save chat: {e}");
                 self.chat.items.push(Item::Error(self.msg.clone()));
-                false
+                None
             }
         }
     }

@@ -157,7 +157,8 @@ fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
                 let _ = ask.reply.send(false);
             }
             Ev::Stats(_, _, u) => usage = u.total(),
-            Ev::Delta(_) | Ev::Info(_) => {}
+            // nothing is saved here; dropping the reply tells the run so
+            Ev::Delta(_) | Ev::Info(_) | Ev::Compacted { .. } => {}
         }
     }
     let secs = started.elapsed().as_secs_f64();
