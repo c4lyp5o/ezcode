@@ -324,7 +324,6 @@ impl App {
             })
             .collect();
         let added = if sent.is_none() {
-            self.add_ai_memories(&text);
             self.add_ai_notes(&text)
         } else {
             0
@@ -391,36 +390,6 @@ impl App {
             self.msg = format!("could not save notes: {e}");
         }
         added
-    }
-
-    pub(super) fn add_ai_memories(&mut self, text: &str) -> usize {
-        let facts = memory::parse_ai(text);
-        if facts.is_empty() {
-            return 0;
-        }
-        match memory::update(&self.root, false, |mem| {
-            facts
-                .iter()
-                .filter_map(|fact| mem.remember(fact))
-                .collect::<Vec<_>>()
-        }) {
-            Ok((latest, notes)) => {
-                self.memory = latest;
-                let added = notes.len();
-                for note in notes {
-                    self.chat
-                        .items
-                        .push(Item::Info(format!("remembered: {note}")));
-                }
-                added
-            }
-            Err(e) => {
-                self.chat
-                    .items
-                    .push(Item::Error(format!("could not save folder memory: {e}")));
-                0
-            }
-        }
     }
 
     pub(super) fn proposal_key(&mut self, k: KeyEvent) {

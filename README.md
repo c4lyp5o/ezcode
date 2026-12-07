@@ -340,13 +340,20 @@ sent along with your next question so the AI remembers it. Type `/` in the chat 
 from the command list (`↑`/`↓`, `Tab`, `Enter`, or click). `/new` starts over: it clears the
 chat on screen while keeping your saved folder memory.
 
-ezcode also keeps a small memory for each folder in your config directory, shared across
-git worktrees of the same repository. The AI adds durable project facts when it learns
-them, and when a long chat grows large (or reaches a model's context limit) ezcode
-summarizes older turns into folder memory on its own so the chat can keep going. Type
-`/compact` (or `/compact <what to keep>`) to summarize the current chat at any time,
-`/memory` to read what is saved, `/remember bun test runs the suite` to add a note
-yourself, and `/forget 1` or `/forget all` to remove notes.
+ezcode keeps folder memory in your config directory and shares it across worktrees of the
+same repository. Start a line in your message with `Project fact:` or `Preference:` to save
+it automatically when the AI finishes. The AI can also save a standard test or build
+command after ezcode sees it succeed.
+
+1. Type `/memory` to see saved notes and earlier conversation.
+2. Type `/remember bun test runs the suite` to save a note right away.
+3. Type `/forget 1` to remove the first note in the list you saw, or `/forget all` to clear
+   notes and the summary.
+
+When a chat grows large, ezcode summarizes older turns so you can keep going. Type
+`/compact` or `/compact <what to keep>` to do this yourself. The summary and shortened
+chat are saved together when the AI finishes. To remove the current chat and its
+saved memory, use both `/clear` and `/forget all`.
 
 ### Let the AI run commands
 

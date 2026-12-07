@@ -309,6 +309,7 @@ impl App {
 
     pub fn chat_send(&mut self, text: String) {
         self.chat.open = true;
+        let declared_notes = memory::declared_notes(&text);
         let text = text.trim().to_string();
         if text.eq_ignore_ascii_case("/memory") {
             if !self.refresh_memory() {
@@ -433,11 +434,21 @@ impl App {
             "/explain" | "/summary" => 8,
             _ => 15,
         };
-        self.chat_request(text, prompt, steps);
+        self.chat_request_with_notes(text, prompt, steps, declared_notes);
     }
 
     /// Send `prompt` to the AI; the chat shows `text` as the user's message.
     pub(super) fn chat_request(&mut self, text: String, prompt: String, steps: usize) {
+        self.chat_request_with_notes(text, prompt, steps, Vec::new());
+    }
+
+    fn chat_request_with_notes(
+        &mut self,
+        text: String,
+        prompt: String,
+        steps: usize,
+        declared_notes: Vec<String>,
+    ) {
         if !self.chat.busy {
             self.run_text.clear();
         }
@@ -500,6 +511,7 @@ impl App {
                 owned: self.chat.owned.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
+                declared_notes,
             },
         );
     }
@@ -550,6 +562,7 @@ impl App {
                 owned: self.chat.owned.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
+                declared_notes: Vec::new(),
             },
         );
     }
