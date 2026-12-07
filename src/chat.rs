@@ -314,7 +314,7 @@ impl Chat {
 }
 
 /// Build the chat document for the same checkpoint that saves folder memory.
-pub fn snapshot(chat: &Chat, msgs: &[Value]) -> String {
+pub fn snapshot(chat: &Chat, msgs: &[Value], preserve_turns: bool) -> String {
     let saved_items: Vec<Value> = chat
         .items
         .iter()
@@ -334,7 +334,11 @@ pub fn snapshot(chat: &Chat, msgs: &[Value]) -> String {
         .filter(|m| m["role"] != "system")
         .cloned()
         .collect();
-    crate::llm::compact_for_save(&mut msgs);
+    if preserve_turns {
+        crate::llm::trim_prior_turns(&mut msgs);
+    } else {
+        crate::llm::compact_for_save(&mut msgs);
+    }
     let refs: Vec<Value> = chat
         .refs
         .iter()
@@ -346,6 +350,30 @@ pub fn snapshot(chat: &Chat, msgs: &[Value]) -> String {
         "refs": refs,
     });
     doc.to_string()
+}
+
+/// Restore the whole turns a worker dropped when its proposed summary can't be saved.
+pub fn restore_turns(previous: &[Value], completed: &[Value], compacted: usize) -> Vec<Value> {
+    if compacted == 0 {
+        return completed.to_vec();
+    }
+    let mut users = previous
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| msg["role"] == "user");
+    let Some((start, _)) = users.next() else {
+        return completed.to_vec();
+    };
+    let end = users
+        .nth(compacted - 1)
+        .map_or(previous.len(), |(index, _)| index);
+    let system = usize::from(completed.first().is_some_and(|m| m["role"] == "system"));
+    completed[..system]
+        .iter()
+        .chain(previous[start..end].iter())
+        .chain(completed[system..].iter())
+        .cloned()
+        .collect()
 }
 
 /// Find `path:line` / `path:line-line` tokens that name real repo files.

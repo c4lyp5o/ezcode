@@ -157,39 +157,62 @@ pub fn update<T>(
     Ok((next, result))
 }
 
-/// Commit the successful chat and its memory together. A changed memory
-/// revision would make a compaction stale, so keep the original chat on conflict.
+pub struct SavedChat {
+    pub memory: Memory,
+    pub revision: Option<u64>,
+    pub memory_conflict: bool,
+    pub deferred: Option<io::Error>,
+}
+
+/// Commit the successful chat with its memory, or save the supplied chat without
+/// the proposed memory when another window has already changed it.
 pub fn commit_chat(
     root: &Path,
     expected_chat: Option<u64>,
     chat: &str,
     proposed: Option<Memory>,
-) -> io::Result<(Memory, Option<u64>, Option<io::Error>)> {
+    fallback: impl FnOnce() -> Option<String>,
+) -> io::Result<SavedChat> {
     let mut store = Store::open(root)?;
     store.check_chat(expected_chat)?;
     let current = store.memory();
-    let next_chat_revision = store.chat_path.as_ref().map(|_| chat_revision(chat));
-    let Some(mut next) = proposed.filter(|next| next != &current) else {
-        if let Some(path) = &store.chat_path {
-            replace(path, chat)?;
-        }
-        return Ok((current, next_chat_revision, None));
+    let memory_conflict = proposed
+        .as_ref()
+        .is_some_and(|next| next.revision != current.revision);
+    let alternate;
+    let chat = if memory_conflict {
+        alternate = fallback()
+            .ok_or_else(|| io::Error::other("folder memory changed in another window"))?;
+        &alternate
+    } else {
+        chat
     };
-    if next.revision != current.revision {
-        return Err(io::Error::other(
-            "folder memory changed in another window. Retry the request",
-        ));
+    let revision = store.chat_path.as_ref().map(|_| chat_revision(chat));
+    if let Some(mut next) = proposed.filter(|next| !memory_conflict && next != &current) {
+        bump(&mut next)?;
+        let pending = match &store.chat_path {
+            Some(path) => {
+                json!({"path": path.to_str().ok_or_else(|| io::Error::other("invalid chat path"))?, "chat": chat})
+            }
+            None => Value::Null,
+        };
+        store.write_memory(root, &next, pending)?;
+        return Ok(SavedChat {
+            memory: next,
+            revision,
+            memory_conflict,
+            deferred: store.recover().err(),
+        });
     }
-    bump(&mut next)?;
-    let pending = match &store.chat_path {
-        Some(path) => {
-            json!({"path": path.to_str().ok_or_else(|| io::Error::other("invalid chat path"))?, "chat": chat})
-        }
-        None => Value::Null,
-    };
-    store.write_memory(root, &next, pending)?;
-    let deferred = store.recover().err();
-    Ok((next, next_chat_revision, deferred))
+    if let Some(path) = &store.chat_path {
+        replace(path, chat)?;
+    }
+    Ok(SavedChat {
+        memory: current,
+        revision,
+        memory_conflict,
+        deferred: None,
+    })
 }
 
 pub fn clear_chat(root: &Path, expected: Option<u64>) -> io::Result<()> {
@@ -383,7 +406,7 @@ mod tests {
         stale.summary = "obsolete compacted turn".into();
         update(&repo.0, true, |mem| mem.forget("all")).unwrap();
 
-        assert!(commit_chat(&worktree, None, "{}", Some(stale)).is_err());
+        assert!(commit_chat(&worktree, None, "{}", Some(stale), || None).is_err());
         let (current, chat) = load_chat(&worktree).unwrap();
         assert!(current.is_empty());
         assert!(chat.is_none());
@@ -392,7 +415,9 @@ mod tests {
     #[test]
     fn a_committed_checkpoint_recovers_after_a_failed_chat_write() {
         let repo = Repo::new("recovery");
-        let (_, before, _) = commit_chat(&repo.0, None, r#"{"msgs":[1]}"#, None).unwrap();
+        let before = commit_chat(&repo.0, None, r#"{"msgs":[1]}"#, None, || None)
+            .unwrap()
+            .revision;
         let mut next = load(&repo.0).unwrap();
         next.remember("confirmed preference");
         next.summary = "compacted context".into();
@@ -400,23 +425,22 @@ mod tests {
         let chat_path = git::git_dir_file(&repo.0, "ezcode-chat.json").unwrap();
         let blocker = chat_path.with_extension("json.tmp");
         fs::create_dir(&blocker).unwrap();
-        let (saved, after, deferred) =
-            commit_chat(&repo.0, before, r#"{"msgs":[2]}"#, Some(next)).unwrap();
-        assert!(deferred.is_some());
+        let saved = commit_chat(&repo.0, before, r#"{"msgs":[2]}"#, Some(next), || None).unwrap();
+        assert!(saved.deferred.is_some());
         assert_eq!(fs::read_to_string(&chat_path).unwrap(), r#"{"msgs":[1]}"#);
         assert!(load_chat(&repo.0).is_err());
         fs::remove_dir(&blocker).unwrap();
 
         for _ in 0..2 {
             let (memory, chat) = load_chat(&repo.0).unwrap();
-            assert_eq!(memory, saved);
+            assert_eq!(memory, saved.memory);
             assert_eq!(chat.as_deref(), Some(r#"{"msgs":[2]}"#));
         }
-        assert!(commit_chat(&repo.0, before, "{}", None).is_err());
+        assert!(commit_chat(&repo.0, before, "{}", None, || None).is_err());
         assert!(clear_chat(&repo.0, before).is_err());
-        clear_chat(&repo.0, after).unwrap();
+        clear_chat(&repo.0, saved.revision).unwrap();
         let (memory, chat) = load_chat(&repo.0).unwrap();
-        assert_eq!(memory, saved);
+        assert_eq!(memory, saved.memory);
         assert!(chat.is_none());
     }
 }

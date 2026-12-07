@@ -533,7 +533,8 @@ impl App {
         let Some(cfg) = self.chat.cfg.clone() else {
             let mut next = self.memory.clone();
             llm::record_turns_locally(&self.chat.msgs, &mut next);
-            if self.save_chat_checkpoint(Vec::new(), Some(next)) {
+            if self.save_chat_checkpoint(Vec::new(), Some(next), turns) && self.chat.msgs.is_empty()
+            {
                 self.chat.items.push(Item::Info(format!(
                     "compacted {turns} turn(s) locally into folder memory (/memory to view)"
                 )));
@@ -607,12 +608,12 @@ impl App {
                     self.chat.live = false;
                     self.run_ask = Some(ask);
                 }
-                Ev::Done(m, memory) => {
+                Ev::Done(m, memory, compacted) => {
                     self.run_ask = None;
                     self.chat.live = false;
                     self.chat.busy = false;
                     self.chat.rx = None;
-                    let saved = self.save_chat_checkpoint(m, memory);
+                    let saved = self.save_chat_checkpoint(m, memory, compacted);
                     self.finish_fix(saved);
                 }
                 Ev::Err(e) => self.end_run_with_error(e),
@@ -638,23 +639,52 @@ impl App {
         &mut self,
         msgs: Vec<serde_json::Value>,
         proposed: Option<Memory>,
+        compacted: usize,
     ) -> bool {
-        let snapshot = chat::snapshot(&self.chat, &msgs);
+        let snapshot = chat::snapshot(&self.chat, &msgs, false);
+        let mut restored = None;
         let changed_memory = proposed.is_some();
-        let result = memory::commit_chat(&self.root, self.chat.saved_revision, &snapshot, proposed);
+        let result = memory::commit_chat(
+            &self.root,
+            self.chat.saved_revision,
+            &snapshot,
+            proposed,
+            || {
+                if compacted == 0 {
+                    return Some(snapshot.clone());
+                }
+                let turns = chat::restore_turns(&self.chat.msgs, &msgs, compacted);
+                let fallback = chat::snapshot(&self.chat, &turns, true);
+                restored = Some(turns);
+                Some(fallback)
+            },
+        );
         match result {
-            Ok((latest, revision, deferred)) => {
-                for note in &latest.notes {
-                    if changed_memory && !self.memory.notes.contains(note) {
-                        self.chat
-                            .items
-                            .push(Item::Info(format!("remembered: {note}")));
+            Ok(saved) => {
+                if saved.memory_conflict {
+                    let message = if compacted > 0 {
+                        "folder memory changed in another window. Chat saved with earlier turns intact"
+                    } else {
+                        "folder memory changed in another window. Chat saved without new memory notes"
+                    };
+                    self.chat.items.push(Item::Info(message.into()));
+                } else if changed_memory {
+                    for note in &saved.memory.notes {
+                        if !self.memory.notes.contains(note) {
+                            self.chat
+                                .items
+                                .push(Item::Info(format!("remembered: {note}")));
+                        }
                     }
                 }
-                self.memory = latest;
-                self.chat.saved_revision = revision;
-                self.chat.msgs = msgs;
-                if let Some(e) = deferred {
+                self.memory = saved.memory;
+                self.chat.saved_revision = saved.revision;
+                self.chat.msgs = if saved.memory_conflict {
+                    restored.unwrap_or(msgs)
+                } else {
+                    msgs
+                };
+                if let Some(e) = saved.deferred {
                     self.chat.items.push(Item::Error(format!(
                         "checkpoint saved, but chat recovery is pending: {e}"
                     )));

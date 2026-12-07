@@ -678,7 +678,7 @@ fn streamed_text_grows_live_and_tool_calls_run() {
     app.chat_poll();
     assert!(matches!(app.chat.items.last(), Some(Item::Assistant(t)) if t == "Hello"));
     tx.send(crate::llm::Ev::Text("Hello".into())).unwrap();
-    tx.send(crate::llm::Ev::Done(vec![], None)).unwrap();
+    tx.send(crate::llm::Ev::Done(vec![], None, 0)).unwrap();
     app.chat_poll();
     let n = app
         .chat
@@ -3017,6 +3017,54 @@ fn auto_compact_overflow_recovery_and_manual_compact() {
     assert_eq!(seen4.lock().unwrap().len(), 3);
     assert_eq!(app.chat.msgs, old_msgs);
     assert_eq!(crate::memory::load_chat(&d).unwrap(), before);
+
+    // 5. A concurrent memory edit must not discard a successful answer or revive stale notes.
+    let (url5, _) = fake_llm_rec(vec![sse(&[json!({"content": "Answer still saved."})])]);
+    app.chat.cfg = Some(mk_cfg(url5));
+    app.chat_send("Preference: stale proposal".into());
+    crate::memory::update(&d, true, |memory| memory.forget("all")).unwrap();
+    wait_done(&mut app);
+    assert!(app.memory.is_empty());
+    let reopened = App::new(d.to_path_buf());
+    assert_eq!(
+        reopened.chat.msgs.last().unwrap()["content"],
+        "Answer still saved."
+    );
+
+    // 6. Even a history larger than the usual save cap is retained if its summary lost a race.
+    app.chat
+        .msgs
+        .push(json!({"role": "user", "content": "Keep this old turn"}));
+    app.chat
+        .msgs
+        .push(json!({"role": "assistant", "content": "x".repeat(130_000)}));
+    let before_turns = crate::llm::turn_count(&app.chat.msgs);
+    let (url6, seen6) = fake_llm_rec(vec![
+        sse(&[json!({"content": "Stale summary."})]),
+        sse(&[json!({"content": "Answer with history intact."})]),
+    ]);
+    app.chat.cfg = Some(mk_cfg(url6));
+    app.chat_send("What comes next?".into());
+    crate::memory::update(&d, false, |memory| memory.set_summary("Newer summary.")).unwrap();
+    wait_done(&mut app);
+    assert_eq!(seen6.lock().unwrap().len(), 2);
+    assert_eq!(app.memory.summary, "Newer summary.");
+    let reopened = App::new(d.to_path_buf());
+    assert_eq!(
+        crate::llm::turn_count(&reopened.chat.msgs),
+        before_turns + 1
+    );
+    assert!(
+        reopened
+            .chat
+            .msgs
+            .iter()
+            .any(|m| m["content"] == "Keep this old turn")
+    );
+    assert_eq!(
+        reopened.chat.msgs.last().unwrap()["content"],
+        "Answer with history intact."
+    );
 }
 
 #[test]

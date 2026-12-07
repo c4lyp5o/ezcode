@@ -43,8 +43,8 @@ pub enum Ev {
     Ask(RunAsk),
     /// a line for the chat about what a command did
     Info(String),
-    /// Successful conversation and optional staged memory update.
-    Done(Vec<Value>, Option<crate::memory::Memory>),
+    /// Successful conversation, staged memory, and number of earlier turns removed.
+    Done(Vec<Value>, Option<crate::memory::Memory>, usize),
     Err(String),
 }
 
@@ -301,7 +301,7 @@ pub fn spawn_compact(
         let turns = turn_count(&msgs);
         if turns == 0 {
             let _ = tx.send(Ev::Info("nothing to compact yet".into()));
-            let _ = tx.send(Ev::Done(msgs, None));
+            let _ = tx.send(Ev::Done(msgs, None, 0));
             return;
         }
         if !send_event(
@@ -349,7 +349,7 @@ pub fn spawn_compact(
         if !send_event(&tx, &cancel, Ev::Stats(0, started.elapsed(), used)) {
             return;
         }
-        let _ = tx.send(Ev::Done(out, Some(memory)));
+        let _ = tx.send(Ev::Done(out, Some(memory), turns));
     });
 }
 
@@ -381,6 +381,7 @@ pub fn spawn(
         let mut max_tokens_cap = cfg.max_output_tokens;
         let mut overflow_retries = 0usize;
         let original_memory = memory.clone();
+        let original_turns = turn_count(&msgs);
         let mut previews = CommandPreviews::default();
         let reads = tools::ReadCache::default();
         let max = cfg.max_steps.max(1);
@@ -546,8 +547,9 @@ pub fn spawn(
                 if let Some(reply) = text {
                     previews.remember_verified(reply, &mut memory);
                 }
-                let proposed = (memory != original_memory).then_some(memory);
-                let _ = tx.send(Ev::Done(msgs, proposed));
+                let compacted = original_turns.saturating_sub(turn_count(&msgs));
+                let proposed = (compacted > 0 || memory != original_memory).then_some(memory);
+                let _ = tx.send(Ev::Done(msgs, proposed, compacted));
                 return;
             }
             rounds += 1;
