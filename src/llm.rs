@@ -1956,19 +1956,27 @@ fn trim_latest_tool_batch(msgs: &mut [Value], budget: usize) -> Vec<usize> {
     changed
 }
 
-/// Cap the latest batch, then shorten older results when the turn reaches 16 KB.
+/// Cap the latest batch, then shorten older results once they reach 16 KB on their own.
+/// The turn's first `git_diff` result stays whole: a review cites it until the end.
 /// Return the changed indices so a read whose result was cut can be requested again.
 fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
     let mut stubbed = trim_latest_tool_batch(msgs, TRIM_TRIGGER);
     let start = msgs.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
-    let recent = msgs[start..]
-        .iter()
-        .rposition(|m| m["role"] == "assistant")
-        .unwrap_or(0);
-    let mut bytes: usize = msgs[start..]
-        .iter()
-        .filter(|m| m["role"] == "tool")
-        .filter_map(|m| m["content"].as_str())
+    let recent = start
+        + msgs[start..]
+            .iter()
+            .rposition(|m| m["role"] == "assistant")
+            .unwrap_or(0);
+    let pinned = (start..recent).find(|&i| {
+        msgs[i]["role"] == "tool"
+            && msgs[i]["content"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("<tool_result name=\"git_diff\">"))
+    });
+    let older = |i: usize| Some(i) != pinned && msgs[i]["role"] == "tool";
+    let mut bytes: usize = (start..recent)
+        .filter(|&i| older(i))
+        .filter_map(|i| msgs[i]["content"].as_str())
         .map(str::len)
         .sum();
     if bytes < TRIM_TRIGGER {
@@ -1977,9 +1985,9 @@ fn trim_run(msgs: &mut [Value]) -> Vec<usize> {
     for (idx, m) in msgs
         .iter_mut()
         .enumerate()
-        .take(start + recent)
+        .take(recent)
         .skip(start)
-        .filter(|(_, m)| m["role"] == "tool")
+        .filter(|(i, m)| Some(*i) != pinned && m["role"] == "tool")
     {
         if bytes <= TRIM_TARGET {
             break;
@@ -2509,6 +2517,32 @@ mod tests {
             26,
             "nothing removed, so every call keeps its answer"
         );
+    }
+
+    #[test]
+    fn trim_run_keeps_the_diff_and_counts_only_older_reads() {
+        let wrap = |name: &str, n: usize| json!({"role": "tool", "content": format!("<tool_result name=\"{name}\">\n{}\n</tool_result>", "x".repeat(n))});
+        let call = || json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c"}]});
+        let mut msgs = vec![
+            json!({"role": "user", "content": "review"}),
+            call(),
+            wrap("git_diff", 12_000),
+            call(),
+            wrap("read_file", 3_000),
+            wrap("read_file", 3_000),
+            wrap("read_file", 3_000),
+        ];
+        // Diff plus one batch of reads used to cross 16 KB and stub the diff.
+        assert!(trim_run(&mut msgs).is_empty());
+
+        msgs.extend([call(), wrap("read_file", 6_000), wrap("read_file", 6_000)]);
+        msgs.extend([call(), wrap("read_file", 6_000)]);
+        let diff = msgs[2].clone();
+        assert_eq!(trim_run(&mut msgs), vec![4, 5, 6, 8]);
+        assert_eq!(msgs[2], diff, "the turn's first diff stays whole");
+        assert!(msgs[9]["content"].as_str().unwrap().len() > 6_000);
+        assert!(msgs[11]["content"].as_str().unwrap().len() > 6_000);
+        assert!(trim_run(&mut msgs).is_empty());
     }
 
     #[test]
