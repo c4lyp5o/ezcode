@@ -48,20 +48,23 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     draw_footer(f, app, foot);
     if app.commit_box.open {
-        draw_commit(f, app, p);
+        app.popup_rect = draw_commit(f, app, p);
     } else if let Some((what, _)) = &app.trust.ask {
-        draw_trust(f, what, p);
+        app.popup_rect = draw_trust(f, what, p);
     } else if let Some(ask) = &app.run_ask {
-        draw_run_ask(f, &ask.cmd, &ask.warnings, p);
+        app.popup_rect = draw_run_ask(f, &ask.cmd, &ask.warnings, p);
     } else if !app.proposals.is_empty() {
         app.popup_rect = draw_proposal(f, app, p);
     } else if app.notes_list.open {
         app.popup_rect = draw_notes(f, app, p);
     } else if app.log.open {
         app.popup_rect = draw_commits(f, app, p);
+    } else {
+        // no popup this frame: reset so the rect can't point at one that closed
+        app.popup_rect = Rect::default();
     }
     if app.help {
-        draw_help(f, &mut app.help_scroll, p);
+        app.popup_rect = draw_help(f, &mut app.help_scroll, p);
     }
     if let Some(d) = app.drag {
         if d.active {
@@ -184,6 +187,21 @@ fn key_hints<'a>(pairs: &[(&'a str, &'a str)], pinned: usize, width: u16, p: &Pa
     Line::from(out)
 }
 
+/// Width of one line-number column. A number longer than this is printed in full
+/// instead of being truncated, so the marker cell that follows it must not depend on
+/// reclaiming a leading space.
+const NUM_W: usize = 6;
+/// Columns a unified diff row spends before the code: two number columns, spaces, the
+/// sign and the note mark. `diff_lines` reserves exactly this much for them.
+/// (`NUM_W` + 1 + `NUM_W` + 1 + 1 + 1 = 16; when a marker is present it replaces one
+/// leading space, so the code span never runs off the row.)
+pub(crate) const DIFF_GUTTER: usize = 16;
+/// Same, for one side of the side-by-side view: one number, a space, the sign, the mark.
+/// `side()` formats the number at `NUM_W`, so this is `NUM_W + 1 + 1 + 1`.
+const SIDE_GUTTER: usize = 9;
+/// Same, for the file view: a 5-wide number, a space, the changed-line bar, a space.
+pub(crate) const FILE_GUTTER: usize = 8;
+
 fn disp_width(s: &str) -> usize {
     s.chars().map(crate::editor::char_display_width).sum()
 }
@@ -223,7 +241,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else if app.searching {
         let hint = "   in this file · Enter finds · Esc";
-        let cap = aw.saturating_sub(8 + 1 + disp_width(hint)).max(8);
+        let cap = aw
+            .saturating_sub(disp_width(" search ") + 1 + disp_width(hint))
+            .max(8);
         Line::from(vec![
             Span::styled(" search ", Style::new().fg(p.accent).bold()),
             Span::styled(tail_fit(&app.search_input, cap), Style::new().fg(p.ink)),
@@ -500,7 +520,7 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
     {
         let vcol = o.buf.visual_col();
         if vcol >= app.hscroll {
-            let cx = inner.x + 8 + (vcol - app.hscroll) as u16;
+            let cx = inner.x + FILE_GUTTER as u16 + (vcol - app.hscroll) as u16;
             let cy = inner.y + (o.buf.row - app.scroll) as u16;
             if cx < inner.x + inner.width && cy < inner.y + inner.height {
                 f.set_cursor_position((cx, cy));
@@ -699,8 +719,8 @@ fn bg_for(k: Kind, p: &Palette) -> (Color, Color) {
     }
 }
 
-fn num(n: Option<u32>, w: usize) -> String {
-    n.map_or(" ".repeat(w), |n| format!("{n:>w$}"))
+fn num(n: Option<u32>) -> String {
+    n.map_or(" ".repeat(NUM_W), |n| format!("{n:>NUM_W$}"))
 }
 
 fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> {
@@ -752,7 +772,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                 };
                 let mut v = vec![
                     Span::styled(
-                        format!("{} {} ", num(l.old, 5), num(l.new, 5)),
+                        format!("{} {} ", num(l.old), num(l.new)),
                         Style::new().fg(num_fg).bg(bg),
                     ),
                     Span::styled(sign.0.to_string(), Style::new().fg(sign.1).bg(bg).bold()),
@@ -763,7 +783,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                     &l.text,
                     l.emph,
                     app.hscroll,
-                    w.saturating_sub(14),
+                    w.saturating_sub(DIFF_GUTTER),
                     (bg, ebg),
                     p.dim,
                 ));
@@ -832,7 +852,7 @@ fn side(
     p: &Palette,
 ) -> Vec<Span<'static>> {
     let hs = app.hscroll;
-    let code_w = width.saturating_sub(8);
+    let code_w = width.saturating_sub(SIDE_GUTTER);
     let Some((h, l)) = pos else {
         return vec![Span::styled(" ".repeat(width), Style::new().bg(p.empty_bg))];
     };
@@ -850,10 +870,7 @@ fn side(
         app.noted(&fd.path, l)
     };
     let mut v = vec![
-        Span::styled(
-            format!("{} {sign}", num(n, 5)),
-            Style::new().fg(num_fg).bg(bg),
-        ),
+        Span::styled(format!("{} {sign}", num(n)), Style::new().fg(num_fg).bg(bg)),
         note_mark(marked, bg, p),
     ];
     v.extend(spans(&l.hl, &l.text, l.emph, hs, code_w, (bg, ebg), p.dim));
@@ -895,12 +912,28 @@ fn file_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
     out
 }
 
+/// Width of a popup, shared with callers that wrap text to fit inside one.
+fn popup_width(area: Rect) -> u16 {
+    100.min(area.width.saturating_sub(4))
+        .max(20.min(area.width))
+}
+
 fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) -> Rect {
     let area = f.area();
-    let w = 100
-        .min(area.width.saturating_sub(4))
-        .max(20.min(area.width));
-    let h = (lines.len() as u16 + 2)
+    let w = popup_width(area);
+    let inner_w = w.saturating_sub(2).max(1) as usize;
+    let rows: usize = lines
+        .iter()
+        .map(|line| {
+            let width: usize = line
+                .spans
+                .iter()
+                .map(|span| disp_width(&span.content))
+                .sum();
+            width.div_ceil(inner_w).max(1)
+        })
+        .sum();
+    let h = (rows as u16 + 2)
         .min(area.height.saturating_sub(2))
         .max(3.min(area.height));
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
@@ -910,7 +943,12 @@ fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) -
         .title(Line::styled(title, Style::new().fg(p.ink).bold()))
         .border_style(Style::new().fg(p.accent))
         .style(Style::new().bg(p.raised).fg(p.dim));
-    f.render_widget(Paragraph::new(lines).block(block), r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        r,
+    );
     r
 }
 
@@ -1017,7 +1055,7 @@ fn draw_commits(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
     popup(f, title, lines, p)
 }
 
-fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
+fn draw_commit(f: &mut Frame, app: &App, p: &Palette) -> Rect {
     let max_inner_h = f.area().height.saturating_sub(4) as usize;
     let footer_rows = 2 + usize::from(app.commit_box.drafting);
     let input_cap = max_inner_h.saturating_sub(footer_rows).max(1);
@@ -1042,10 +1080,10 @@ fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
         " Enter new line · Ctrl+S commit · Tab AI draft · Esc cancel",
         Style::new().fg(p.mute),
     ));
-    popup(f, format!(" Commit · {} ", app.commit_box.stat), lines, p);
+    popup(f, format!(" Commit · {} ", app.commit_box.stat), lines, p)
 }
 
-fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
+fn draw_trust(f: &mut Frame, what: &str, p: &Palette) -> Rect {
     let lines = vec![
         Line::styled(
             " This repository wants ezcode to run:",
@@ -1068,13 +1106,13 @@ fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
             Style::new().fg(p.mute),
         ),
     ];
-    popup(f, " Run the repository's formatter? ".into(), lines, p);
+    popup(f, " Run the repository's formatter? ".into(), lines, p)
 }
 
 /// Ask before running a command the AI wants. The whole command is always shown,
 /// wrapped to the popup, so what you approve is exactly what runs.
-fn draw_run_ask(f: &mut Frame, cmd: &str, warn: &[&str], p: &Palette) {
-    let inner = 100.min(f.area().width.saturating_sub(4)).saturating_sub(2) as usize;
+fn draw_run_ask(f: &mut Frame, cmd: &str, warn: &[&str], p: &Palette) -> Rect {
+    let inner = popup_width(f.area()).saturating_sub(2) as usize;
     let room = inner.saturating_sub(4).max(8);
     let mut lines = vec![
         Line::styled(
@@ -1122,7 +1160,7 @@ fn draw_run_ask(f: &mut Frame, cmd: &str, warn: &[&str], p: &Palette) {
             Style::new().fg(p.mute),
         ),
     ]);
-    popup(f, " Run this command? ".into(), lines, p);
+    popup(f, " Run this command? ".into(), lines, p)
 }
 
 fn draw_proposal(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
@@ -1281,7 +1319,7 @@ fn help_lines(sections: &[(&str, &[(&str, &str)])], p: &Palette) -> Vec<Line<'st
     out
 }
 
-fn draw_help(f: &mut Frame, scroll: &mut u16, p: &Palette) {
+fn draw_help(f: &mut Frame, scroll: &mut u16, p: &Palette) -> Rect {
     let area = f.area();
     // two columns when they fit side by side, else one that scrolls with j / k
     let split = 3;
@@ -1333,6 +1371,7 @@ fn draw_help(f: &mut Frame, scroll: &mut u16, p: &Palette) {
         all.extend(right);
         f.render_widget(Paragraph::new(all).scroll((*scroll, 0)), body);
     }
+    r
 }
 
 fn md_line(l: &str, in_code: bool, p: &Palette) -> Line<'static> {

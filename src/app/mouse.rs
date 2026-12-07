@@ -69,8 +69,7 @@ impl Drag {
     }
 }
 
-/// a row that starts with line numbers: `▎  12    13 + ` (diff, 14 wide, the first cell may
-/// hold the hunk mark) or `   12 ▎ ` (file, 8 wide)
+/// A code row that starts with line-number cells. The first diff cell may hold the hunk mark.
 fn is_gutter(row: &str, gutter: u16) -> bool {
     let c: Vec<char> = row.chars().collect();
     let nums = |r: std::ops::Range<usize>| {
@@ -78,10 +77,10 @@ fn is_gutter(row: &str, gutter: u16) -> bool {
             .all(|i| c.get(i).is_some_and(|x| x.is_ascii_digit() || *x == ' '))
     };
     match gutter {
-        14 => {
-            nums(1..11)
-                && c.get(12).is_some_and(|x| "+- ".contains(*x))
-                && c[1..11].iter().any(char::is_ascii_digit)
+        16 => {
+            nums(1..14)
+                && c.get(14).is_some_and(|x| "+- ".contains(*x))
+                && c[1..14].iter().any(char::is_ascii_digit)
         }
         8 => nums(0..6) && c[..6].iter().any(char::is_ascii_digit),
         _ => false,
@@ -116,8 +115,8 @@ impl App {
                 self.screen = None;
                 self.drag = None;
                 let gutter = match self.view {
-                    View::Files => 8,
-                    View::Diff if !self.split => 14,
+                    View::Files => crate::ui::FILE_GUTTER as u16,
+                    View::Diff if !self.split => crate::ui::DIFF_GUTTER as u16,
                     View::Diff => 0,
                 };
                 let area = if self.chat.open && inside(log) {
@@ -187,10 +186,16 @@ impl App {
             _ => 0,
         };
         if self.help {
+            let pr = self.popup_rect;
+            let in_help = pr.is_empty()
+                || (m.column >= pr.x
+                    && m.column < pr.x + pr.width
+                    && m.row > pr.y
+                    && m.row + 1 < pr.y + pr.height);
             match wheel {
-                1 => self.help_scroll += 3,
-                -1 => self.help_scroll = self.help_scroll.saturating_sub(3),
-                _ if down => self.help = false,
+                1 if in_help => self.help_scroll += 3,
+                -1 if in_help => self.help_scroll = self.help_scroll.saturating_sub(3),
+                _ if down && in_help => self.help = false,
                 _ => {}
             }
             return;

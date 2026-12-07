@@ -848,6 +848,7 @@ impl App {
             KeyCode::Char('?') => {
                 self.help = true;
                 self.help_scroll = 0;
+                self.popup_rect = Rect::default();
             }
             KeyCode::Char('a') => {
                 self.chat.open = true;
