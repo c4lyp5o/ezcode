@@ -3328,3 +3328,104 @@ fn reasoning_effort_lever_cycles_by_keys_mouse_and_slash_menu() {
     assert_eq!(r1["reasoning_effort"], "xhigh");
     assert_eq!(r2["reasoning_effort"], "high");
 }
+
+#[test]
+fn overflow_shortens_the_newest_batch_without_using_a_compaction_retry() {
+    use serde_json::json;
+    let d = TempDir(std::env::temp_dir().join(format!("ezcode-ob-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*d);
+    std::fs::create_dir_all(&*d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(
+        d.join("big.txt"),
+        format!("{}\n", "x".repeat(70)).repeat(150),
+    )
+    .unwrap();
+    let overflow = || {
+        (
+            "400|application/json",
+            r#"{"error":{"code":"context_length_exceeded","message":"context length exceeded"}}"#
+                .to_string(),
+        )
+    };
+    // Earlier answers of `answer_len` chars, then a read that overflows twice. Returns
+    // the last request and the answer shown.
+    let run = |answer_len: usize| {
+        crate::memory::update(&d, true, |m| m.forget("all")).unwrap();
+        let mut app = App::new(d.to_path_buf());
+        app.chat.msgs.clear();
+        for i in 0..2 {
+            app.chat
+                .msgs
+                .push(json!({"role": "user", "content": format!("question {i}")}));
+            app.chat.msgs.push(
+                json!({"role": "assistant", "content": format!("answer {i} {}", "y".repeat(answer_len))}),
+            );
+        }
+        let read = sse(&[
+            json!({"tool_calls": [{"index": 0, "id": "r1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"big.txt\",\"start\":1,\"end\":150}"}}]}),
+        ]);
+        let (url, seen) = fake_llm_rec(vec![
+            read,
+            overflow(),
+            overflow(),
+            sse(&[json!({"content": "- asked two questions"})]),
+            sse(&[json!({"content": "Recovered."})]),
+        ]);
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: url,
+            api_key: String::new(),
+            model: "test".into(),
+            read_secrets: false,
+            max_steps: 4,
+            prompt_cache: false,
+            max_output_tokens: Some(4_096),
+            reasoning_effort: None,
+            run_commands: false,
+            commands: vec![],
+            timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        });
+        app.chat_send("read big.txt".into());
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // read, overflow, shortened batch overflows, compaction, answer
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 5);
+        let last: serde_json::Value = serde_json::from_str(&bodies[4]).unwrap();
+        let answer = app.chat.items.iter().rev().find_map(|i| match i {
+            Item::Assistant(t) => Some(t.clone()),
+            _ => None,
+        });
+        (last, answer)
+    };
+    let tool_text = |last: &serde_json::Value| {
+        last["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .and_then(|m| m["content"].as_str())
+            .unwrap()
+            .to_string()
+    };
+
+    // Compacting the earlier turns is enough: the read and the answer's length stay.
+    let (last, answer) = run(3_000);
+    assert_eq!(last["max_completion_tokens"], 4_096);
+    let tool = tool_text(&last);
+    assert!(
+        tool.contains("batch limit") && !tool.contains("already"),
+        "{tool}"
+    );
+    assert_eq!(answer.as_deref(), Some("Recovered."));
+
+    // Compacting tiny turns does not shrink the prompt, so the last resort runs at once
+    // instead of the run failing with the overflow.
+    let (last, answer) = run(0);
+    assert_eq!(last["max_completion_tokens"], 1_024);
+    assert!(tool_text(&last).contains("rerun"));
+    assert_eq!(answer.as_deref(), Some("Recovered."));
+}

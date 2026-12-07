@@ -427,6 +427,9 @@ pub fn spawn(
             let stubbed = trim_run(&mut msgs);
             reads.evict_messages(&stubbed);
             let elevate_effort = last || (step > 0 && step >= nudge);
+            // shortening the newest batch is cheap, so it is tried first and does not
+            // use up one of the two compaction retries
+            let mut batch_trimmed = false;
             let mut resp = loop {
                 let req_msgs = with_transient_note(&msgs, note.as_deref());
                 match send_round(
@@ -444,22 +447,42 @@ pub fn spawn(
                     &cancel,
                 ) {
                     Ok(r) => break r,
-                    Err(SendError::ContextOverflow(err)) if overflow_retries < 2 => {
-                        if recover_from_overflow(
-                            &agent,
-                            &url,
-                            &cfg,
-                            &root,
-                            &branch,
-                            &mut msgs,
-                            &mut memory,
-                            &mut max_tokens_cap,
-                            overflow_retries,
-                            &mut opts,
-                            &mut used.compaction,
-                            &tx,
-                            &cancel,
-                        ) {
+                    Err(SendError::ContextOverflow(err)) => {
+                        if !batch_trimmed {
+                            batch_trimmed = true;
+                            let cut = trim_latest_tool_batch(&mut msgs, TRIM_TARGET);
+                            if !cut.is_empty() {
+                                reads.evict_messages(&cut);
+                                if !send_event(
+                                    &tx,
+                                    &cancel,
+                                    Ev::Info(
+                                        "context limit reached — shortened the newest tool results and retrying"
+                                            .into(),
+                                    ),
+                                ) {
+                                    return;
+                                }
+                                continue;
+                            }
+                        }
+                        if overflow_retries < 2
+                            && recover_from_overflow(
+                                &agent,
+                                &url,
+                                &cfg,
+                                &root,
+                                &branch,
+                                &mut msgs,
+                                &mut memory,
+                                &mut max_tokens_cap,
+                                overflow_retries,
+                                &mut opts,
+                                &mut used.compaction,
+                                &tx,
+                                &cancel,
+                            )
+                        {
                             overflow_retries += 1;
                             reads.clear();
                             if !send_event(
@@ -480,7 +503,7 @@ pub fn spawn(
                         }
                         return;
                     }
-                    Err(SendError::ContextOverflow(e) | SendError::Fatal(e)) => {
+                    Err(SendError::Fatal(e)) => {
                         let _ = tx.send(Ev::Err(e));
                         return;
                     }
@@ -967,10 +990,6 @@ fn recover_from_overflow(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
 ) -> bool {
-    // Shrink the current batch first when it may have caused the overflow.
-    if attempt == 0 && !trim_latest_tool_batch(msgs, TRIM_TARGET).is_empty() {
-        return true;
-    }
     let before_bytes = msgs_bytes(msgs);
     let before_cap = *max_tokens_cap;
     let users = user_turn_indices(msgs);
@@ -1012,7 +1031,9 @@ fn recover_from_overflow(
         stub_current_turn_tools(msgs, true);
         strip_latest_ide_context(msgs);
     }
-    if attempt >= 1 || users.len() < 2 {
+    // Compacting a few small turns can even grow the prompt (the summary moves into
+    // it), so go straight on to the last resort when it did not shrink.
+    if attempt >= 1 || users.len() < 2 || msgs_bytes(msgs) >= before_bytes {
         stub_current_turn_tools(msgs, true);
         strip_latest_ide_context(msgs);
         if let Some(tokens) = max_tokens_cap
