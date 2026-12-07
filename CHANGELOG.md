@@ -28,6 +28,8 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ### Fixed
 - A model that thinks for minutes before it writes no longer fails after 3 minutes: ezcode now waits up to 10 minutes of silence (`ai_timeout`), and the chat shows how long it has waited, such as `thinking… 2m 14s`. A request that times out is no longer retried, since the same request would wait just as long again.
 - `Esc` and `Ctrl-C` stop the AI at once, even while the model has not answered yet.
+- A formatter that leaves child processes running no longer makes ezcode hang when it times out or finishes.
+- Discarding a renamed file now reports a failure when the new path cannot be removed, instead of a partial restore reported as success.
 - Switching views (`b`, `c`) no longer freezes on a diff that holds minified files. Lines longer than 2,000 characters are shown without syntax colours; highlighting one could take minutes.
 
 ## [0.4.0] - 2026-12-01
