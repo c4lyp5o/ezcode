@@ -152,12 +152,12 @@ fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
                 error = Some(e);
                 break;
             }
-            Ev::Done(_) => break,
+            Ev::Done(..) => break,
             Ev::Ask(ask) => {
                 let _ = ask.reply.send(false);
             }
             Ev::Stats(_, _, u) => usage = u,
-            Ev::Delta(_) | Ev::Info(_) | Ev::Memory(_) => {}
+            Ev::Delta(_) | Ev::Info(_) => {}
         }
     }
     let secs = started.elapsed().as_secs_f64();

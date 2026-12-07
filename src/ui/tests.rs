@@ -678,7 +678,7 @@ fn streamed_text_grows_live_and_tool_calls_run() {
     app.chat_poll();
     assert!(matches!(app.chat.items.last(), Some(Item::Assistant(t)) if t == "Hello"));
     tx.send(crate::llm::Ev::Text("Hello".into())).unwrap();
-    tx.send(crate::llm::Ev::Done(vec![])).unwrap();
+    tx.send(crate::llm::Ev::Done(vec![], None)).unwrap();
     app.chat_poll();
     let n = app
         .chat
@@ -1563,7 +1563,7 @@ fn enter_makes_the_ai_answer_now() {
     for ev in rx.iter() {
         match ev {
             crate::llm::Ev::Text(t) => texts.push(t),
-            crate::llm::Ev::Done(_) | crate::llm::Ev::Err(_) => break,
+            crate::llm::Ev::Done(..) | crate::llm::Ev::Err(_) => break,
             _ => {}
         }
     }
@@ -1612,7 +1612,7 @@ fn ai_is_reminded_to_wrap_up_midway() {
         Default::default(),
     );
     for ev in rx.iter() {
-        if matches!(ev, crate::llm::Ev::Done(_) | crate::llm::Ev::Err(_)) {
+        if matches!(ev, crate::llm::Ev::Done(..) | crate::llm::Ev::Err(_)) {
             break;
         }
     }
@@ -1666,7 +1666,7 @@ fn busy_server_is_retried_and_other_errors_are_not() {
         );
         let mut evs = vec![];
         for ev in rx.iter() {
-            let end = matches!(ev, crate::llm::Ev::Done(_) | crate::llm::Ev::Err(_));
+            let end = matches!(ev, crate::llm::Ev::Done(..) | crate::llm::Ev::Err(_));
             evs.push(match ev {
                 crate::llm::Ev::Tool(t) => format!("tool:{t}"),
                 crate::llm::Ev::Text(t) => format!("text:{t}"),
@@ -2979,6 +2979,24 @@ fn auto_compact_overflow_recovery_and_manual_compact() {
         app.chat.items.iter().rev().find(|i| matches!(i, Item::Assistant(_))),
         Some(Item::Assistant(t)) if t == "Recovered answer."
     ));
+
+    // 4. A failure after summarizing must leave both saved files at the previous checkpoint.
+    let before = crate::memory::load_chat(&d).unwrap();
+    let old_msgs = app.chat.msgs.clone();
+    let overflow = (
+        "400|application/json",
+        r#"{"error":{"code":"context_length_exceeded","message":"context length exceeded"}}"#
+            .to_string(),
+    );
+    let prepared = sse(&[json!({"content": "This summary must not be committed."})]);
+    let failed = ("401|application/json", r#"{"error":"bad key"}"#.to_string());
+    let (url4, seen4) = fake_llm_rec(vec![overflow, prepared, failed]);
+    app.chat.cfg = Some(mk_cfg(url4));
+    app.chat_send("Preference: this note must not be committed".into());
+    wait_done(&mut app);
+    assert_eq!(seen4.lock().unwrap().len(), 3);
+    assert_eq!(app.chat.msgs, old_msgs);
+    assert_eq!(crate::memory::load_chat(&d).unwrap(), before);
 }
 
 #[test]

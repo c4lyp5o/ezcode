@@ -206,6 +206,7 @@ impl CodeFolds {
 }
 
 pub struct Chat {
+    pub saved_revision: Option<u64>,
     pub folds: CodeFolds,
     pub open: bool,
     pub typing: bool,
@@ -244,6 +245,7 @@ pub struct Chat {
 impl Chat {
     pub fn new(cfg: Option<AiConfig>) -> Self {
         Chat {
+            saved_revision: None,
             folds: Default::default(),
             open: false,
             typing: false,
@@ -270,16 +272,11 @@ impl Chat {
         }
     }
 
-    /// Restore saved chat history from `.git/ezcode-chat.json`, if present.
-    pub fn load(root: &std::path::Path, cfg: Option<AiConfig>) -> Self {
+    pub fn from_saved(cfg: Option<AiConfig>, raw: Option<&str>) -> Self {
         let mut c = Self::new(cfg);
-        let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") else {
-            return c;
-        };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return c;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        let Some(raw) = raw else { return c };
+        c.saved_revision = Some(crate::memory::chat_revision(raw));
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
             return c;
         };
         if let Some(arr) = v.get("items").and_then(Value::as_array) {
@@ -314,11 +311,8 @@ impl Chat {
     }
 }
 
-/// Persist the chat transcript and compacted message context inside `.git/ezcode-chat.json`.
-pub fn save(root: &std::path::Path, chat: &Chat) {
-    let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") else {
-        return;
-    };
+/// Build the chat document for the same checkpoint that saves folder memory.
+pub fn snapshot(chat: &Chat, msgs: &[Value]) -> String {
     let saved_items: Vec<Value> = chat
         .items
         .iter()
@@ -332,7 +326,12 @@ pub fn save(root: &std::path::Path, chat: &Chat) {
     // keep the latest 80 visible items so the file stays bounded
     let start = saved_items.len().saturating_sub(80);
     let items: Vec<Value> = saved_items[start..].to_vec();
-    let mut msgs = chat.msgs.clone();
+    // Prompts are rebuilt from current settings and memory for each request.
+    let mut msgs: Vec<_> = msgs
+        .iter()
+        .filter(|m| m["role"] != "system")
+        .cloned()
+        .collect();
     crate::llm::compact_for_save(&mut msgs);
     let refs: Vec<Value> = chat
         .refs
@@ -344,16 +343,7 @@ pub fn save(root: &std::path::Path, chat: &Chat) {
         "msgs": msgs,
         "refs": refs,
     });
-    if let Ok(text) = serde_json::to_string(&doc) {
-        let _ = std::fs::write(path, text);
-    }
-}
-
-/// Remove `.git/ezcode-chat.json` (used by `/clear`).
-pub fn clear_saved(root: &std::path::Path) {
-    if let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") {
-        let _ = std::fs::remove_file(path);
-    }
+    doc.to_string()
 }
 
 /// Find `path:line` / `path:line-line` tokens that name real repo files.

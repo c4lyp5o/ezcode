@@ -1,5 +1,5 @@
 use super::{MAX_SUMMARY_CHARS, Memory, file_for_in, truncate_chars};
-use crate::config;
+use crate::{config, git};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 struct Store {
     path: PathBuf,
+    chat_path: Option<PathBuf>,
     doc: Value,
     _lock: File,
 }
@@ -17,6 +18,7 @@ impl Store {
             .ok_or_else(|| io::Error::other("user config directory is unavailable"))?;
         fs::create_dir_all(&dir)?;
         let path = file_for_in(&dir, root);
+        let chat_path = git::git_dir_file(root, "ezcode-chat.json");
         let lock = lock(&path.with_extension("lock"))?;
         let doc = match read(&path)? {
             Some(raw) => {
@@ -31,11 +33,14 @@ impl Store {
             }
             None => json!({}),
         };
-        Ok(Self {
+        let mut store = Self {
             path,
+            chat_path,
             doc,
             _lock: lock,
-        })
+        };
+        store.recover()?;
+        Ok(store)
     }
 
     fn memory(&self) -> Memory {
@@ -52,21 +57,79 @@ impl Store {
         mem
     }
 
-    fn write_memory(&mut self, root: &Path, mem: &Memory) -> io::Result<()> {
+    fn chat(&self) -> io::Result<Option<String>> {
+        match &self.chat_path {
+            Some(path) => read(path),
+            None => Ok(None),
+        }
+    }
+
+    fn check_chat(&self, expected: Option<u64>) -> io::Result<()> {
+        let current = self.chat()?.as_deref().map(chat_revision);
+        if current != expected {
+            return Err(io::Error::other(
+                "chat changed in another window. Reopen ezcode to load it",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_memory(&mut self, root: &Path, mem: &Memory, pending: Value) -> io::Result<()> {
         let doc = json!({
             "folder": root.display().to_string(),
             "notes": mem.notes,
             "summary": mem.summary,
             "revision": mem.revision,
+            "pending_chat": pending,
         });
         replace(&self.path, &doc.to_string())?;
         self.doc = doc;
         Ok(())
     }
+
+    // The checkpoint is committed once memory and the pending chat land in one
+    // atomic write. Replaying the chat can then be repeated after any interruption.
+    fn recover(&mut self) -> io::Result<()> {
+        let pending = &self.doc["pending_chat"];
+        if pending.is_null() {
+            return Ok(());
+        }
+        let path = pending["path"]
+            .as_str()
+            .map(Path::new)
+            .filter(|p| p.is_absolute() && p.file_name().is_some_and(|f| f == "ezcode-chat.json"))
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid pending chat path"))?;
+        let chat = pending["chat"]
+            .as_str()
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid pending chat"))?;
+        // A worktree may have been removed since the checkpoint. Keep the
+        // committed memory and let the missing git directory stay removed.
+        if path
+            .parent()
+            .expect("absolute chat file has a parent")
+            .try_exists()?
+        {
+            replace(path, chat)?;
+        }
+        self.doc
+            .as_object_mut()
+            .expect("store is an object")
+            .remove("pending_chat");
+        replace(&self.path, &self.doc.to_string())
+    }
 }
 
 pub fn load(root: &Path) -> io::Result<Memory> {
     Ok(Store::open(root)?.memory())
+}
+
+pub fn load_chat(root: &Path) -> io::Result<(Memory, Option<String>)> {
+    let store = Store::open(root)?;
+    Ok((store.memory(), store.chat()?))
+}
+
+pub fn chat_revision(raw: &str) -> u64 {
+    config::fnv64(raw.as_bytes())
 }
 
 fn bump(mem: &mut Memory) -> io::Result<()> {
@@ -89,26 +152,57 @@ pub fn update<T>(
     let result = change(&mut next);
     if invalidate || next != before {
         bump(&mut next)?;
-        store.write_memory(root, &next)?;
+        store.write_memory(root, &next, Value::Null)?;
     }
     Ok((next, result))
 }
 
-/// Persist a background update only if memory is still at the same revision.
-pub fn save(root: &Path, proposed: &Memory) -> io::Result<Memory> {
+/// Commit the successful chat and its memory together. A changed memory
+/// revision would make a compaction stale, so keep the original chat on conflict.
+pub fn commit_chat(
+    root: &Path,
+    expected_chat: Option<u64>,
+    chat: &str,
+    proposed: Option<Memory>,
+) -> io::Result<(Memory, Option<u64>, Option<io::Error>)> {
     let mut store = Store::open(root)?;
-    let mut next = proposed.clone();
+    store.check_chat(expected_chat)?;
     let current = store.memory();
-    if next != current {
-        if next.revision != current.revision {
-            return Err(io::Error::other(
-                "folder memory changed in another window. Retry the request",
-            ));
+    let next_chat_revision = store.chat_path.as_ref().map(|_| chat_revision(chat));
+    let Some(mut next) = proposed.filter(|next| next != &current) else {
+        if let Some(path) = &store.chat_path {
+            replace(path, chat)?;
         }
-        bump(&mut next)?;
-        store.write_memory(root, &next)?;
+        return Ok((current, next_chat_revision, None));
+    };
+    if next.revision != current.revision {
+        return Err(io::Error::other(
+            "folder memory changed in another window. Retry the request",
+        ));
     }
-    Ok(next)
+    bump(&mut next)?;
+    let pending = match &store.chat_path {
+        Some(path) => {
+            json!({"path": path.to_str().ok_or_else(|| io::Error::other("invalid chat path"))?, "chat": chat})
+        }
+        None => Value::Null,
+    };
+    store.write_memory(root, &next, pending)?;
+    let deferred = store.recover().err();
+    Ok((next, next_chat_revision, deferred))
+}
+
+pub fn clear_chat(root: &Path, expected: Option<u64>) -> io::Result<()> {
+    let store = Store::open(root)?;
+    store.check_chat(expected)?;
+    if let Some(path) = &store.chat_path {
+        match fs::remove_file(path) {
+            Ok(()) => sync_parent(path)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn read(path: &Path) -> io::Result<Option<String>> {
@@ -236,7 +330,6 @@ fn sync_parent(_path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git;
 
     struct Repo(PathBuf);
 
@@ -290,7 +383,40 @@ mod tests {
         stale.summary = "obsolete compacted turn".into();
         update(&repo.0, true, |mem| mem.forget("all")).unwrap();
 
-        assert!(save(&worktree, &stale).is_err());
-        assert!(load(&worktree).unwrap().is_empty());
+        assert!(commit_chat(&worktree, None, "{}", Some(stale)).is_err());
+        let (current, chat) = load_chat(&worktree).unwrap();
+        assert!(current.is_empty());
+        assert!(chat.is_none());
+    }
+
+    #[test]
+    fn a_committed_checkpoint_recovers_after_a_failed_chat_write() {
+        let repo = Repo::new("recovery");
+        let (_, before, _) = commit_chat(&repo.0, None, r#"{"msgs":[1]}"#, None).unwrap();
+        let mut next = load(&repo.0).unwrap();
+        next.remember("confirmed preference");
+        next.summary = "compacted context".into();
+
+        let chat_path = git::git_dir_file(&repo.0, "ezcode-chat.json").unwrap();
+        let blocker = chat_path.with_extension("json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        let (saved, after, deferred) =
+            commit_chat(&repo.0, before, r#"{"msgs":[2]}"#, Some(next)).unwrap();
+        assert!(deferred.is_some());
+        assert_eq!(fs::read_to_string(&chat_path).unwrap(), r#"{"msgs":[1]}"#);
+        assert!(load_chat(&repo.0).is_err());
+        fs::remove_dir(&blocker).unwrap();
+
+        for _ in 0..2 {
+            let (memory, chat) = load_chat(&repo.0).unwrap();
+            assert_eq!(memory, saved);
+            assert_eq!(chat.as_deref(), Some(r#"{"msgs":[2]}"#));
+        }
+        assert!(commit_chat(&repo.0, before, "{}", None).is_err());
+        assert!(clear_chat(&repo.0, before).is_err());
+        clear_chat(&repo.0, after).unwrap();
+        let (memory, chat) = load_chat(&repo.0).unwrap();
+        assert_eq!(memory, saved);
+        assert!(chat.is_none());
     }
 }

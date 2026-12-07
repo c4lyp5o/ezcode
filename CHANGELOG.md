@@ -14,7 +14,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Live reasoning-effort lever (`off` / `low` / `medium` / `high` / `xhigh`): shown on the AI panel border and adjustable with `E`, `Ctrl-E`, clicking the header lever, or `/effort [level]` (automatically falling back from `xhigh` to `high` if a model caps at `high`).
 - `/new` starts a fresh chat (same as `/clear`), while keeping saved folder memory.
 - Per-folder AI memory in your config folder (`memory/`), shared across git worktrees and kept across `/clear`. Add or manage notes with `/remember <note>`, `/memory`, and `/forget <number|text|all>`; the AI can also save durable project facts with `@@@ MEMORY`.
-- Auto-compaction and `/compact`: when a chat grows large or hits a model's context limit (`HTTP 400` / `413`), ezcode summarizes older turns and extracts durable `@@@ MEMORY` facts into folder memory (falling back to a local summary if offline) instead of failing or forgetting. Type `/compact` or `/compact <focus>` to compact at any time.
+- Auto-compaction and `/compact`: when a chat grows large or hits a model's context limit (`HTTP 400` / `413`), ezcode summarizes older turns and extracts durable `@@@ MEMORY` facts into folder memory (falling back to a local summary if offline) instead of failing or forgetting. Chat and memory commit together after success, with recovery after an interrupted save. Type `/compact` or `/compact <focus>` to compact at any time.
 - `ai_timeout` sets how many seconds the model may stay silent (default 600).
 
 ### Changed

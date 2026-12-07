@@ -220,13 +220,16 @@ impl App {
         let theme = cfg.theme;
         let viewed = git::load_viewed(&root);
         let saved_notes = notes::load(&root);
-        let mut saved_chat = Chat::load(&root, ai_cfg);
-        let saved_memory = memory::load(&root).unwrap_or_else(|error| {
+        let (saved_memory, raw_chat, state_error) = match memory::load_chat(&root) {
+            Ok((memory, raw)) => (memory, raw, None),
+            Err(error) => (Memory::default(), None, Some(error)),
+        };
+        let mut saved_chat = Chat::from_saved(ai_cfg, raw_chat.as_deref());
+        if let Some(error) = state_error {
             saved_chat.items.push(chat::Item::Error(format!(
-                "could not load folder memory: {error}"
+                "could not load AI state: {error}"
             )));
-            Memory::default()
-        });
+        }
         let mut a = App {
             branch: git::branch_name(&root),
             cfg,

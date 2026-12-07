@@ -406,11 +406,15 @@ impl App {
         }
         let prompt = match text.as_str() {
             "/clear" | "/new" => {
+                if let Err(e) = memory::clear_chat(&self.root, self.chat.saved_revision) {
+                    self.msg = format!("could not clear chat: {e}");
+                    return;
+                }
+                self.chat.saved_revision = None;
                 self.chat.items.clear();
                 self.chat.folds = Default::default();
                 self.chat.msgs.clear();
                 self.chat.refs.clear();
-                chat::clear_saved(&self.root);
                 self.msg = if self.memory.is_empty() {
                     "chat cleared".into()
                 } else {
@@ -514,24 +518,14 @@ impl App {
             return;
         }
         let Some(cfg) = self.chat.cfg.clone() else {
-            let first_user = self
-                .chat
-                .msgs
-                .iter()
-                .position(|m| m["role"] == "user")
-                .unwrap_or(0);
             let mut next = self.memory.clone();
-            llm::record_turns_locally(&self.chat.msgs[first_user..], &mut next);
-            if !self.save_memory(&next) {
-                return;
+            llm::record_turns_locally(&self.chat.msgs, &mut next);
+            if self.save_chat_checkpoint(Vec::new(), Some(next)) {
+                self.chat.items.push(Item::Info(format!(
+                    "compacted {turns} turn(s) locally into folder memory (/memory to view)"
+                )));
+                self.chat.scroll = 0;
             }
-            self.chat.msgs.clear();
-            chat::save(&self.root, &self.chat);
-            self.chat.items.push(Item::Info(format!(
-                "compacted {turns} turn(s) locally into folder memory (/memory to view)"
-            )));
-            self.chat.scroll = 0;
-            self.msg = "compacted chat into folder memory".into();
             return;
         };
         self.run_text.clear();
@@ -594,21 +588,17 @@ impl App {
                     .items
                     .push(Item::Info(llm::stats(rounds, elapsed, usage))),
                 Ev::Info(s) => self.chat.items.push(Item::Info(s)),
-                Ev::Memory(mem) => {
-                    self.save_memory(&mem);
-                }
                 Ev::Ask(ask) => {
                     self.chat.live = false;
                     self.run_ask = Some(ask);
                 }
-                Ev::Done(m) => {
+                Ev::Done(m, memory) => {
                     self.run_ask = None;
-                    self.chat.msgs = m;
                     self.chat.live = false;
                     self.chat.busy = false;
                     self.chat.rx = None;
-                    chat::save(&self.root, &self.chat);
-                    self.finish_fix(true);
+                    let saved = self.save_chat_checkpoint(m, memory);
+                    self.finish_fix(saved);
                 }
                 Ev::Err(e) => self.end_run_with_error(e),
             }
@@ -629,16 +619,36 @@ impl App {
         }
     }
 
-    fn save_memory(&mut self, next: &Memory) -> bool {
-        match memory::save(&self.root, next) {
-            Ok(saved) => {
-                self.memory = saved;
+    fn save_chat_checkpoint(
+        &mut self,
+        msgs: Vec<serde_json::Value>,
+        proposed: Option<Memory>,
+    ) -> bool {
+        let snapshot = chat::snapshot(&self.chat, &msgs);
+        let changed_memory = proposed.is_some();
+        let result = memory::commit_chat(&self.root, self.chat.saved_revision, &snapshot, proposed);
+        match result {
+            Ok((latest, revision, deferred)) => {
+                for note in &latest.notes {
+                    if changed_memory && !self.memory.notes.contains(note) {
+                        self.chat
+                            .items
+                            .push(Item::Info(format!("remembered: {note}")));
+                    }
+                }
+                self.memory = latest;
+                self.chat.saved_revision = revision;
+                self.chat.msgs = msgs;
+                if let Some(e) = deferred {
+                    self.chat.items.push(Item::Error(format!(
+                        "checkpoint saved, but chat recovery is pending: {e}"
+                    )));
+                }
                 true
             }
             Err(e) => {
-                self.chat
-                    .items
-                    .push(Item::Error(format!("could not save folder memory: {e}")));
+                self.msg = format!("could not save chat: {e}");
+                self.chat.items.push(Item::Error(self.msg.clone()));
                 false
             }
         }
@@ -675,7 +685,6 @@ impl App {
         self.chat.items.push(Item::Error(e));
         self.chat.busy = false;
         self.chat.rx = None;
-        chat::save(&self.root, &self.chat);
         self.finish_fix(false);
     }
 

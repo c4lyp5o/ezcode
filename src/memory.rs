@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 mod store;
-pub use store::{load, save, update};
+pub use store::{chat_revision, clear_chat, commit_chat, load, load_chat, update};
 
 const MAX_NOTES: usize = 40;
 const MAX_NOTE_CHARS: usize = 240;

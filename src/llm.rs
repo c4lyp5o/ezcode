@@ -43,10 +43,8 @@ pub enum Ev {
     Ask(RunAsk),
     /// a line for the chat about what a command did
     Info(String),
-    /// updated folder memory after compacting chat history
-    Memory(crate::memory::Memory),
-    /// finished; carries the full conversation for the next turn
-    Done(Vec<Value>),
+    /// Successful conversation and optional staged memory update.
+    Done(Vec<Value>, Option<crate::memory::Memory>),
     Err(String),
 }
 
@@ -299,7 +297,7 @@ pub fn spawn_compact(
         let turns = turn_count(&msgs);
         if turns == 0 {
             let _ = tx.send(Ev::Info("nothing to compact yet".into()));
-            let _ = tx.send(Ev::Done(msgs));
+            let _ = tx.send(Ev::Done(msgs, None));
             return;
         }
         if !send_event(
@@ -334,41 +332,21 @@ pub fn spawn_compact(
             let _ = tx.send(Ev::Err("cancelled".into()));
             return;
         }
-        let info = match outcome {
-            Ok(notes_added) => {
-                let extra = if notes_added > 0 {
-                    format!(" (+{notes_added} memory note(s))")
-                } else {
-                    String::new()
-                };
-                if memory.summary.trim().is_empty() {
-                    format!("compacted {turns} turn(s) into folder memory{extra}")
-                } else {
-                    format!(
-                        "compacted {turns} turn(s) into folder memory{extra}:\n{}",
-                        memory.summary
-                    )
-                }
-            }
-            Err(_) => {
-                record_turns_locally(&msgs[first_user..], &mut memory);
-                format!(
-                    "compacted {turns} turn(s) locally into folder memory (model summary unavailable)"
-                )
-            }
+        let info = if outcome.is_ok() {
+            format!("prepared a summary of {turns} turn(s):\n{}", memory.summary)
+        } else {
+            record_turns_locally(&msgs[first_user..], &mut memory);
+            format!("prepared a local summary of {turns} turn(s) (model summary unavailable)")
         };
         let mut out = Vec::new();
         refresh_system_prompt(&mut out, &root, &branch, &memory, cfg.run_commands);
-        if !send_event(&tx, &cancel, Ev::Memory(memory)) {
-            return;
-        }
         if !send_event(&tx, &cancel, Ev::Info(info)) {
             return;
         }
         if !send_event(&tx, &cancel, Ev::Stats(0, started.elapsed(), used)) {
             return;
         }
-        let _ = tx.send(Ev::Done(out));
+        let _ = tx.send(Ev::Done(out, Some(memory)));
     });
 }
 
@@ -397,6 +375,7 @@ pub fn spawn(
         let mut opts = OptionalParams::from_cfg(&cfg);
         let mut max_tokens_cap = cfg.max_output_tokens;
         let mut overflow_retries = 0usize;
+        let original_memory = memory.clone();
         let mut previews = CommandPreviews::default();
         let reads = tools::ReadCache::default();
         let max = cfg.max_steps.max(1);
@@ -556,7 +535,8 @@ pub fn spawn(
                 if !send_event(&tx, &cancel, Ev::Stats(rounds, started.elapsed(), used)) {
                     return;
                 }
-                let _ = tx.send(Ev::Done(msgs));
+                let proposed = (memory != original_memory).then_some(memory);
+                let _ = tx.send(Ev::Done(msgs, proposed));
                 return;
             }
             rounds += 1;
@@ -852,23 +832,15 @@ fn auto_compact_if_needed(
         let _ = tx.send(Ev::Err("cancelled".into()));
         return false;
     }
-    let info = match outcome {
-        Ok(notes_added) => {
-            let extra = if notes_added > 0 {
-                format!(" (+{notes_added} memory note(s))")
-            } else {
-                String::new()
-            };
-            format!("auto-compacted {k} earlier turn(s) into folder memory{extra}")
-        }
-        Err(_) => {
-            record_turns_locally(&msgs[users[0]..drain_end], memory);
-            format!("auto-compacted {k} earlier turn(s) locally")
-        }
+    let info = if outcome.is_ok() {
+        format!("summarized {k} earlier turn(s) for this request")
+    } else {
+        record_turns_locally(&msgs[users[0]..drain_end], memory);
+        format!("summarized {k} earlier turn(s) locally for this request")
     };
     msgs.drain(users[0]..drain_end);
     refresh_system_prompt(msgs, root, branch, memory, cfg.run_commands);
-    send_event(tx, cancel, Ev::Memory(memory.clone())) && send_event(tx, cancel, Ev::Info(info))
+    send_event(tx, cancel, Ev::Info(info))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -923,9 +895,6 @@ fn recover_from_overflow(
         }
         msgs.drain(users[0]..drain_end);
         refresh_system_prompt(msgs, root, branch, memory, cfg.run_commands);
-        if !send_event(tx, cancel, Ev::Memory(memory.clone())) {
-            return false;
-        }
         stub_current_turn_tools(msgs, false);
     } else {
         stub_current_turn_tools(msgs, true);
