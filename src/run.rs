@@ -1223,4 +1223,103 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(5), "{out}");
         assert!(!alive(pid_in(&out)), "background program survived: {out}");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn secret_variables_are_hidden_on_windows() {
+        let root = std::env::current_dir().unwrap();
+        let stop = AtomicBool::new(false);
+        // SAFETY: test-only; the variables are unique to this test.
+        unsafe {
+            std::env::set_var("EZCODE_API_KEY", "sk-test-hidden-win");
+            std::env::set_var("EZCODE_TEST_WIN_TOKEN", "tok-win-1234567890");
+            std::env::set_var("EZCODE_TEST_WIN_PLAIN", "plain-visible");
+        }
+        let set = words(&["cmd", "/c", "set"]);
+        let out = run(&root, &set, TIMEOUT, &stop, "", false);
+        assert!(!out.contains("sk-test-hidden-win"), "{out}");
+        assert!(!out.contains("EZCODE_TEST_WIN_TOKEN"), "{out}");
+        assert!(out.contains("EZCODE_TEST_WIN_PLAIN=plain-visible"), "{out}");
+        // a value read from somewhere else is still masked
+        let echo = words(&["cmd", "/c", "echo", "got", "tok-win-1234567890"]);
+        let out = run(&root, &echo, TIMEOUT, &stop, "", false);
+        assert!(out.contains("got [hidden]"), "{out}");
+        let out = run(&root, &set, TIMEOUT, &stop, "", true);
+        assert!(
+            out.contains("EZCODE_TEST_WIN_TOKEN=tok-win-1234567890"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("sk-test-hidden-win"),
+            "the API key never passes: {out}"
+        );
+        unsafe {
+            std::env::remove_var("EZCODE_API_KEY");
+            std::env::remove_var("EZCODE_TEST_WIN_TOKEN");
+            std::env::remove_var("EZCODE_TEST_WIN_PLAIN");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stops_everything_the_command_started_on_windows() {
+        let root = std::env::current_dir().unwrap();
+        let stop = AtomicBool::new(false);
+        let alive = |pid: u32| {
+            let t = Instant::now();
+            loop {
+                let list = std::process::Command::new("tasklist")
+                    .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                if !list.contains(&format!("\"{pid}\"")) {
+                    return false;
+                }
+                if t.elapsed() > Duration::from_secs(5) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let pid_in = |out: &str| -> u32 {
+            out.lines()
+                .find_map(|l| l.trim().strip_prefix("bg "))
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or_else(|| panic!("no pid in {out}"))
+        };
+        let ps = |tail: &str| {
+            let script = format!(
+                "$p = Start-Process -PassThru -WindowStyle Hidden ping -ArgumentList '-n','60','127.0.0.1'; Write-Output ('bg ' + $p.Id); {tail}"
+            );
+            words(&[
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ])
+        };
+
+        // the time limit stops the program it started in the background as well
+        let t = Instant::now();
+        let out = run(
+            &root,
+            &ps("Start-Sleep 60"),
+            Duration::from_secs(8),
+            &stop,
+            "",
+            false,
+        );
+        assert!(out.contains("(time limit)"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(15), "{out}");
+        assert!(!alive(pid_in(&out)), "background program survived: {out}");
+
+        // and a command that ends on its own leaves nothing behind
+        let t = Instant::now();
+        let out = run(&root, &ps("exit 0"), TIMEOUT, &stop, "", false);
+        assert!(out.contains("exit code 0"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(15), "{out}");
+        assert!(!alive(pid_in(&out)), "background program survived: {out}");
+    }
 }
