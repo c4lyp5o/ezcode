@@ -47,21 +47,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_content(f, app, content);
     }
     draw_footer(f, app, foot);
-    if app.commit_box.open {
-        draw_commit(f, app, p);
+    if let Some(ask) = &mut app.run_ask {
+        app.popup_rect = draw_run_ask(f, ask, p);
+    } else if app.commit_box.open {
+        app.popup_rect = draw_commit(f, app, p);
     } else if let Some((what, _)) = &app.trust.ask {
-        draw_trust(f, what, p);
-    } else if let Some(ask) = &app.run_ask {
-        draw_run_ask(f, &ask.cmd, &ask.warnings, p);
+        app.popup_rect = draw_trust(f, what, p);
     } else if !app.proposals.is_empty() {
         app.popup_rect = draw_proposal(f, app, p);
     } else if app.notes_list.open {
         app.popup_rect = draw_notes(f, app, p);
     } else if app.log.open {
         app.popup_rect = draw_commits(f, app, p);
+    } else {
+        // no popup this frame: reset so the rect can't point at one that closed
+        app.popup_rect = Rect::default();
     }
-    if app.help {
-        draw_help(f, &mut app.help_scroll, p);
+    if app.help && app.run_ask.is_none() {
+        app.popup_rect = draw_help(f, &mut app.help_scroll, p);
     }
     if let Some(d) = app.drag {
         if d.active {
@@ -184,6 +187,21 @@ fn key_hints<'a>(pairs: &[(&'a str, &'a str)], pinned: usize, width: u16, p: &Pa
     Line::from(out)
 }
 
+/// Width of one line-number column. A number longer than this is printed in full
+/// instead of being truncated, so the marker cell that follows it must not depend on
+/// reclaiming a leading space.
+const NUM_W: usize = 6;
+/// Columns a unified diff row spends before the code: two number columns, spaces, the
+/// sign and the note mark. `diff_lines` reserves exactly this much for them.
+/// (`NUM_W` + 1 + `NUM_W` + 1 + 1 + 1 = 16; when a marker is present it replaces one
+/// leading space, so the code span never runs off the row.)
+pub(crate) const DIFF_GUTTER: usize = 16;
+/// Same, for one side of the side-by-side view: one number, a space, the sign, the mark.
+/// `side()` formats the number at `NUM_W`, so this is `NUM_W + 1 + 1 + 1`.
+const SIDE_GUTTER: usize = 9;
+/// Same, for the file view: a 5-wide number, a space, the changed-line bar, a space.
+pub(crate) const FILE_GUTTER: usize = 8;
+
 fn disp_width(s: &str) -> usize {
     s.chars().map(crate::editor::char_display_width).sum()
 }
@@ -223,7 +241,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else if app.searching {
         let hint = "   in this file · Enter finds · Esc";
-        let cap = aw.saturating_sub(8 + 1 + disp_width(hint)).max(8);
+        let cap = aw
+            .saturating_sub(disp_width(" search ") + 1 + disp_width(hint))
+            .max(8);
         Line::from(vec![
             Span::styled(" search ", Style::new().fg(p.accent).bold()),
             Span::styled(tail_fit(&app.search_input, cap), Style::new().fg(p.ink)),
@@ -500,7 +520,7 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
     {
         let vcol = o.buf.visual_col();
         if vcol >= app.hscroll {
-            let cx = inner.x + 8 + (vcol - app.hscroll) as u16;
+            let cx = inner.x + FILE_GUTTER as u16 + (vcol - app.hscroll) as u16;
             let cy = inner.y + (o.buf.row - app.scroll) as u16;
             if cx < inner.x + inner.width && cy < inner.y + inner.height {
                 f.set_cursor_position((cx, cy));
@@ -699,8 +719,8 @@ fn bg_for(k: Kind, p: &Palette) -> (Color, Color) {
     }
 }
 
-fn num(n: Option<u32>, w: usize) -> String {
-    n.map_or(" ".repeat(w), |n| format!("{n:>w$}"))
+fn num(n: Option<u32>) -> String {
+    n.map_or(" ".repeat(NUM_W), |n| format!("{n:>NUM_W$}"))
 }
 
 fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> {
@@ -752,7 +772,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                 };
                 let mut v = vec![
                     Span::styled(
-                        format!("{} {} ", num(l.old, 5), num(l.new, 5)),
+                        format!("{} {} ", num(l.old), num(l.new)),
                         Style::new().fg(num_fg).bg(bg),
                     ),
                     Span::styled(sign.0.to_string(), Style::new().fg(sign.1).bg(bg).bold()),
@@ -763,7 +783,7 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                     &l.text,
                     l.emph,
                     app.hscroll,
-                    w.saturating_sub(14),
+                    w.saturating_sub(DIFF_GUTTER),
                     (bg, ebg),
                     p.dim,
                 ));
@@ -832,7 +852,7 @@ fn side(
     p: &Palette,
 ) -> Vec<Span<'static>> {
     let hs = app.hscroll;
-    let code_w = width.saturating_sub(8);
+    let code_w = width.saturating_sub(SIDE_GUTTER);
     let Some((h, l)) = pos else {
         return vec![Span::styled(" ".repeat(width), Style::new().bg(p.empty_bg))];
     };
@@ -850,10 +870,7 @@ fn side(
         app.noted(&fd.path, l)
     };
     let mut v = vec![
-        Span::styled(
-            format!("{} {sign}", num(n, 5)),
-            Style::new().fg(num_fg).bg(bg),
-        ),
+        Span::styled(format!("{} {sign}", num(n)), Style::new().fg(num_fg).bg(bg)),
         note_mark(marked, bg, p),
     ];
     v.extend(spans(&l.hl, &l.text, l.emph, hs, code_w, (bg, ebg), p.dim));
@@ -895,12 +912,28 @@ fn file_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
     out
 }
 
+/// Width of a popup, shared with callers that wrap text to fit inside one.
+fn popup_width(area: Rect) -> u16 {
+    100.min(area.width.saturating_sub(4))
+        .max(20.min(area.width))
+}
+
 fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) -> Rect {
     let area = f.area();
-    let w = 100
-        .min(area.width.saturating_sub(4))
-        .max(20.min(area.width));
-    let h = (lines.len() as u16 + 2)
+    let w = popup_width(area);
+    let inner_w = w.saturating_sub(2).max(1) as usize;
+    let rows: usize = lines
+        .iter()
+        .map(|line| {
+            let width: usize = line
+                .spans
+                .iter()
+                .map(|span| disp_width(&span.content))
+                .sum();
+            width.div_ceil(inner_w).max(1)
+        })
+        .sum();
+    let h = (rows as u16 + 2)
         .min(area.height.saturating_sub(2))
         .max(3.min(area.height));
     let r = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
@@ -910,7 +943,12 @@ fn popup(f: &mut Frame, title: String, lines: Vec<Line<'static>>, p: &Palette) -
         .title(Line::styled(title, Style::new().fg(p.ink).bold()))
         .border_style(Style::new().fg(p.accent))
         .style(Style::new().bg(p.raised).fg(p.dim));
-    f.render_widget(Paragraph::new(lines).block(block), r);
+    f.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        r,
+    );
     r
 }
 
@@ -1017,7 +1055,7 @@ fn draw_commits(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
     popup(f, title, lines, p)
 }
 
-fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
+fn draw_commit(f: &mut Frame, app: &App, p: &Palette) -> Rect {
     let max_inner_h = f.area().height.saturating_sub(4) as usize;
     let footer_rows = 2 + usize::from(app.commit_box.drafting);
     let input_cap = max_inner_h.saturating_sub(footer_rows).max(1);
@@ -1042,10 +1080,10 @@ fn draw_commit(f: &mut Frame, app: &App, p: &Palette) {
         " Enter new line · Ctrl+S commit · Tab AI draft · Esc cancel",
         Style::new().fg(p.mute),
     ));
-    popup(f, format!(" Commit · {} ", app.commit_box.stat), lines, p);
+    popup(f, format!(" Commit · {} ", app.commit_box.stat), lines, p)
 }
 
-fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
+fn draw_trust(f: &mut Frame, what: &str, p: &Palette) -> Rect {
     let lines = vec![
         Line::styled(
             " This repository wants ezcode to run:",
@@ -1068,28 +1106,25 @@ fn draw_trust(f: &mut Frame, what: &str, p: &Palette) {
             Style::new().fg(p.mute),
         ),
     ];
-    popup(f, " Run the repository's formatter? ".into(), lines, p);
+    popup(f, " Run the repository's formatter? ".into(), lines, p)
 }
 
-/// Ask before running a command the AI wants. The whole command is always shown,
-/// wrapped to the popup, so what you approve is exactly what runs.
-fn draw_run_ask(f: &mut Frame, cmd: &str, warn: &[&str], p: &Palette) {
-    let inner = 100.min(f.area().width.saturating_sub(4)).saturating_sub(2) as usize;
-    let room = inner.saturating_sub(4).max(8);
-    let mut lines = vec![
-        Line::styled(
-            " The AI wants to run this in the repository root:",
-            Style::new().fg(p.ink),
-        ),
-        Line::raw(""),
-    ];
+/// Keep approval disabled until the command and warnings have been paged to the end.
+fn draw_run_ask(f: &mut Frame, ask: &mut crate::llm::RunAsk, p: &Palette) -> Rect {
+    let width = popup_width(f.area()).saturating_sub(2) as usize;
+    let room = width.saturating_sub(2).max(1);
+    let mut body: Vec<_> = crate::chat::wrap("Run in the repository root", room)
+        .into_iter()
+        .map(|s| Line::styled(s, Style::new().fg(p.ink)))
+        .collect();
+    body.push(Line::raw(""));
     let mut row = String::new();
     let mut used = 0;
-    for c in cmd.chars() {
+    for c in ask.cmd.chars() {
         let w = crate::editor::char_display_width(c);
-        if used + w > room {
-            lines.push(Line::styled(
-                format!("   {}", std::mem::take(&mut row)),
+        if used > 0 && used + w > room {
+            body.push(Line::styled(
+                std::mem::take(&mut row),
                 Style::new().fg(p.accent),
             ));
             used = 0;
@@ -1097,32 +1132,45 @@ fn draw_run_ask(f: &mut Frame, cmd: &str, warn: &[&str], p: &Palette) {
         row.push(c);
         used += w;
     }
-    lines.push(Line::styled(format!("   {row}"), Style::new().fg(p.accent)));
-    if !warn.is_empty() {
-        lines.push(Line::raw(""));
-        for w in warn {
-            for l in crate::chat::wrap(&format!("! {w}"), room) {
-                lines.push(Line::styled(format!(" {l}"), Style::new().fg(p.bad)));
-            }
-        }
+    body.push(Line::styled(row, Style::new().fg(p.accent)));
+    for warning in &ask.warnings {
+        body.extend(
+            crate::chat::wrap(&format!("! {warning}"), room)
+                .into_iter()
+                .map(|s| Line::styled(s, Style::new().fg(p.bad))),
+        );
     }
-    lines.extend([
-        Line::raw(""),
-        Line::styled(
-            " It runs as you, with your files and network. Tests and builds run this repository's code.",
-            Style::new().fg(p.dim),
-        ),
-        Line::styled(
-            " To stop being asked about a command, add it to ai_commands in your ezcode config.",
-            Style::new().fg(p.dim),
-        ),
-        Line::raw(""),
-        Line::styled(
-            " y run · n don't run (the AI is told) · Ctrl-C stop the AI",
-            Style::new().fg(p.mute),
-        ),
-    ]);
-    popup(f, " Run this command? ".into(), lines, p);
+    body.extend(crate::chat::wrap(
+        "Runs as you, with access to your files and network. Tests and builds run repository code.",
+        room,
+    ).into_iter().map(|s| Line::styled(s, Style::new().fg(p.dim))));
+
+    let footer = if room >= 32 {
+        "↑/↓ scroll · n decline · y run"
+    } else {
+        "↑/↓ · n · y"
+    };
+    let pending = if room >= 32 {
+        "↓ more · n decline · Ctrl-C stop"
+    } else {
+        "↓ more · n"
+    };
+    let footer_rows = crate::chat::wrap(footer, room)
+        .len()
+        .max(crate::chat::wrap(pending, room).len());
+    let visible = usize::from(f.area().height.saturating_sub(4)).saturating_sub(footer_rows);
+    ask.page_rows = visible;
+    ask.max_scroll = body.len().saturating_sub(visible);
+    ask.scroll = ask.scroll.min(ask.max_scroll);
+    ask.can_approve = visible > 0 && width >= 8 && ask.scroll == ask.max_scroll;
+    let mut lines: Vec<_> = body.into_iter().skip(ask.scroll).take(visible).collect();
+    let footer = if ask.can_approve { footer } else { pending };
+    lines.extend(
+        crate::chat::wrap(footer, room)
+            .into_iter()
+            .map(|s| Line::styled(s, Style::new().fg(p.mute))),
+    );
+    popup(f, " Run this command? ".into(), lines, p)
 }
 
 fn draw_proposal(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
@@ -1228,12 +1276,13 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("a", "ask the AI in the chat panel"),
             ("A", "show / hide the AI panel"),
             ("e", "explain the current diff"),
+            ("E  Ctrl-E", "cycle AI reasoning effort"),
             ("R", "review: findings become notes"),
             ("y  n  Esc", "apply / skip / stop an AI edit"),
             ("U", "undo the last AI edit you applied"),
             ("1-9", "jump to a path:line in the answer"),
             ("Esc  Ctrl-C", "leave the input / cancel a run"),
-            ("/review  /explain", "chat commands, plus /summary /new"),
+            ("/review  /explain", "chat commands, plus /summary /clear"),
         ],
     ),
     (
@@ -1280,7 +1329,7 @@ fn help_lines(sections: &[(&str, &[(&str, &str)])], p: &Palette) -> Vec<Line<'st
     out
 }
 
-fn draw_help(f: &mut Frame, scroll: &mut u16, p: &Palette) {
+fn draw_help(f: &mut Frame, scroll: &mut u16, p: &Palette) -> Rect {
     let area = f.area();
     // two columns when they fit side by side, else one that scrolls with j / k
     let split = 3;
@@ -1332,6 +1381,7 @@ fn draw_help(f: &mut Frame, scroll: &mut u16, p: &Palette) {
         all.extend(right);
         f.render_widget(Paragraph::new(all).scroll((*scroll, 0)), body);
     }
+    r
 }
 
 fn md_line(l: &str, in_code: bool, p: &Palette) -> Line<'static> {
@@ -1458,14 +1508,109 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         .as_ref()
         .map(|c| c.model.clone())
         .unwrap_or_else(|| "not configured".into());
+    let (effort_title, effort_cols) = if let Some(cfg) = &c.cfg
+        && area.width >= 26
+    {
+        let (eff_name, filled) = chat::effort_meter(cfg.reasoning_effort.as_deref());
+        let label = if area.width >= 48 { " effort " } else { " " };
+        let lit = "━".repeat(filled);
+        let unlit = "─".repeat(4 - filled);
+        let val = format!(" {eff_name} ");
+        let w = (label.len() + 4 + val.len()) as u16;
+        let x1 = area.right().saturating_sub(1);
+        let x0 = x1.saturating_sub(w);
+        let lit_style = if filled == 4 {
+            Style::new().fg(p.accent).bold()
+        } else {
+            Style::new().fg(p.accent)
+        };
+        let val_style = if filled == 0 {
+            Style::new().fg(p.mute)
+        } else if filled == 4 {
+            Style::new().fg(p.accent).bold()
+        } else {
+            Style::new().fg(p.accent)
+        };
+        let line = Line::from(vec![
+            Span::styled(label, Style::new().fg(p.mute)),
+            Span::styled(lit, lit_style),
+            Span::styled(unlit, Style::new().fg(p.mute)),
+            Span::styled(val, val_style),
+        ]);
+        (Some(line), Some((x0, x1)))
+    } else {
+        (None, None)
+    };
+    let max_model_w = (area.width as usize)
+        .saturating_sub(10 + effort_cols.map_or(0, |(x0, x1)| (x1 - x0) as usize))
+        .max(4);
+    let model_fit: String = model.chars().take(max_model_w).collect();
     let title = Line::from(vec![
         Span::styled(" AI ", Style::new().fg(p.ink).bold()),
-        Span::styled(format!("· {model} "), Style::new().fg(p.mute)),
+        Span::styled(format!("· {model_fit} "), Style::new().fg(p.mute)),
     ]);
-    let block = pane_block(title, c.typing, p.surface, p);
+    let mut block = pane_block(title, c.typing, p.surface, p);
+    if let Some(et) = effort_title {
+        block = block.title_top(et.right_aligned());
+    }
+    // context gauge: how full the model's window was on the newest request (`~` estimates
+    // it from the history). Past half, the share ezcode aims for, it turns to a warning.
+    if let Some(cfg) = &c.cfg
+        && area.width >= 30
+    {
+        const CELLS: u64 = 8;
+        let (used, estimated) = chat::context_use(c);
+        let window = (cfg.context as u64).max(1);
+        let filled = used.saturating_mul(CELLS).div_ceil(window).min(CELLS) as usize;
+        let color = if used >= window {
+            p.bad
+        } else if used.saturating_mul(2) > window {
+            p.warn
+        } else {
+            p.accent
+        };
+        let label = if area.width >= 48 { " context " } else { " " };
+        let val = format!(
+            " {}{}/{} ",
+            if estimated { "~" } else { "" },
+            crate::llm::tokens_short(used),
+            crate::llm::context_label(cfg.context)
+        );
+        let gauge = Line::from(vec![
+            Span::styled(label, Style::new().fg(p.mute)),
+            Span::styled("━".repeat(filled), Style::new().fg(color)),
+            Span::styled("─".repeat(CELLS as usize - filled), Style::new().fg(p.mute)),
+            Span::styled(val, Style::new().fg(if used == 0 { p.mute } else { color })),
+        ]);
+        block = block.title_bottom(gauge.right_aligned());
+    }
     let inner = area.inner(Margin::new(1, 1));
     f.render_widget(block, area);
-    let [log, input] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+    app.chat.effort_cols = effort_cols;
+    let slash = if app.chat.typing && !app.chat.busy {
+        chat::slash_matches(&app.chat.input)
+    } else {
+        Vec::new()
+    };
+    let max_menu_rows = inner.height.saturating_sub(4) as usize;
+    let menu_rows = if max_menu_rows == 0 {
+        0
+    } else {
+        slash.len().min(max_menu_rows)
+    };
+    let (log, menu, input) = if menu_rows > 0 {
+        let [log, menu, input] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(menu_rows as u16 + 1),
+            Constraint::Length(2),
+        ])
+        .areas(inner);
+        (log, Some(menu), input)
+    } else {
+        let [log, input] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+        (log, None, input)
+    };
     app.chat.rect = area;
     let c = &app.chat;
     let w = log.width as usize;
@@ -1474,9 +1619,9 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     if c.items.is_empty() {
         let can_run = c.cfg.as_ref().is_some_and(|a| a.run_commands);
         let hint = if can_run {
-            "Ask about the code or the diff. Try /review, /explain, /summary, and /new to start over. The AI can read files, search and inspect git history, and run commands such as tests after you press y."
+            "Ask about the code or the diff. Try /review, /explain, /summary, and /clear to start over. The AI can read files, search and inspect git history, and run commands such as tests after you press y."
         } else {
-            "Ask about the code or the diff. Try /review, /explain, /summary, and /new to start over. The AI can read files, search and inspect git history (read-only)."
+            "Ask about the code or the diff. Try /review, /explain, /summary, and /clear to start over. The AI can read files, search and inspect git history (read-only)."
         };
         for l in chat::wrap(hint, w) {
             lines.push(Line::styled(l, Style::new().fg(p.mute)));
@@ -1580,18 +1725,87 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         log,
     );
 
+    if let Some(menu_area) = menu {
+        let sel = app.chat.slash_sel.min(slash.len() - 1);
+        app.chat.slash_sel = sel;
+        let top = sel
+            .saturating_sub(menu_rows - 1)
+            .min(slash.len() - menu_rows);
+        let mw = menu_area.width as usize;
+        let mut menu_lines = Vec::with_capacity(menu_rows + 1);
+        let title = "─ commands · ↑↓ move · Tab fill · Enter ";
+        let title_fit: String = title.chars().take(mw).collect();
+        let pad = mw.saturating_sub(disp_width(&title_fit));
+        menu_lines.push(Line::styled(
+            format!("{title_fit}{}", "─".repeat(pad)),
+            Style::new().fg(p.mute).bg(p.surface),
+        ));
+        let mut rows = Vec::with_capacity(menu_rows);
+        let show_arg = mw >= 44;
+        let col_w: usize = if show_arg { 18 } else { 15 };
+        for (off, (idx, cmd)) in slash
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(menu_rows)
+            .enumerate()
+        {
+            rows.push((menu_area.y + 1 + off as u16, idx));
+            let cur = idx == sel;
+            let mark = if cur { " ▸ " } else { "   " };
+            let mut cmd_style = Style::new().fg(p.accent).bold();
+            let mut arg_style = Style::new().fg(p.mute);
+            let mut desc_style = Style::new().fg(if cur { p.ink } else { p.dim });
+            if cur {
+                cmd_style = cmd_style.add_modifier(Modifier::UNDERLINED);
+                arg_style = arg_style.add_modifier(Modifier::UNDERLINED);
+                desc_style = desc_style.add_modifier(Modifier::UNDERLINED);
+            }
+            let arg_part = if show_arg && !cmd.arg.is_empty() {
+                format!(" {}", cmd.arg)
+            } else {
+                String::new()
+            };
+            let used_left = cmd.name.len() + arg_part.len();
+            let gap = " ".repeat(col_w.saturating_sub(used_left).max(1));
+            let desc_cap = mw.saturating_sub(3 + used_left + gap.len());
+            let desc: String = cmd.desc.chars().take(desc_cap).collect();
+            let mut spans = vec![
+                Span::styled(mark, Style::new().fg(p.accent).bold()),
+                Span::styled(cmd.name, cmd_style),
+            ];
+            if !arg_part.is_empty() {
+                spans.push(Span::styled(arg_part, arg_style));
+            }
+            spans.push(Span::raw(gap));
+            spans.push(Span::styled(desc, desc_style));
+            menu_lines.push(Line::from(spans));
+        }
+        app.chat.slash_rows = rows;
+        f.render_widget(
+            Paragraph::new(menu_lines).style(Style::new().bg(p.raised).fg(p.ink)),
+            menu_area,
+        );
+    } else {
+        app.chat.slash_rows.clear();
+    }
+
     app.chat.input_row = input.y + 1;
     let c = &app.chat;
     let [sep, line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(input);
     f.render_widget(
-        Paragraph::new(if c.folds.blocks.is_empty() {
+        Paragraph::new(if menu.is_some() || c.folds.blocks.is_empty() {
             "─".repeat(sep.width as usize)
         } else if c.typing {
             "Ctrl-O show/hide · Tab next block".into()
         } else {
             "Click code or press a for keys".into()
         })
-        .style(Style::new().fg(p.mute).bg(p.surface)),
+        .style(Style::new().fg(p.mute).bg(if menu.is_some() {
+            p.raised
+        } else {
+            p.surface
+        })),
         sep,
     );
     let cap = line.width.saturating_sub(3) as usize;

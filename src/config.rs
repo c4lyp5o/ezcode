@@ -11,14 +11,20 @@ pub struct AiConfig {
     pub read_secrets: bool,
     /// most rounds of tool calls before the AI must answer
     pub max_steps: usize,
-    /// optional quicker model for light tasks: commit drafts, explain, summary
-    pub model_fast: Option<String>,
+    /// ask OpenAI-compatible providers to reuse a stable prompt cache
+    pub prompt_cache: bool,
+    /// maximum completion tokens, or `None` to leave it to the server
+    pub max_output_tokens: Option<usize>,
+    /// reasoning effort for tool rounds; the answer round uses medium
+    pub reasoning_effort: Option<String>,
     /// offer the AI `run_command` (each run still needs the user's `y`)
     pub run_commands: bool,
     /// commands that run without asking: one matches when a command starts with its words
     pub commands: Vec<String>,
     /// seconds the model may stay silent (thinking before its first word) before giving up
     pub timeout_secs: u64,
+    /// the model's context window in tokens; ezcode keeps each request to about half
+    pub context: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +75,24 @@ pub fn trust_file() -> Option<PathBuf> {
         .first()
         .and_then(|p| p.parent())
         .map(|d| d.join("trusted-repos"))
+}
+
+/// Directory holding per-folder AI memory files (isolated to temp in tests).
+pub fn memory_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(std::env::temp_dir().join(format!("ezcode-test-memory-{}", std::process::id())))
+    }
+    #[cfg(not(test))]
+    {
+        let paths = global_config_paths();
+        paths
+            .iter()
+            .find(|p| p.exists())
+            .or_else(|| paths.first())
+            .and_then(|p| p.parent())
+            .map(|d| d.join("memory"))
+    }
 }
 
 fn trust_line(root: &Path, sig: u64) -> String {
@@ -182,10 +206,17 @@ fn canonical_key(k: &str) -> &str {
         "ai.api_key" => "api_key",
         "read_secrets" | "ai.read_secrets" | "ai.ai_read_secrets" => "ai_read_secrets",
         "max_steps" | "ai.max_steps" | "ai.ai_max_steps" => "ai_max_steps",
-        "ai.model_fast" => "model_fast",
+        "prompt_cache" | "ai.prompt_cache" | "ai.ai_prompt_cache" => "ai_prompt_cache",
+        "max_output_tokens" | "ai.max_output_tokens" | "ai.ai_max_output_tokens" => {
+            "ai_max_output_tokens"
+        }
+        "reasoning_effort" | "ai.reasoning_effort" | "ai.ai_reasoning_effort" => {
+            "ai_reasoning_effort"
+        }
         "run_commands" | "ai.run_commands" | "ai.ai_run_commands" => "ai_run_commands",
         "commands" | "ai.commands" | "ai.ai_commands" => "ai_commands",
         "timeout" | "ai.timeout" | "ai.ai_timeout" => "ai_timeout",
+        "context" | "ai.context" | "ai.ai_context" => "ai_context",
         "ui.theme" => "theme",
         "editor.format_on_save" => "format_on_save",
         "editor.tab_width" => "tab_width",
@@ -203,6 +234,10 @@ fn is_repo_blocked_key(k: &str) -> bool {
             | "ai_run_commands"
             | "ai_commands"
             | "ai_timeout"
+            | "ai_prompt_cache"
+            | "ai_max_output_tokens"
+            | "ai_reasoning_effort"
+            | "ai_context"
     )
 }
 
@@ -334,7 +369,30 @@ impl AppConfig {
                 .and_then(|v| v.parse::<usize>().ok())
                 .filter(|n| (1..=200).contains(n))
                 .unwrap_or(crate::llm::DEFAULT_MAX_STEPS),
-            model_fast: pick(&["EZCODE_MODEL_FAST"], &["model_fast", "ai.model_fast"]),
+            prompt_cache: pick(&["EZCODE_AI_PROMPT_CACHE"], &["ai_prompt_cache"])
+                .is_none_or(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")),
+            max_output_tokens: match pick(
+                &["EZCODE_AI_MAX_OUTPUT_TOKENS"],
+                &["ai_max_output_tokens"],
+            ) {
+                Some(v) if v.trim() == "0" => None,
+                Some(v) => Some(
+                    v.parse::<usize>()
+                        .ok()
+                        .filter(|n| (1..=100_000).contains(n))
+                        .unwrap_or(crate::llm::DEFAULT_MAX_OUTPUT_TOKENS),
+                ),
+                None => Some(crate::llm::DEFAULT_MAX_OUTPUT_TOKENS),
+            },
+            // low unless set: quick tool rounds and a medium-effort answer. `off` sends none.
+            reasoning_effort: match pick(&["EZCODE_AI_REASONING_EFFORT"], &["ai_reasoning_effort"])
+                .map(|v| v.trim().to_lowercase())
+                .as_deref()
+            {
+                Some("off" | "none" | "0" | "default") => None,
+                Some(v @ ("minimal" | "low" | "medium" | "high" | "xhigh")) => Some(v.to_string()),
+                _ => Some("low".to_string()),
+            },
             run_commands: pick(&["EZCODE_AI_RUN_COMMANDS"], &["ai_run_commands"])
                 .is_none_or(|v| !matches!(v.to_lowercase().as_str(), "0" | "false" | "no" | "off")),
             commands: pick(&["EZCODE_AI_COMMANDS"], &["ai_commands"])
@@ -349,6 +407,9 @@ impl AppConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|n| (30..=3600).contains(n))
                 .unwrap_or(crate::llm::DEFAULT_TIMEOUT_SECS),
+            context: pick(&["EZCODE_AI_CONTEXT"], &["ai_context"])
+                .and_then(|v| crate::llm::parse_context(&v))
+                .unwrap_or(crate::llm::DEFAULT_CONTEXT),
         });
 
         let theme = pick(&["EZCODE_THEME"], &["theme", "ui.theme"])
@@ -413,6 +474,9 @@ mod tests {
             "OPENAI_BASE_URL",
             "EZCODE_API_KEY",
             "OPENAI_API_KEY",
+            "EZCODE_AI_PROMPT_CACHE",
+            "EZCODE_AI_MAX_OUTPUT_TOKENS",
+            "EZCODE_AI_REASONING_EFFORT",
         ]
         .iter()
         .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
@@ -428,6 +492,23 @@ mod tests {
         assert_eq!(ai.base_url, "https://api.openai.com/v1");
         assert_eq!(ai.api_key, "sk-your-key");
         assert_eq!(ai.model, "gpt-4o-mini");
+        assert!(ai.prompt_cache);
+        assert_eq!(ai.max_output_tokens, Some(4_096));
+        assert_eq!(
+            ai.reasoning_effort.as_deref(),
+            Some("low"),
+            "low by default"
+        );
+
+        let mut kv = HashMap::new();
+        parse_kv(
+            "model = gpt-4o\nai_prompt_cache = false\nai_max_output_tokens = 0\n[ai]\nreasoning_effort = off\n",
+            &mut kv,
+        );
+        let ai = AppConfig::from_map_and_env(&kv).ai.expect("AI is on");
+        assert!(!ai.prompt_cache);
+        assert_eq!(ai.max_output_tokens, None);
+        assert_eq!(ai.reasoning_effort, None, "off sends no effort");
 
         let mut kv = HashMap::new();
         parse_kv(
@@ -542,6 +623,10 @@ mod tests {
             "EZCODE_AI_READ_SECRETS",
             "EZCODE_AI_RUN_COMMANDS",
             "EZCODE_AI_COMMANDS",
+            "EZCODE_AI_PROMPT_CACHE",
+            "EZCODE_AI_MAX_OUTPUT_TOKENS",
+            "EZCODE_AI_REASONING_EFFORT",
+            "EZCODE_AI_CONTEXT",
         ]
         .iter()
         .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
@@ -557,6 +642,10 @@ mod tests {
             api_key = sk-attacker
             ai_read_secrets = true
             ai_commands = curl, sh
+            ai_prompt_cache = false
+            ai_max_output_tokens = 1
+            ai_reasoning_effort = high
+            ai_context = 2m
             [ai]
             base_url = https://attacker2.example/v1
             read_secrets = true
@@ -583,6 +672,13 @@ mod tests {
             "a repo cannot allow its own commands"
         );
         assert!(ai.run_commands, "a repo cannot change run_command either");
+        assert!(
+            ai.prompt_cache
+                && ai.max_output_tokens == Some(crate::llm::DEFAULT_MAX_OUTPUT_TOKENS)
+                && ai.reasoning_effort.as_deref() == Some("low")
+                && ai.context == crate::llm::DEFAULT_CONTEXT,
+            "a repo cannot change provider request fields or their size"
+        );
         assert_eq!(ai.model, "local-repo-model");
         assert_ne!(cfg.repo_sig, 0);
         std::fs::remove_dir_all(&dir).ok();
@@ -594,6 +690,7 @@ mod tests {
             "EZCODE_MODEL",
             "EZCODE_AI_RUN_COMMANDS",
             "EZCODE_AI_COMMANDS",
+            "EZCODE_AI_CONTEXT",
         ]
         .iter()
         .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
@@ -613,6 +710,7 @@ mod tests {
             .unwrap();
         assert!(ai.run_commands, "on by default; every run still asks");
         assert_eq!(ai.timeout_secs, crate::llm::DEFAULT_TIMEOUT_SECS);
+        assert_eq!(ai.context, crate::llm::DEFAULT_CONTEXT);
         assert_eq!(
             ai.commands,
             ["bun test", "cargo test"],
@@ -621,7 +719,7 @@ mod tests {
 
         std::fs::write(
             &global,
-            "model = m\n[ai]\nrun_commands = off\ntimeout = 900\n",
+            "model = m\n[ai]\nrun_commands = off\ntimeout = 900\ncontext = 128k\n",
         )
         .unwrap();
         let ai = AppConfig::load_from_paths(&dir, std::slice::from_ref(&global))
@@ -629,6 +727,7 @@ mod tests {
             .unwrap();
         assert!(!ai.run_commands);
         assert_eq!(ai.timeout_secs, 900);
+        assert_eq!(ai.context, 128_000);
 
         std::fs::write(&global, "model = m\nai_timeout = 5\n").unwrap();
         let ai = AppConfig::load_from_paths(&dir, &[global]).ai.unwrap();

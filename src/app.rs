@@ -5,6 +5,7 @@ use crate::fmt;
 use crate::git::{self, Base, FileDiff, Kind, Seg};
 use crate::hl::Highlighter;
 use crate::llm::{self, Ev};
+use crate::memory::{self, Memory};
 use crate::notes::{self, Note};
 use crate::propose::{self, Proposal};
 use crate::theme::{Palette, ThemeMode};
@@ -162,6 +163,8 @@ pub struct App {
     pub quit: bool,
     pub hl: Highlighter,
     pub chat: Chat,
+    pub memory: Memory,
+    shown_memory_notes: Option<Vec<String>>,
     last_check: Instant,
     /// target armed by `confirm_twice`, waiting for the same key again
     confirm: Option<(String, String)>,
@@ -217,7 +220,16 @@ impl App {
         let theme = cfg.theme;
         let viewed = git::load_viewed(&root);
         let saved_notes = notes::load(&root);
-        let saved_chat = Chat::load(&root, ai_cfg);
+        let (saved_memory, raw_chat, state_error) = match memory::load_chat(&root) {
+            Ok((memory, raw)) => (memory, raw, None),
+            Err(error) => (Memory::default(), None, Some(error)),
+        };
+        let mut saved_chat = Chat::from_saved(ai_cfg, raw_chat.as_deref());
+        if let Some(error) = state_error {
+            saved_chat.items.push(chat::Item::Error(format!(
+                "could not load AI state: {error}"
+            )));
+        }
         let mut a = App {
             branch: git::branch_name(&root),
             cfg,
@@ -255,6 +267,8 @@ impl App {
             quit: false,
             hl: Highlighter::new(),
             chat: saved_chat,
+            memory: saved_memory,
+            shown_memory_notes: None,
             last_check: Instant::now(),
             confirm: None,
             compare: None,
@@ -709,6 +723,11 @@ impl App {
             self.confirm = None;
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // a command the AI asked to run waits for y / n before anything else
+        if self.run_ask.is_some() {
+            self.run_ask_key(k);
+            return;
+        }
         if self.help {
             // j / k scroll a help window taller than the screen; any other key closes it
             match k.code {
@@ -724,11 +743,6 @@ impl App {
         }
         if self.trust.ask.is_some() {
             self.trust_key(k);
-            return;
-        }
-        // a command the AI asked to run waits for y / n before anything else
-        if self.run_ask.is_some() {
-            self.run_ask_key(k);
             return;
         }
         // the y / n edit popup sits on top, so it gets keys before the chat input
@@ -844,6 +858,7 @@ impl App {
             KeyCode::Char('?') => {
                 self.help = true;
                 self.help_scroll = 0;
+                self.popup_rect = Rect::default();
             }
             KeyCode::Char('a') => {
                 self.chat.open = true;
@@ -852,6 +867,14 @@ impl App {
             KeyCode::Char('A') => {
                 self.chat.open = !self.chat.open;
                 self.chat.typing = false;
+            }
+            KeyCode::Char('E') => {
+                self.chat.open = true;
+                self.cycle_effort();
+            }
+            KeyCode::Char('e') if ctrl => {
+                self.chat.open = true;
+                self.cycle_effort();
             }
             KeyCode::Char('e') if self.view == View::Diff => self.chat_send("/explain".into()),
             KeyCode::Char('R') => self.chat_send("/review".into()),
@@ -898,11 +921,27 @@ impl App {
             KeyCode::Char('r') => {
                 let old_theme = self.theme;
                 let prev_cfg_theme = self.cfg.theme;
+                let cur_effort = self
+                    .chat
+                    .cfg
+                    .as_ref()
+                    .and_then(|c| c.reasoning_effort.clone());
+                let prev_cfg_effort = self
+                    .cfg
+                    .ai
+                    .as_ref()
+                    .and_then(|c| c.reasoning_effort.clone());
                 self.cfg = AppConfig::load(&self.root);
                 if self.theme == prev_cfg_theme {
                     self.theme = self.cfg.theme;
                 }
-                self.chat.cfg = self.cfg.ai.clone();
+                let mut next_ai = self.cfg.ai.clone();
+                if let Some(ai) = &mut next_ai
+                    && ai.reasoning_effort == prev_cfg_effort
+                {
+                    ai.reasoning_effort = cur_effort;
+                }
+                self.chat.cfg = next_ai;
                 self.reload(true);
                 if self.theme != old_theme {
                     self.hl.diff(&mut self.files, self.theme);

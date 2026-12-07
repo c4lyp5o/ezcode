@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Longest a command may run before it is stopped.
@@ -22,6 +22,49 @@ const KEEP_TAIL: usize = 16_000;
 const HIDDEN_ENV: [&str; 2] = ["EZCODE_API_KEY", "OPENAI_API_KEY"];
 /// How long to wait for the last output once a command has ended.
 const DRAIN: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub struct ActiveCommands {
+    state: Mutex<CommandState>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct CommandState {
+    closing: bool,
+    running: usize,
+}
+
+pub struct ActiveCommand<'a>(&'a ActiveCommands);
+
+impl ActiveCommands {
+    pub fn begin(&self) -> Option<ActiveCommand<'_>> {
+        let mut state = self.state.lock().ok()?;
+        if state.closing {
+            return None;
+        }
+        state.running += 1;
+        Some(ActiveCommand(self))
+    }
+
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closing = true;
+        let (state, _) = self
+            .finished
+            .wait_timeout_while(state, timeout, |state| state.running > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        state.running == 0
+    }
+}
+
+impl Drop for ActiveCommand<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.running -= 1;
+        self.0.finished.notify_all();
+    }
+}
 
 /// Split a command into words. Single and double quotes group words; nothing else is
 /// special, and no shell ever sees the command. Characters that would chain, redirect or
@@ -71,13 +114,17 @@ pub fn parse(cmd: &str) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// Show words as one command line, quoting any that hold spaces.
+/// Show one line of arguments with whitespace, quotes and invisible controls escaped.
 pub fn display(words: &[String]) -> String {
     words
         .iter()
         .map(|w| {
-            if w.is_empty() || w.chars().any(char::is_whitespace) {
-                format!("\"{w}\"")
+            if w.is_empty() || w.contains('"') || w.chars().any(|c| {
+                c.is_whitespace() || c.is_control() || matches!(
+                    c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                )
+            }) {
+                format!("{w:?}")
             } else {
                 w.clone()
             }
@@ -138,6 +185,84 @@ pub fn allowed(words: &[String], allowlist: &[String]) -> bool {
                 && words.iter().zip(&want).all(|(a, b)| a == b)
         })
     })
+}
+
+/// Test, build, lint and type-check commands: the program, after wrappers such as `npx`,
+/// `uv run` or `timeout`, and its first words. Any options may follow.
+const CHECKS: &[&[&str]] = &[
+    &["cargo", "test"],
+    &["cargo", "build"],
+    &["cargo", "check"],
+    &["cargo", "clippy"],
+    &["cargo", "fmt", "--check"],
+    &["cargo", "nextest", "run"],
+    &["go", "test"],
+    &["go", "build"],
+    &["go", "vet"],
+    &["pytest"],
+    &["python", "-m", "pytest"],
+    &["python3", "-m", "pytest"],
+    &["py", "-m", "pytest"],
+    &["ruff", "check"],
+    &["ruff", "format", "--check"],
+    &["mypy"],
+    &["pyright"],
+    &["tsc", "--noEmit"],
+    &["eslint"],
+    &["biome", "check"],
+    &["biome", "lint"],
+    &["biome", "ci"],
+    &["prettier", "--check"],
+    &["deno", "test"],
+    &["deno", "check"],
+    &["deno", "lint"],
+    &["dotnet", "test"],
+    &["dotnet", "build"],
+    &["mvn", "test"],
+    &["mvn", "verify"],
+    &["mvnw", "test"],
+    &["mvnw", "verify"],
+    &["gradle", "test"],
+    &["gradle", "build"],
+    &["gradle", "check"],
+    &["gradlew", "test"],
+    &["gradlew", "build"],
+    &["gradlew", "check"],
+];
+
+/// Package-manager scripts that count as checks: `npm test`, `pnpm run lint`.
+const CHECK_SCRIPTS: &[&str] = &["test", "build", "lint", "check", "typecheck", "type-check"];
+
+/// True for a standard test, build, lint or type-check command (see [`CHECKS`]), which
+/// may be kept as a "Verified command" note when it passes. Options that rewrite files,
+/// such as `--fix` or `--write`, make it a change rather than a check.
+pub fn is_check(words: &[String]) -> bool {
+    let Ok(w) = policy::unwrap(words) else {
+        return false;
+    };
+    let Some(prog) = w.first().map(|p| policy::base(p)) else {
+        return false;
+    };
+    if w.iter().any(|a| {
+        ["--fix", "--write", "--apply"]
+            .iter()
+            .any(|f| a.starts_with(f))
+    }) {
+        return false;
+    }
+    let sub = |i: usize| w.get(i).map_or("", String::as_str);
+    match prog.as_str() {
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let script = if sub(1) == "run" { sub(2) } else { sub(1) };
+            CHECK_SCRIPTS.contains(&script)
+        }
+        "make" => CHECK_SCRIPTS.contains(&sub(1)),
+        _ => CHECKS.iter().any(|check| {
+            check[0] == prog
+                && w.len() >= check.len()
+                && check[1..].iter().zip(&w[1..]).all(|(a, b)| a == b)
+        }),
+    }
 }
 
 /// Find the program. A bare name is looked up on `PATH` (on Windows also as `.exe`,
@@ -232,17 +357,15 @@ pub(crate) mod tree {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
 
-    pub fn prepare(cmd: &mut Command) {
-        cmd.process_group(0);
+    pub fn spawn(cmd: &mut Command) -> std::io::Result<(Child, Tree)> {
+        let child = cmd.process_group(0).spawn()?;
+        let group = Tree(i32::try_from(child.id()).unwrap_or(0));
+        Ok((child, group))
     }
 
     pub struct Tree(i32);
 
     impl Tree {
-        pub fn new(child: &Child) -> Self {
-            Tree(i32::try_from(child.id()).unwrap_or(0))
-        }
-
         pub fn kill(&self) {
             // never 0 or -1: those would signal ezcode's own group, or every process
             if self.0 > 1 {
@@ -257,41 +380,97 @@ pub(crate) mod tree {
 
 #[cfg(windows)]
 pub(crate) mod tree {
-    use std::os::windows::io::AsRawHandle;
+    use std::io;
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use std::process::{Child, Command};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    };
 
-    pub fn prepare(_: &mut Command) {}
+    // Start the child suspended so it cannot create descendants before it joins the job.
+    pub fn spawn(cmd: &mut Command) -> io::Result<(Child, Tree)> {
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let tree = Tree(job);
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe {
+            SetInformationJobObject(
+                tree.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut child = cmd.creation_flags(CREATE_SUSPENDED).spawn()?;
+        let ready =
+            if unsafe { AssignProcessToJobObject(tree.0, child.as_raw_handle() as HANDLE) } == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                resume_main_thread(child.id())
+            };
+        if let Err(error) = ready {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok((child, tree))
+    }
 
-    /// A job that ends its processes when it is closed, so they also stop if ezcode exits.
-    /// The child joins it just after it starts; what it starts from then on joins too.
+    // std::process closes the primary thread handle. The suspended process has
+    // only one thread, which can be reopened through the system thread snapshot.
+    fn resume_main_thread(pid: u32) -> io::Result<()> {
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut entry = THREADENTRY32 {
+                dwSize: size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut more = Thread32First(snapshot, &mut entry);
+            let mut result = Err(io::Error::other("suspended command thread was not found"));
+            while more != 0 {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if thread.is_null() {
+                        result = Err(io::Error::last_os_error());
+                    } else {
+                        result = match ResumeThread(thread) {
+                            1 => Ok(()),
+                            u32::MAX => Err(io::Error::last_os_error()),
+                            _ => Err(io::Error::other("unexpected command thread suspend count")),
+                        };
+                        CloseHandle(thread);
+                    }
+                    break;
+                }
+                entry.dwSize = size_of::<THREADENTRY32>() as u32;
+                more = Thread32Next(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+            result
+        }
+    }
+
     pub struct Tree(HANDLE);
 
     impl Tree {
-        pub fn new(child: &Child) -> Self {
-            // SAFETY: Win32 calls on a job this function creates and the child's live handle.
-            unsafe {
-                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if !job.is_null() {
-                    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                    SetInformationJobObject(
-                        job,
-                        JobObjectExtendedLimitInformation,
-                        (&raw const info).cast(),
-                        size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                    );
-                    AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
-                }
-                Tree(job)
-            }
-        }
-
         pub fn kill(&self) {
             if !self.0.is_null() {
                 // SAFETY: the job handle is open until `drop`.
@@ -428,6 +607,7 @@ pub struct CommandResult {
     pub success: bool,
     pub status: String,
     pub output: String,
+    pub container_id: Option<String>,
 }
 
 impl CommandResult {
@@ -436,6 +616,7 @@ impl CommandResult {
             success: false,
             status: format!("not run: {reason}"),
             output: String::new(),
+            container_id: None,
         }
     }
 
@@ -482,7 +663,6 @@ pub fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    tree::prepare(&mut cmd);
     let mut masks: Vec<String> = vec![];
     if !secret.is_empty() {
         masks.push(secret.to_string());
@@ -504,11 +684,13 @@ pub fn run(
         }
     }
     let started = Instant::now();
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    if cancel.load(Ordering::Relaxed) {
+        return CommandResult::not_run("cancelled");
+    }
+    let (mut child, group) = match tree::spawn(&mut cmd) {
+        Ok(pair) => pair,
         Err(e) => return CommandResult::not_run(e),
     };
-    let group = tree::Tree::new(&child);
     masks.sort_by_key(|m| std::cmp::Reverse(m.len()));
     let masks = Arc::new(masks);
     let out = Drain::new(child.stdout.take(), masks.clone());
@@ -546,6 +728,7 @@ pub fn run(
     let until = Instant::now() + DRAIN;
     let out_b = out.take(until);
     let err_b = err.take(until);
+    let container_id = success.then(|| stdout_container_id(&out_b)).flatten();
     let mut text = String::from_utf8_lossy(&out_b).into_owned();
     let stderr = String::from_utf8_lossy(&err_b);
     if !stderr.trim().is_empty() {
@@ -563,12 +746,94 @@ pub fn run(
         success,
         status: format!("{status} after {:.1}s", started.elapsed().as_secs_f64()),
         output: keep_ends(text.trim_end()),
+        container_id,
     }
+}
+
+fn stdout_container_id(stdout: &[u8]) -> Option<String> {
+    let id = std::str::from_utf8(stdout).ok()?.trim();
+    (id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| id.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_checks_are_recognised_and_fixes_are_not() {
+        let w = |s: &str| parse(s).unwrap();
+        for yes in [
+            "cargo test",
+            "cargo test -p acme --lib",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo fmt --check",
+            "go test ./...",
+            "npm test",
+            "npm run build",
+            "pnpm lint",
+            "bun run typecheck",
+            "yarn test --watch=false",
+            "uv run pytest -q",
+            "python -m pytest tests",
+            "npx tsc --noEmit",
+            "timeout 600 cargo test",
+            "make test",
+            "dotnet test",
+            "./gradlew test",
+            "gradlew.bat build",
+            "mvn verify",
+        ] {
+            assert!(is_check(&w(yes)), "{yes}");
+        }
+        for no in [
+            "cargo fmt",
+            "cargo run",
+            "cargo clippy --fix",
+            "ruff check --fix .",
+            "eslint --fix src",
+            "biome check --write",
+            "npm install",
+            "npm run deploy",
+            "make install",
+            "docker compose up",
+            "python script.py",
+            "git status",
+            "npx",
+        ] {
+            assert!(!is_check(&w(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn shutdown_rejects_new_commands_and_waits_for_the_active_command() {
+        let commands = ActiveCommands::default();
+        let active = commands.begin().unwrap();
+        assert!(!commands.shutdown(Duration::ZERO));
+        assert!(commands.begin().is_none());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                drop(active);
+            });
+            assert!(commands.shutdown(Duration::from_secs(1)));
+        });
+    }
+
+    #[test]
+    fn only_a_single_full_container_id_is_recorded_from_stdout() {
+        let id = "ab".repeat(32);
+        assert_eq!(
+            stdout_container_id(format!("{id}\r\n").as_bytes()),
+            Some(id.clone())
+        );
+        assert!(stdout_container_id(&id.as_bytes()[..12]).is_none());
+        assert!(stdout_container_id(format!("log\n{id}").as_bytes()).is_none());
+        assert!(stdout_container_id(format!("{id}\n{id}").as_bytes()).is_none());
+    }
 
     fn run(
         root: &Path,
@@ -597,6 +862,11 @@ mod tests {
             words(&["cargo", "test", "two words", "its", ""])
         );
         assert_eq!(display(&parse(r#"a "b c""#).unwrap()), r#"a "b c""#);
+        assert_eq!(
+            display(&["a".into(), "with\nnewline".into()]),
+            r#"a "with\nnewline""#
+        );
+        assert!(display(&["direction\u{202e}mark".into()]).contains(r#"\u{202e}"#));
     }
 
     #[test]
@@ -808,7 +1078,7 @@ mod tests {
 
         let stop = AtomicBool::new(true);
         let out = run(&root, &words(&["sleep", "5"]), TIMEOUT, &stop, "", false);
-        assert!(out.contains("stopped: the user cancelled"), "{out}");
+        assert!(out.contains("not run: cancelled"), "{out}");
     }
 
     #[test]
@@ -951,6 +1221,105 @@ mod tests {
         );
         assert!(out.contains("exit code 0"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(5), "{out}");
+        assert!(!alive(pid_in(&out)), "background program survived: {out}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secret_variables_are_hidden_on_windows() {
+        let root = std::env::current_dir().unwrap();
+        let stop = AtomicBool::new(false);
+        // SAFETY: test-only; the variables are unique to this test.
+        unsafe {
+            std::env::set_var("EZCODE_API_KEY", "sk-test-hidden-win");
+            std::env::set_var("EZCODE_TEST_WIN_TOKEN", "tok-win-1234567890");
+            std::env::set_var("EZCODE_TEST_WIN_PLAIN", "plain-visible");
+        }
+        let set = words(&["cmd", "/c", "set"]);
+        let out = run(&root, &set, TIMEOUT, &stop, "", false);
+        assert!(!out.contains("sk-test-hidden-win"), "{out}");
+        assert!(!out.contains("EZCODE_TEST_WIN_TOKEN"), "{out}");
+        assert!(out.contains("EZCODE_TEST_WIN_PLAIN=plain-visible"), "{out}");
+        // a value read from somewhere else is still masked
+        let echo = words(&["cmd", "/c", "echo", "got", "tok-win-1234567890"]);
+        let out = run(&root, &echo, TIMEOUT, &stop, "", false);
+        assert!(out.contains("got [hidden]"), "{out}");
+        let out = run(&root, &set, TIMEOUT, &stop, "", true);
+        assert!(
+            out.contains("EZCODE_TEST_WIN_TOKEN=tok-win-1234567890"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("sk-test-hidden-win"),
+            "the API key never passes: {out}"
+        );
+        unsafe {
+            std::env::remove_var("EZCODE_API_KEY");
+            std::env::remove_var("EZCODE_TEST_WIN_TOKEN");
+            std::env::remove_var("EZCODE_TEST_WIN_PLAIN");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stops_everything_the_command_started_on_windows() {
+        let root = std::env::current_dir().unwrap();
+        let stop = AtomicBool::new(false);
+        let alive = |pid: u32| {
+            let t = Instant::now();
+            loop {
+                let list = std::process::Command::new("tasklist")
+                    .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                if !list.contains(&format!("\"{pid}\"")) {
+                    return false;
+                }
+                if t.elapsed() > Duration::from_secs(5) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let pid_in = |out: &str| -> u32 {
+            out.lines()
+                .find_map(|l| l.trim().strip_prefix("bg "))
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or_else(|| panic!("no pid in {out}"))
+        };
+        let ps = |tail: &str| {
+            let script = format!(
+                "$p = Start-Process -PassThru -WindowStyle Hidden ping -ArgumentList '-n','60','127.0.0.1'; Write-Output ('bg ' + $p.Id); {tail}"
+            );
+            words(&[
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ])
+        };
+
+        // the time limit stops the program it started in the background as well
+        let t = Instant::now();
+        let out = run(
+            &root,
+            &ps("Start-Sleep 60"),
+            Duration::from_secs(8),
+            &stop,
+            "",
+            false,
+        );
+        assert!(out.contains("(time limit)"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(15), "{out}");
+        assert!(!alive(pid_in(&out)), "background program survived: {out}");
+
+        // and a command that ends on its own leaves nothing behind
+        let t = Instant::now();
+        let out = run(&root, &ps("exit 0"), TIMEOUT, &stop, "", false);
+        assert!(out.contains("exit code 0"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(15), "{out}");
         assert!(!alive(pid_in(&out)), "background program survived: {out}");
     }
 }

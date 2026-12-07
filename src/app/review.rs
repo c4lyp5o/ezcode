@@ -276,7 +276,7 @@ impl App {
         self.notes_list.open = false;
         self.notes_list.picked.clear();
         self.fixing = Some(sent.clone());
-        self.chat_request(shown, propose::prompt(&sent), 12, false);
+        self.chat_request(shown, propose::prompt(&sent), 12);
         if !self.chat.busy {
             self.fixing = None;
         } else {

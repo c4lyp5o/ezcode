@@ -8,6 +8,7 @@ mod fmt;
 mod git;
 mod hl;
 mod llm;
+mod memory;
 mod notes;
 mod propose;
 mod run;
@@ -98,14 +99,26 @@ fn main() -> std::io::Result<()> {
     let mut term = ratatui::init();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // a read-only tool's panic becomes its tool result, so keep the screen as it is
+        if std::thread::current().name() == Some(llm::TOOL_THREAD) {
+            return;
+        }
         let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
         prev_hook(info);
     }));
     // Best-effort on Windows consoles that may not support bracketed paste or mouse capture
     let _ = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     let res = run(&mut term, &mut app);
+    app.chat
+        .cancel
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    app.run_ask = None;
+    let stopped = app.chat.active_commands.shutdown(Duration::from_secs(3));
     let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
+    if !stopped {
+        eprintln!("ezcode: timed out waiting for command cleanup");
+    }
     res
 }
 
@@ -121,6 +134,9 @@ fn run(term: &mut ratatui::DefaultTerminal, app: &mut app::App) -> std::io::Resu
                 Event::Paste(s) => app.paste(&s),
                 _ => {}
             }
+        }
+        if app.quit {
+            break;
         }
         app.chat_poll();
         app.tick();

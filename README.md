@@ -286,7 +286,8 @@ deletes the new file again.
 | `request failed: …` | ezcode cannot reach `base_url`, even after 3 retries. Check the address. For Ollama, check it is running. |
 | `⚙ retrying in 3s (HTTP 502)` | The server is busy or failing for a moment. ezcode tries 3 more times on its own; `Ctrl-C` stops it. |
 | `bad response (HTTP …)` | `base_url` is not an OpenAI-compatible API. It must be the part before `/chat/completions`. |
-| `(the AI used all 40 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
+| `(the AI used all 15 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
+| `HTTP 400: … prompt_cache_key …`, `HTTP 400: … max_completion_tokens …` or `HTTP 400: … reasoning_effort …` | Your server does not support one of the optional request fields. Set `ai_prompt_cache = false`, set `ai_max_output_tokens = 0`, or set `ai_reasoning_effort = off`. |
 | An answer takes too long | Press `Enter` on an empty input while the AI works: it answers with what it has after the current step. |
 | `the model sent nothing for 600s, so ezcode stopped waiting…` | The model was still thinking, or the server stalled. Ask again with a smaller request, or raise `ai_timeout`. The line `thinking… 2m 14s` shows how long the current wait has lasted. |
 | `AI proposed no edits — see the AI panel (A)` | The model answered without edits. Read its reason in the panel (`A`), or use a stronger model. |
@@ -297,7 +298,7 @@ deletes the new file again.
 ezcode reads settings in this order. The first one that is set wins:
 
 1. Environment variables.
-2. `.ezcode` or `.ezcode.conf` in the repository's top folder, for one repository (`model`, `model_fast` and `ai_max_steps` only).
+2. `.ezcode` or `.ezcode.conf` in the repository's top folder, for one repository (`model` and `ai_max_steps` only).
 3. The global config file from step 1.
 
 | Setting | Environment variable | Default |
@@ -306,11 +307,14 @@ ezcode reads settings in this order. The first one that is set wins:
 | `api_key` | `EZCODE_API_KEY` or `OPENAI_API_KEY` | none: no `Authorization` header is sent |
 | `model` | `EZCODE_MODEL` | none: the AI stays off |
 | `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files, and gives its commands secret-looking variables |
-| `model_fast` | `EZCODE_MODEL_FAST` | none: an optional quicker model for commit drafts, explain and summary |
-| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `40`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 30, explain 12, commit draft 4 |
+| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `15`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 15, explain and summary 8, commit draft 4 |
+| `ai_prompt_cache` | `EZCODE_AI_PROMPT_CACHE` | `true`: sends a stable `prompt_cache_key`; set it to `false` if your server rejects that field |
+| `ai_max_output_tokens` | `EZCODE_AI_MAX_OUTPUT_TOKENS` | `4096`: sends `max_completion_tokens`; set it to `0` if your server rejects that field |
+| `ai_reasoning_effort` | `EZCODE_AI_REASONING_EFFORT` | `low`: low effort for tool rounds and medium for the final answer. Set `medium`, `high` or `xhigh` for more thought, or `off` to send none. Models that cannot reason are asked again without it. You can also switch it live with `E`, `Ctrl+E`, clicking `effort` on the AI header, or `/effort` |
 | `ai_commands` | `EZCODE_AI_COMMANDS` | none: commands the AI may run without asking, separated by commas. See [Let the AI run commands](#let-the-ai-run-commands) |
 | `ai_run_commands` | `EZCODE_AI_RUN_COMMANDS` | `true`: `false` stops the AI from asking to run commands at all |
 | `ai_timeout` | `EZCODE_AI_TIMEOUT` | `600`: seconds the model may stay silent before ezcode stops waiting (30 to 3600). Reasoning models can think for minutes before they write |
+| `ai_context` | `EZCODE_AI_CONTEXT` | `200k`: your model's context window, such as `32k`, `128k` or `1m` (16k to 2m). ezcode keeps each request to about half of it and compacts the chat before it gets there. Set it lower for a smaller model, or it will hit the limit and recover more often. You can also change it for this session with `/context` |
 
 To try a model once without a file:
 
@@ -319,8 +323,9 @@ EZCODE_MODEL=gpt-4o-mini EZCODE_API_KEY=sk-your-key ezcode
 ```
 
 A repository's `.ezcode` cannot set `base_url`, `api_key`, `ai_read_secrets`, `ai_commands`,
-`ai_run_commands` or `ai_timeout`, so cloning a repository cannot redirect your key, expose ignored files
-or let itself run commands.
+`ai_run_commands`, `ai_timeout`, `ai_prompt_cache`, `ai_max_output_tokens`,
+`ai_reasoning_effort` or `ai_context`, so cloning a repository cannot redirect your key, expose ignored files,
+change provider request controls or let itself run commands.
 
 ### How it works
 
@@ -332,16 +337,39 @@ when you press `y`. It can also ask to run a command, such as your tests: see
 [Let the AI run commands](#let-the-ai-run-commands).
 
 The chat is saved for each repository. When you open ezcode again, it comes back, and it is
-sent along with your next question so the AI remembers it. Type `/new` to start over: it
-clears the chat on screen and what the AI remembers. Long chats are trimmed on their own:
-old tool output is shortened and the oldest questions are dropped first.
+sent along with your next question so the AI remembers it. Type `/` in the chat box to pick
+from the command list (`↑`/`↓`, `Tab`, `Enter`, or click). `/clear` starts over: it clears the
+chat and its summary of earlier turns, and keeps your saved notes.
+
+The gauge on the panel's bottom border, such as `context ━━────── 42k/200k`, shows how much of
+the model's context window your last question used. `~` means ezcode estimated it. It turns
+amber past half, the most ezcode aims to use, and red when full. Set the window with
+`ai_context` or `/context`.
+
+ezcode keeps folder memory in your config directory and shares it across worktrees of the
+same repository. Start a line in your message with `Project fact:` or `Preference:` to save
+it automatically when the AI finishes. The AI can also save a test, build, lint or
+type-check command, such as `cargo clippy` or `npm run test`, after ezcode sees it succeed.
+A command that matches your `ai_commands` counts too. Commands that rewrite files, such as
+`eslint --fix`, are never saved.
+
+1. Type `/memory` to see saved notes and earlier conversation.
+2. Type `/remember bun test runs the suite` to save a note right away.
+3. Type `/forget 1` to remove the first note in the list you saw, or `/forget all` to clear
+   notes and the summary.
+
+When a chat grows large, ezcode summarizes older turns so you can keep going. Type
+`/compact` or `/compact <what to keep>` to do this yourself. The summary and shortened
+chat are saved together when the AI finishes. `/clear` removes the current chat and its
+summary. To remove your saved notes too, also type `/forget all`.
 
 ### Let the AI run commands
 
 The AI can ask to run one command, such as your tests, and read the result. Nothing runs
 until you say yes.
 
-When it asks, a box shows the whole command:
+When it asks, review the command in the approval box. If it spans several pages,
+scroll to the end before pressing `y`.
 
 - `y` runs it in the repository's top folder. The AI gets the exit code. For a long successful run, it sees the last few lines and can read the retained log during the same answer without running the command again. Failed runs include diagnostics immediately.
 - `n` or `Esc` skips it. The AI is told, and carries on without it.
@@ -380,11 +408,12 @@ change that. The AI is told why, and the chat shows a line such as
 | Paths outside the repository, such as `~/…`, `/etc/…` or `../..`, and anything in `.git` | The AI stays in your project. The system temp folder is allowed. |
 | Deleting files (`rm`, `del`) | Changes go through edits you review instead. |
 | `git` commands that change the repository or reach a remote (`commit`, `push`, `reset`, `checkout`, …) | Reading the history (`log`, `diff`, `show`, `status`) still works. |
-| Containers the AI did not start in this session: stopping, removing, `exec`, `logs` or `inspect` | Your other services stay untouched, and their settings can hold secrets. It may use and stop the containers it started. |
+| Containers the AI did not start in this session: stopping, removing, `exec`, `logs` or `inspect` | Your other services stay untouched, and their settings can hold secrets. It may use and stop the containers it started by their full container IDs. |
 | `docker` commands that change images, volumes, networks or the engine, and `docker run` with `--privileged`, a host network or another network | They reach beyond this project. A detached container must have a `--name`. |
+| `docker run` or `docker create` with an option ezcode does not know, behind a wrapper such as `env`, or by a path such as `./docker` | ezcode must be sure which containers the AI started, so it can stop them. |
 | `sudo`, `ssh`, killing processes, starting or stopping system services | They act on this machine or others. |
 | System or global installs (`apt`, `brew`, `npm -g`, `pip install`, `cargo install`) | Ask for those yourself. Installs inside the project, such as `npm install`, still work. |
-| Database clients such as `psql` | The AI connects only inside a container it started (`docker exec <name> psql …`). |
+| Database clients such as `psql` | The AI connects only inside a container it started (`docker exec <container-id> psql …`). |
 | Network requests to anything but `localhost`, and options such as `--proxy` or `--resolve` that send them elsewhere | Nothing leaves your machine through a command. |
 | Files that look like they hold secrets, such as `.env`, `id_rsa` or `server.key` | The AI's other tools hide them too. `ai_read_secrets = true` allows them. |
 | Shells given an inline command (`sh -c`, `bash -lc`, `cmd /c`, `powershell -Command`) and `env` on its own | They would get around these rules, or print secrets. |
@@ -461,7 +490,10 @@ tab_width = 4
 base_url = https://api.openai.com/v1
 api_key = sk-your-key
 model = gpt-4o-mini
-ai_max_steps = 40
+ai_max_steps = 15
+ai_prompt_cache = true
+ai_max_output_tokens = 4096
+ai_context = 200k
 
 format.ts,tsx,js,jsx,json = biome
 format.css,html,md,yaml = prettier
@@ -490,7 +522,7 @@ change. Delete a file to reset it.
 |---|---|
 | `.git/ezcode-viewed` | Which files you marked reviewed |
 | `.git/ezcode-notes.json` | Your notes, and the AI's |
-| `.git/ezcode-chat.json` | Your AI chat history for this repository (`/new` resets it) |
+| `.git/ezcode-chat.json` | Your AI chat history for this repository (`/clear` resets it) |
 | `.git/ezcode-review.md` | The notes you last copied with `M` |
 
 The list of repositories you trusted to run a formatter is `trusted-repos`, next to your

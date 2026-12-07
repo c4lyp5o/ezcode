@@ -76,12 +76,14 @@ change a prompt or a tool, and compare.
 | `src/fmt.rs` | Picks a formatter and runs it on the buffer |
 | `src/config.rs` | Reads the global and repository config files and environment variables |
 | `src/chat.rs` | Chat state, `.git/ezcode-chat.json` persistence, `path:line` links, word wrap |
+| `src/memory.rs` | Repository AI memory, note parsing and compacted turn summaries |
+| `src/memory/store.rs` | Shared memory lock, atomic state writes and chat checkpoint recovery |
 | `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |
 | `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` parser, apply-once that keeps CRLF |
-| `src/run.rs` | Commands the AI asks to run: shell-free parsing, the `ai_commands` allowlist, running with a time limit |
+| `src/run.rs` | Commands the AI asks to run: shell-free parsing, the `ai_commands` allowlist, running with a time limit, which passing commands count as checks worth remembering |
 | `src/run/policy.rs` | Commands refused before the user is asked: paths outside the repo, secret files, destructive commands, options and variables that run other programs, containers the AI did not start |
 | `src/eval.rs` | Live eval of the AI review (ignored by default) |
-| `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (40) tool rounds, then an answer round |
+| `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (15) tool rounds, then an answer round, with history and tool-output limits sized to `ai_context` |
 | `src/tools.rs` | The AI's read-only tools, kept inside the repository |
 
 ## Branches

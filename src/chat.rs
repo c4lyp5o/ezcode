@@ -15,6 +15,202 @@ pub enum Item {
     Info(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashCmd {
+    pub name: &'static str,
+    pub arg: &'static str,
+    pub desc: &'static str,
+    pub needs_arg: bool,
+}
+
+pub const SLASH_CMDS: &[SlashCmd] = &[
+    SlashCmd {
+        name: "/review",
+        arg: "",
+        desc: "review changes and flag bugs",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/explain",
+        arg: "",
+        desc: "explain the change in view",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/summary",
+        arg: "",
+        desc: "summarize all current changes",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort",
+        arg: "[level]",
+        desc: "cycle or set reasoning effort",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context",
+        arg: "[size]",
+        desc: "show or set the model's context window",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/compact",
+        arg: "[focus]",
+        desc: "summarize chat into folder memory",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/memory",
+        arg: "",
+        desc: "show saved folder memory",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/remember",
+        arg: "<note>",
+        desc: "save a fact to folder memory",
+        needs_arg: true,
+    },
+    SlashCmd {
+        name: "/forget",
+        arg: "<item>",
+        desc: "remove a folder memory item",
+        needs_arg: true,
+    },
+    SlashCmd {
+        name: "/clear",
+        arg: "",
+        desc: "start a fresh chat (keeps saved notes)",
+        needs_arg: false,
+    },
+];
+
+pub const CONTEXT_CMDS: &[SlashCmd] = &[
+    SlashCmd {
+        name: "/context 32k",
+        arg: "",
+        desc: "small local models",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 64k",
+        arg: "",
+        desc: "mid-size local models",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 128k",
+        arg: "",
+        desc: "128k-window models",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 200k",
+        arg: "",
+        desc: "200k-window models (default)",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 400k",
+        arg: "",
+        desc: "400k-window models",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/context 1m",
+        arg: "",
+        desc: "1M-window models",
+        needs_arg: false,
+    },
+];
+
+pub const EFFORT_CMDS: &[SlashCmd] = &[
+    SlashCmd {
+        name: "/effort off",
+        arg: "",
+        desc: "omit reasoning_effort (server default)",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort low",
+        arg: "",
+        desc: "fast tool rounds, medium answer (default)",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort medium",
+        arg: "",
+        desc: "balanced reasoning on every round",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort high",
+        arg: "",
+        desc: "deep reasoning on every round",
+        needs_arg: false,
+    },
+    SlashCmd {
+        name: "/effort xhigh",
+        arg: "",
+        desc: "maximum reasoning (falls back to high)",
+        needs_arg: false,
+    },
+];
+
+/// Tokens the conversation fills, for the AI panel's context gauge: the newest request as
+/// the server counted it, or else an estimate from the history (about 4 bytes a token).
+/// The flag is true for an estimate.
+pub fn context_use(chat: &Chat) -> (u64, bool) {
+    match chat.context_used {
+        Some(tokens) => (tokens, false),
+        None => {
+            let bytes: usize = chat.msgs.iter().map(|m| m.to_string().len()).sum();
+            (bytes as u64 / 4, true)
+        }
+    }
+}
+
+/// Display label and 0..=4 notch count for the AI header effort lever.
+pub fn effort_meter(effort: Option<&str>) -> (&'static str, usize) {
+    match effort.map(|e| e.to_ascii_lowercase()).as_deref() {
+        None => ("off", 0),
+        Some("minimal") => ("minimal", 1),
+        Some("low") => ("low", 1),
+        Some("medium") => ("medium", 2),
+        Some("high") => ("high", 3),
+        Some("xhigh") => ("xhigh", 4),
+        Some(_) => ("medium", 2),
+    }
+}
+
+/// Matching `/` commands while typing a command token, `/effort <level>` or
+/// `/context <size>`.
+pub fn slash_matches(input: &str) -> Vec<&'static SlashCmd> {
+    if !input.starts_with('/') {
+        return Vec::new();
+    }
+    let q = input.to_ascii_lowercase();
+    for (cmd, choices) in [("/effort", EFFORT_CMDS), ("/context", CONTEXT_CMDS)] {
+        if let Some(rest) = q.strip_prefix(cmd)
+            && rest.starts_with(char::is_whitespace)
+        {
+            let arg = rest.trim();
+            return choices
+                .iter()
+                .filter(|c| c.name[cmd.len()..].trim_start().starts_with(arg))
+                .collect();
+        }
+    }
+    if input.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    SLASH_CMDS
+        .iter()
+        .filter(|c| c.name.starts_with(&q))
+        .collect()
+}
+
 /// Transcript item and source line of a collapsible code block.
 pub type BlockId = (usize, usize);
 
@@ -60,6 +256,7 @@ impl CodeFolds {
 }
 
 pub struct Chat {
+    pub saved_revision: Option<u64>,
     pub folds: CodeFolds,
     pub open: bool,
     pub typing: bool,
@@ -74,13 +271,15 @@ pub struct Chat {
     pub cancel: Arc<AtomicBool>,
     /// set by the user to make the AI answer now with what it has
     pub wrap: Arc<AtomicBool>,
-    /// containers the AI started this session (by name): the only ones it may stop or change
+    /// containers the AI started this session (by engine and full ID): the only ones it may stop or change
     pub owned: Arc<Mutex<HashSet<String>>>,
+    pub active_commands: Arc<crate::run::ActiveCommands>,
     /// lines scrolled up from the bottom
     pub scroll: usize,
     /// `path:line` references from the latest answer, jumpable with 1-9
     pub refs: Vec<(String, u32)>,
     pub cfg: Option<AiConfig>,
+    pub provider_options: crate::llm::ProviderOptions,
     pub started: Instant,
     /// when the current run last showed any sign of life (text, a tool, an answer)
     pub last_ev: Instant,
@@ -88,11 +287,19 @@ pub struct Chat {
     /// screen row of the input line, and of each visible `[n] path:line` ref (for clicks)
     pub input_row: u16,
     pub ref_rows: Vec<(u16, usize)>,
+    /// highlighted index and visible `(row, match_idx)` rows of the `/` command menu
+    pub slash_sel: usize,
+    pub slash_rows: Vec<(u16, usize)>,
+    /// clickable `[x0, x1)` column span of the effort lever on the AI panel's top border
+    pub effort_cols: Option<(u16, u16)>,
+    /// prompt tokens of the newest request, as the server counted them
+    pub context_used: Option<u64>,
 }
 
 impl Chat {
     pub fn new(cfg: Option<AiConfig>) -> Self {
         Chat {
+            saved_revision: None,
             folds: Default::default(),
             open: false,
             typing: false,
@@ -105,27 +312,28 @@ impl Chat {
             cancel: Arc::new(AtomicBool::new(false)),
             wrap: Arc::new(AtomicBool::new(false)),
             owned: Default::default(),
+            active_commands: Default::default(),
             scroll: 0,
             refs: vec![],
             cfg,
+            provider_options: Default::default(),
             started: Instant::now(),
             last_ev: Instant::now(),
             rect: Default::default(),
             input_row: 0,
             ref_rows: vec![],
+            slash_sel: 0,
+            slash_rows: vec![],
+            effort_cols: None,
+            context_used: None,
         }
     }
 
-    /// Restore saved chat history from `.git/ezcode-chat.json`, if present.
-    pub fn load(root: &std::path::Path, cfg: Option<AiConfig>) -> Self {
+    pub fn from_saved(cfg: Option<AiConfig>, raw: Option<&str>) -> Self {
         let mut c = Self::new(cfg);
-        let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") else {
-            return c;
-        };
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return c;
-        };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        let Some(raw) = raw else { return c };
+        c.saved_revision = Some(crate::memory::chat_revision(raw));
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
             return c;
         };
         if let Some(arr) = v.get("items").and_then(Value::as_array) {
@@ -160,11 +368,8 @@ impl Chat {
     }
 }
 
-/// Persist the chat transcript and compacted message context inside `.git/ezcode-chat.json`.
-pub fn save(root: &std::path::Path, chat: &Chat) {
-    let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") else {
-        return;
-    };
+/// Build the chat document for the same checkpoint that saves folder memory.
+pub fn snapshot(chat: &Chat, msgs: &[Value], preserve_turns: bool) -> String {
     let saved_items: Vec<Value> = chat
         .items
         .iter()
@@ -178,8 +383,21 @@ pub fn save(root: &std::path::Path, chat: &Chat) {
     // keep the latest 80 visible items so the file stays bounded
     let start = saved_items.len().saturating_sub(80);
     let items: Vec<Value> = saved_items[start..].to_vec();
-    let mut msgs = chat.msgs.clone();
-    crate::llm::compact(&mut msgs);
+    // Prompts are rebuilt from current settings and memory for each request.
+    let mut msgs: Vec<_> = msgs
+        .iter()
+        .filter(|m| m["role"] != "system")
+        .cloned()
+        .collect();
+    if preserve_turns {
+        crate::llm::trim_prior_turns(&mut msgs);
+    } else {
+        let context = chat
+            .cfg
+            .as_ref()
+            .map_or(crate::llm::DEFAULT_CONTEXT, |c| c.context);
+        crate::llm::compact_for_save(&mut msgs, crate::llm::Limits::for_context(context));
+    }
     let refs: Vec<Value> = chat
         .refs
         .iter()
@@ -190,16 +408,31 @@ pub fn save(root: &std::path::Path, chat: &Chat) {
         "msgs": msgs,
         "refs": refs,
     });
-    if let Ok(text) = serde_json::to_string(&doc) {
-        let _ = std::fs::write(path, text);
-    }
+    doc.to_string()
 }
 
-/// Remove `.git/ezcode-chat.json` (used by `/clear`).
-pub fn clear_saved(root: &std::path::Path) {
-    if let Some(path) = crate::git::git_dir_file(root, "ezcode-chat.json") {
-        let _ = std::fs::remove_file(path);
+/// Restore the whole turns a worker dropped when its proposed summary can't be saved.
+pub fn restore_turns(previous: &[Value], completed: &[Value], compacted: usize) -> Vec<Value> {
+    if compacted == 0 {
+        return completed.to_vec();
     }
+    let mut users = previous
+        .iter()
+        .enumerate()
+        .filter(|(_, msg)| msg["role"] == "user");
+    let Some((start, _)) = users.next() else {
+        return completed.to_vec();
+    };
+    let end = users
+        .nth(compacted - 1)
+        .map_or(previous.len(), |(index, _)| index);
+    let system = usize::from(completed.first().is_some_and(|m| m["role"] == "system"));
+    completed[..system]
+        .iter()
+        .chain(previous[start..end].iter())
+        .chain(completed[system..].iter())
+        .cloned()
+        .collect()
 }
 
 /// Find `path:line` / `path:line-line` tokens that name real repo files.

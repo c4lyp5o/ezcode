@@ -314,14 +314,11 @@ fn run_stdin_stdout_for(
     name: &str,
     timeout: Duration,
 ) -> Result<(String, String), String> {
-    crate::run::tree::prepare(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let (mut child, tree) = crate::run::tree::spawn(&mut cmd)
         .map_err(|e| format!("{name} not found or failed to start: {e}"))?;
-    let tree = crate::run::tree::Tree::new(&child);
 
     let stdin = child.stdin.take();
     let mut stdout = child.stdout.take();

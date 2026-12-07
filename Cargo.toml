@@ -1,6 +1,6 @@
 [package]
 name = "ezcode"
-version = "0.5.0-dev"
+version = "0.5.0"
 edition = "2024"
 description = "Diff-first terminal IDE in Rust for reviewing agent changes, editing code, and chatting with AI."
 license = "MIT"
@@ -20,7 +20,7 @@ ureq = { version = "3", features = ["json"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [profile.release]
 lto = "thin"
