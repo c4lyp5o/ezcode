@@ -1,9 +1,10 @@
 use crate::config::AiConfig;
 use crate::llm::Ev;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub enum Item {
@@ -14,7 +15,52 @@ pub enum Item {
     Info(String),
 }
 
+/// Transcript item and source line of a collapsible code block.
+pub type BlockId = (usize, usize);
+
+#[derive(Default)]
+pub struct CodeFolds {
+    pub expanded: HashSet<BlockId>,
+    pub selected: Option<BlockId>,
+    pub blocks: Vec<BlockId>,
+    pub rows: Vec<(u16, BlockId)>,
+    /// Bring this header into view on the next draw.
+    pub reveal: Option<BlockId>,
+}
+
+impl CodeFolds {
+    pub fn toggle(&mut self, id: BlockId) {
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
+        }
+        self.selected = Some(id);
+        self.reveal = Some(id);
+    }
+
+    pub fn select_next(&mut self, backwards: bool) {
+        let n = self.blocks.len();
+        if n == 0 {
+            return;
+        }
+        let index = self
+            .selected
+            .and_then(|id| self.blocks.iter().position(|&b| b == id));
+        let next = match index {
+            Some(i) if backwards => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None => self
+                .rows
+                .first()
+                .and_then(|(_, id)| self.blocks.iter().position(|b| b == id))
+                .unwrap_or(n - 1),
+        };
+        self.selected = Some(self.blocks[next]);
+        self.reveal = self.selected;
+    }
+}
+
 pub struct Chat {
+    pub folds: CodeFolds,
     pub open: bool,
     pub typing: bool,
     pub input: String,
@@ -28,12 +74,16 @@ pub struct Chat {
     pub cancel: Arc<AtomicBool>,
     /// set by the user to make the AI answer now with what it has
     pub wrap: Arc<AtomicBool>,
+    /// containers the AI started this session (by name): the only ones it may stop or change
+    pub owned: Arc<Mutex<HashSet<String>>>,
     /// lines scrolled up from the bottom
     pub scroll: usize,
     /// `path:line` references from the latest answer, jumpable with 1-9
     pub refs: Vec<(String, u32)>,
     pub cfg: Option<AiConfig>,
     pub started: Instant,
+    /// when the current run last showed any sign of life (text, a tool, an answer)
+    pub last_ev: Instant,
     pub rect: ratatui::layout::Rect,
     /// screen row of the input line, and of each visible `[n] path:line` ref (for clicks)
     pub input_row: u16,
@@ -43,6 +93,7 @@ pub struct Chat {
 impl Chat {
     pub fn new(cfg: Option<AiConfig>) -> Self {
         Chat {
+            folds: Default::default(),
             open: false,
             typing: false,
             input: String::new(),
@@ -53,10 +104,12 @@ impl Chat {
             rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             wrap: Arc::new(AtomicBool::new(false)),
+            owned: Default::default(),
             scroll: 0,
             refs: vec![],
             cfg,
             started: Instant::now(),
+            last_ev: Instant::now(),
             rect: Default::default(),
             input_row: 0,
             ref_rows: vec![],

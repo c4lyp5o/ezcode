@@ -428,12 +428,14 @@ dependencies = [
 
 [[package]]
 name = "ezcode"
-version = "0.4.0"
+version = "0.5.0-dev"
 dependencies = [
+ "libc",
  "ratatui",
  "serde_json",
  "syntect",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

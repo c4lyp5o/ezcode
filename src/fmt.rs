@@ -304,13 +304,24 @@ fn shell_cmd(cmd_str: &str) -> Command {
     }
 }
 
-fn run_stdin_stdout(mut cmd: Command, input: &str, name: &str) -> Result<(String, String), String> {
+fn run_stdin_stdout(cmd: Command, input: &str, name: &str) -> Result<(String, String), String> {
+    run_stdin_stdout_for(cmd, input, name, FORMAT_TIMEOUT)
+}
+
+fn run_stdin_stdout_for(
+    mut cmd: Command,
+    input: &str,
+    name: &str,
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    crate::run::tree::prepare(&mut cmd);
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("{name} not found or failed to start: {e}"))?;
+    let tree = crate::run::tree::Tree::new(&child);
 
     let stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
@@ -341,19 +352,20 @@ fn run_stdin_stdout(mut cmd: Command, input: &str, name: &str) -> Result<(String
             match child.try_wait() {
                 Ok(Some(st)) => break Ok(st),
                 Ok(None) => {
-                    if start.elapsed() >= FORMAT_TIMEOUT {
+                    if start.elapsed() >= timeout {
+                        tree.kill();
                         let _ = child.kill();
                         let _ = child.wait();
-                        break Err(format!(
-                            "{name} timed out after {}s",
-                            FORMAT_TIMEOUT.as_secs()
-                        ));
+                        break Err(format!("{name} timed out after {}s", timeout.as_secs_f64()));
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => break Err(format!("{name} failed: {e}")),
             }
         };
+        // The formatter may exit while descendants still hold its output pipes.
+        // Stop them before joining the drain threads.
+        tree.kill();
         let out_bytes = out_h.join().unwrap_or_default();
         let err_bytes = err_h.join().unwrap_or_default();
         (status, out_bytes, err_bytes)
@@ -462,5 +474,34 @@ mod tests {
         assert!(out.starts_with(&format!("# {tricky_rel}\n")));
         assert_eq!(out.len(), tricky_rel.len() + 3 + big.len());
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn formatter_timeout_stops_descendants_that_hold_output_pipes() {
+        let cmd = shell_cmd("sleep 30 & wait");
+        let start = Instant::now();
+        let err = run_stdin_stdout_for(cmd, "", "slow formatter", Duration::from_millis(200))
+            .expect_err("formatter must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "descendant held the output pipe for {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn successful_formatter_stops_descendants_that_hold_output_pipes() {
+        let cmd = shell_cmd("sleep 30 & exit 0");
+        let start = Instant::now();
+        run_stdin_stdout_for(cmd, "", "forking formatter", Duration::from_secs(2))
+            .expect("formatter should finish");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "descendant held the output pipe for {:?}",
+            start.elapsed()
+        );
     }
 }

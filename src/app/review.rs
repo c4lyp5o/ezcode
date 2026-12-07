@@ -305,9 +305,17 @@ impl App {
         }
         let root = self.root.clone();
         self.proposal_scroll = 0;
-        self.proposals = propose::parse(&text)
+        let parsed = propose::parse(&text);
+        let found = parsed.len();
+        self.proposals = parsed
             .into_iter()
-            .filter(|p| tools::safe_path(&root, &p.path).is_ok_and(|f| f.is_file()))
+            .filter(|p| {
+                if p.is_new_file() {
+                    tools::new_file_path(&root, &p.path).is_ok()
+                } else {
+                    tools::safe_path(&root, &p.path).is_ok_and(|f| f.is_file())
+                }
+            })
             .map(|p| {
                 let note = sent
                     .as_ref()
@@ -321,8 +329,17 @@ impl App {
             0
         };
         let edits = self.proposals.len();
-        if edits > 0 {
+        let dropped = found - edits;
+        if edits > 0 && dropped > 0 {
+            self.msg = format!(
+                "AI proposed {edits} edit(s) — y applies, n skips ({dropped} skipped: file missing, already exists or outside the repo)"
+            );
+        } else if edits > 0 {
             self.msg = format!("AI proposed {edits} edit(s) — y applies, n skips");
+        } else if dropped > 0 {
+            self.msg = format!(
+                "AI proposed {dropped} edit(s) ezcode can't apply: file missing, already exists or outside the repo"
+            );
         } else if added > 0 {
             self.msg = format!("AI added {added} note(s) — L to pick what it should fix");
         } else if sent.is_some() {
@@ -408,7 +425,11 @@ impl App {
                             }
                         }
                         self.reload_keep_scroll();
-                        format!("applied edit to {} — U undoes it", p.path)
+                        if p.is_new_file() {
+                            format!("created {} — U undoes it", p.path)
+                        } else {
+                            format!("applied edit to {} — U undoes it", p.path)
+                        }
                     }
                     Err(e) => e,
                 };
@@ -444,7 +465,11 @@ impl App {
             self.msg = format!("{path} changed after the AI edit — not undone, so nothing is lost");
             return;
         }
-        if let Err(e) = std::fs::write(&full, before) {
+        let done = match before {
+            Some(before) => std::fs::write(&full, before),
+            None => std::fs::remove_file(&full),
+        };
+        if let Err(e) = done {
             self.msg = format!("could not write {path}: {e}");
             return;
         }
@@ -459,8 +484,26 @@ impl App {
         self.msg = format!("undid the AI edit to {path}");
     }
 
-    /// Write one AI edit; returns the file's text before and after.
-    pub(super) fn apply_proposal(&self, p: &Proposal) -> Result<(String, String), String> {
+    /// Write one AI edit; returns the file's text before (None for a new file) and after.
+    pub(super) fn apply_proposal(&self, p: &Proposal) -> Result<(Option<String>, String), String> {
+        if p.is_new_file() {
+            let full = tools::new_file_path(&self.root, &p.path)?;
+            let mut text = p.new.clone();
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if let Some(dir) = full.parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("could not create the folder for {}: {e}", p.path))?;
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&full)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
+                .map_err(|e| format!("could not create {}: {e}", p.path))?;
+            return Ok((None, text));
+        }
         if self.is_dirty() && self.open.as_ref().is_some_and(|o| o.path == p.path) {
             return Err(format!("{} has unsaved edits — save first", p.path));
         }
@@ -469,6 +512,6 @@ impl App {
         let content = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", p.path))?;
         let updated = propose::apply_to(&content, p)?;
         std::fs::write(&full, &updated).map_err(|e| format!("could not write {}: {e}", p.path))?;
-        Ok((content, updated))
+        Ok((Some(content), updated))
     }
 }

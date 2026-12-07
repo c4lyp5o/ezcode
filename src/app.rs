@@ -181,6 +181,8 @@ pub struct App {
     run_text: String,
     /// AI edits waiting for y / n; the first one is shown
     pub proposals: Vec<(Proposal, Option<Note>)>,
+    /// a command the AI wants to run, waiting for y / n; the sender answers the AI thread
+    pub run_ask: Option<llm::RunAsk>,
     pub proposal_scroll: u16,
     pub proposal_scrollable: bool,
     pub trust: Trust,
@@ -190,7 +192,8 @@ pub struct App {
     pub searching: bool,
     pub search_input: String,
     /// applied AI edits, newest last, for `U`: (path, before, after, note it resolved)
-    ai_undo: Vec<(String, String, String, Option<Note>)>,
+    /// (path, text before — None when the AI created the file, text after, note)
+    ai_undo: Vec<(String, Option<String>, String, Option<Note>)>,
     pub line: LineMode,
     /// hide whitespace-only changes in Diff view (`git diff -w`)
     pub ignore_ws: bool,
@@ -265,6 +268,7 @@ impl App {
             fixing: None,
             run_text: String::new(),
             proposals: vec![],
+            run_ask: None,
             proposal_scroll: 0,
             proposal_scrollable: false,
             trust: Trust {
@@ -722,6 +726,11 @@ impl App {
             self.trust_key(k);
             return;
         }
+        // a command the AI asked to run waits for y / n before anything else
+        if self.run_ask.is_some() {
+            self.run_ask_key(k);
+            return;
+        }
         // the y / n edit popup sits on top, so it gets keys before the chat input
         if !self.proposals.is_empty() {
             self.proposal_key(k);
@@ -849,7 +858,7 @@ impl App {
             KeyCode::Char(c @ '1'..='9') if self.chat.open && !self.chat.refs.is_empty() => {
                 self.open_ref(c as usize - '1' as usize)
             }
-            KeyCode::Esc if self.chat.busy => self.chat.cancel.store(true, Ordering::Relaxed),
+            KeyCode::Esc if self.chat.busy => self.cancel_ai(),
             KeyCode::Char('/') => {
                 if self.view == View::Files && self.guard_dirty_switch(None) {
                     return;
@@ -1019,7 +1028,11 @@ impl App {
     }
 
     pub fn paste(&mut self, s: &str) {
-        if self.help || self.trust.ask.is_some() || !self.proposals.is_empty() {
+        if self.help
+            || self.trust.ask.is_some()
+            || self.run_ask.is_some()
+            || !self.proposals.is_empty()
+        {
             return;
         }
         let one_line = || s.trim_matches(['\r', '\n']).replace(['\r', '\n'], " ");

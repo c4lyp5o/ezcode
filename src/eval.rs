@@ -104,12 +104,18 @@ struct Outcome {
     broken: usize,
     rounds: usize,
     secs: f64,
+    usage: llm::Usage,
     error: Option<String>,
 }
 
 fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
+    // reviews stay read-only here, so scores compare across versions
+    let cfg = &crate::config::AiConfig {
+        run_commands: false,
+        ..cfg.clone()
+    };
     let root = make_repo(c);
-    let sys = llm::system_prompt(c.name, "master", cfg.max_steps);
+    let sys = llm::system_prompt(c.name, "master", cfg.max_steps, cfg.run_commands);
     let user = format!(
         "{}\n\n[IDE context]\nDiff base: all changes vs HEAD. Changed files (1): M {}\n",
         llm::REVIEW_PROMPT,
@@ -128,9 +134,9 @@ fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
         msgs,
         tx,
         Default::default(),
-        Default::default(),
     );
     let (mut text, mut rounds, mut error) = (String::new(), 0, None);
+    let mut usage = llm::Usage::default();
     for ev in rx.iter() {
         match ev {
             Ev::Text(t) => {
@@ -147,7 +153,11 @@ fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
                 break;
             }
             Ev::Done(_) => break,
-            Ev::Delta(_) | Ev::Stats(_) => {}
+            Ev::Ask(ask) => {
+                let _ = ask.reply.send(false);
+            }
+            Ev::Stats(_, _, u) => usage = u,
+            Ev::Delta(_) | Ev::Info(_) => {}
         }
     }
     let secs = started.elapsed().as_secs_f64();
@@ -176,6 +186,7 @@ fn run_case(cfg: &crate::config::AiConfig, c: &Case) -> Outcome {
         broken: raw - notes.len(),
         rounds,
         secs,
+        usage,
         error,
     }
 }
@@ -208,6 +219,15 @@ fn eval_review() {
             "{:<18} {:>6} {:>6} {:>6} {:>7.1} {:>7}  {result}",
             c.name, o.notes, o.broken, o.rounds, o.secs, o.false_alarms
         );
+        let cost = if o.usage.input + o.usage.output == 0 {
+            "usage unavailable".into()
+        } else {
+            format!(
+                "{} in, {} out, {} cached",
+                o.usage.input, o.usage.output, o.usage.cache_read
+            )
+        };
+        println!("  {cost}");
         if c.bug_line.is_none() {
             for n in &o.said {
                 println!("{:<18} note: {n}", "");
@@ -219,7 +239,7 @@ fn eval_review() {
         secs += o.secs;
         rounds += o.rounds;
         rows.push(format!(
-            "{}\t{}\t{}\t{:.1}\t{}",
+            "{}\t{}\t{}\t{:.1}\t{}\t{cost}",
             c.name, result, o.rounds, o.secs, o.broken
         ));
     }

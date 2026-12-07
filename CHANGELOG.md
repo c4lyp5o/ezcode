@@ -4,6 +4,24 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Added
+- The AI can ask to run a command, such as your tests, with the new `run_command` tool. A popup shows the whole command, and nothing runs until you press `y`; `n` or `Esc` skips it and the AI is told. Commands run in the repository's top folder without a shell (pipes, `&&`, `;`, redirects and `$VARIABLES` are refused), stop after 10 minutes, and never see your API key variables. Nor do they see other variables whose names look secret, such as `GITHUB_TOKEN` or `AWS_SECRET_ACCESS_KEY`, unless `ai_read_secrets` is on; their values are replaced with `[hidden]` if they show up in the output. When a command ends, times out or is cancelled, anything it started in the background stops too.
+- The command popup warns in red when a command runs inline code (`sh -c`, `bun -e`, `python -c`, also behind `env` or `timeout`) or contains encoded or generated code (long hex or base64, `eval`, `fromCodePoint`), since you cannot check those by reading them. The AI is told never to encode its commands, to stay within the repository and the task, and to stop anything it started.
+- Some commands are refused before you are asked, whatever `ai_commands` says: paths outside the repository or in `.git`, secret-looking files such as `.env` (unless `ai_read_secrets` is on), deleting files, git commands that change the repository or reach a remote, admin rights, remote shells, killing processes, system services, system and global installs, database clients outside the AI's own containers, network requests beyond `localhost` (also through a proxy or `--resolve`), shells with inline commands (also `bash -lc` or `pwsh -enc`), options, variables and wrappers that make a program run another one (`rg --pre`, `env GIT_PAGER=…`, `xargs`), and docker commands on containers the AI did not start in this session. The chat shows each refusal and its reason.
+- `ai_commands` in your global config lists commands that run without asking, such as `bun test, cargo test`. An entry must name the program, so `npx` on its own allows nothing. `ai_run_commands = false` turns the feature off. A repository's `.ezcode` can set neither.
+- The AI can propose a new file: an edit block with no lines to replace. It opens as `AI new file`, is created only when you press `y`, never replaces an existing file, and `U` deletes it again. Edits ezcode cannot apply are now reported instead of dropped without a word.
+- `/new` starts a fresh chat (same as `/clear`).
+- `ai_timeout` sets how many seconds the model may stay silent (default 600).
+
+### Changed
+- A chat question may use up to 30 rounds of tool calls (was 16), so the AI has room to run tests, read the failure and run them again. `ai_max_steps` (default 40) is still the ceiling.
+- The line after each AI answer also shows cached input tokens, cache writes and reasoning tokens when the server reports them, such as `85k tokens in (60k cached), 592 out`.
+
+### Fixed
+- A model that thinks for minutes before it writes no longer fails after 3 minutes: ezcode now waits up to 10 minutes of silence (`ai_timeout`), and the chat shows how long it has waited, such as `thinking… 2m 14s`. A request that times out is no longer retried, since the same request would wait just as long again.
+- `Esc` and `Ctrl-C` stop the AI at once, even while the model has not answered yet.
+- Switching views (`b`, `c`) no longer freezes on a diff that holds minified files. Lines longer than 2,000 characters are shown without syntax colours; highlighting one could take minutes.
+
 ## [0.4.0] - 2026-12-01
 
 ### Security

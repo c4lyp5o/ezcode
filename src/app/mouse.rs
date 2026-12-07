@@ -188,8 +188,8 @@ impl App {
             }
             return;
         }
-        // a stray click must never commit or run a formatter
-        if self.commit_box.open || self.trust.ask.is_some() {
+        // a stray click must never commit, run a formatter or answer a command request
+        if self.commit_box.open || self.trust.ask.is_some() || self.run_ask.is_some() {
             return;
         }
         let pr = self.popup_rect;
@@ -300,6 +300,10 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) if in_chat => {
                 if m.row == self.chat.input_row {
                     self.chat.typing = true;
+                } else if let Some(&(_, id)) =
+                    self.chat.folds.rows.iter().find(|(row, _)| *row == m.row)
+                {
+                    self.chat.folds.toggle(id);
                 } else if let Some(&(_, i)) =
                     self.chat.ref_rows.iter().find(|(row, _)| *row == m.row)
                 {

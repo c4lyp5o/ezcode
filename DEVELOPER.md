@@ -48,7 +48,7 @@ cargo test --release -- --ignored eval --nocapture
 ```
 
 You should see a table of cases, then a line such as `found 5/5 planted bugs, 0 false
-alarm(s)`. Each run is added to `target/eval-history.tsv`. Run it before and after you
+alarm(s)`. Each case also shows input, output and cached tokens when the provider reports them. Each run is added to `target/eval-history.tsv`. Run it before and after you
 change a prompt or a tool, and compare.
 
 ## Code layout
@@ -78,6 +78,8 @@ change a prompt or a tool, and compare.
 | `src/chat.rs` | Chat state, `.git/ezcode-chat.json` persistence, `path:line` links, word wrap |
 | `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |
 | `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` parser, apply-once that keeps CRLF |
+| `src/run.rs` | Commands the AI asks to run: shell-free parsing, the `ai_commands` allowlist, running with a time limit |
+| `src/run/policy.rs` | Commands refused before the user is asked: paths outside the repo, secret files, destructive commands, options and variables that run other programs, containers the AI did not start |
 | `src/eval.rs` | Live eval of the AI review (ignored by default) |
 | `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (40) tool rounds, then an answer round |
 | `src/tools.rs` | The AI's read-only tools, kept inside the repository |

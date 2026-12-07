@@ -94,6 +94,53 @@ fn renders_diff_split_and_files() {
 }
 
 #[test]
+fn long_chat_blocks_expand_independently_by_keyboard_and_mouse() {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let d = TempDir::new("fold-chat");
+    sh(&d, &["init", "-q"]);
+    let mut app = App::new(d.path());
+    app.chat.open = true;
+    app.chat.typing = true;
+    app.chat.input = "draft".into();
+    let reply = format!(
+        "Before\n```rust\n{}```\nMiddle\n~~~js\n{}~~~\nAfter",
+        "    fn first() {}\n".repeat(18),
+        "second();\n".repeat(20)
+    );
+    app.chat.items.push(Item::Assistant(reply.clone()));
+    let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&terminal);
+    assert!(
+        s.contains("Show rust · 18 lines")
+            && s.contains("Show js · 20 lines")
+            && s.contains("After"),
+        "{s}"
+    );
+    app.key(KeyCode::Tab.into());
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&terminal).contains("fn first()"));
+    let (row, _) = app.chat.folds.rows[0];
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: app.chat.rect.x + 3,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&terminal).contains("Show rust"));
+    app.key(KeyCode::Tab.into());
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    terminal.draw(|f| draw(f, &mut app)).unwrap();
+    assert!(screen(&terminal).contains("second();"));
+    assert_eq!(app.chat.input, "draft");
+    assert!(matches!(&app.chat.items[0], Item::Assistant(t) if t == &reply));
+}
+
+#[test]
 fn renders_chat_panel_and_jumps_to_ref() {
     let d = std::env::temp_dir().join(format!("ezcode-c-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
@@ -660,6 +707,9 @@ fn streamed_text_grows_live_and_tool_calls_run() {
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
         model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
     });
     app.key(ratatui::crossterm::event::KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -709,6 +759,9 @@ fn ai_proposes_edits_for_picked_notes_and_user_applies() {
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
         model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
     });
     let note = |line, text: &str| crate::notes::Note {
         path: "a.txt".into(),
@@ -777,6 +830,9 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
         model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
     });
     app.key(KeyCode::Char('R').into());
     let start = std::time::Instant::now();
@@ -810,6 +866,63 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
     let s = screen(&t);
     assert!(s.contains("AI a.txt:2") && s.contains("shouting"), "{s}");
     assert_eq!(crate::notes::load(&d).len(), 1, "AI notes are saved");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn ai_can_propose_a_new_file_and_u_removes_it() {
+    use ratatui::crossterm::event::KeyCode;
+    let d = std::env::temp_dir().join(format!("ezcode-nf-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "one\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), "ONE\n").unwrap();
+
+    let reply = "Please apply this new file:\n\n@@@ EDIT scripts/e2e.sh\n@@@ WITH\n#!/usr/bin/env bash\necho hi\n@@@ END\n\
+@@@ EDIT a.txt\n@@@ WITH\nclobber\n@@@ END\n@@@ EDIT ../outside.sh\n@@@ WITH\nx\n@@@ END\n\
+@@@ EDIT .git/hooks/pre-commit\n@@@ WITH\nx\n@@@ END\n";
+    let mut app = App::new(d.clone());
+    app.chat.cfg = Some(crate::config::AiConfig {
+        base_url: fake_llm(reply),
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+    });
+    app.key(KeyCode::Char('R').into());
+    let start = std::time::Instant::now();
+    while app.chat.busy && start.elapsed().as_secs() < 10 {
+        app.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    assert_eq!(app.proposals.len(), 1, "{:?}", app.proposals);
+    assert!(app.msg.contains("3 skipped"), "{}", app.msg);
+    let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert!(
+        s.contains("AI new file 1 of 1") && s.contains("+ echo hi"),
+        "{s}"
+    );
+
+    app.key(KeyCode::Char('y').into());
+    assert!(app.msg.starts_with("created scripts/e2e.sh"), "{}", app.msg);
+    assert_eq!(
+        std::fs::read_to_string(d.join("scripts/e2e.sh")).unwrap(),
+        "#!/usr/bin/env bash\necho hi\n"
+    );
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "ONE\n");
+    assert!(!d.join(".git/hooks/pre-commit").exists());
+
+    app.key(KeyCode::Char('U').into());
+    assert!(!d.join("scripts/e2e.sh").exists(), "{}", app.msg);
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -907,6 +1020,9 @@ fn commits_staged_changes_with_typed_or_ai_message() {
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
         model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
     });
     app.key(KeyCode::Char('C').into());
     app.key(KeyCode::Tab.into());
@@ -1314,6 +1430,9 @@ fn ai_answers_when_its_tool_rounds_run_out() {
             read_secrets: false,
             max_steps: 2,
             model_fast: None,
+            run_commands: false,
+            commands: vec![],
+            timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         });
         app.chat_send("review the repo".into());
         let start = std::time::Instant::now();
@@ -1398,6 +1517,9 @@ fn enter_makes_the_ai_answer_now() {
         read_secrets: false,
         max_steps: crate::llm::DEFAULT_MAX_STEPS,
         model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let wrap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -1408,8 +1530,10 @@ fn enter_makes_the_ai_answer_now() {
         crate::git::Base::Worktree,
         msgs,
         tx,
-        Default::default(),
-        wrap,
+        crate::llm::Controls {
+            wrap,
+            ..Default::default()
+        },
     );
     let mut texts = vec![];
     for ev in rx.iter() {
@@ -1447,6 +1571,9 @@ fn ai_is_reminded_to_wrap_up_midway() {
         read_secrets: false,
         max_steps: 6,
         model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let msgs = vec![json!({"role": "user", "content": "review"})];
@@ -1456,7 +1583,6 @@ fn ai_is_reminded_to_wrap_up_midway() {
         crate::git::Base::Worktree,
         msgs,
         tx,
-        Default::default(),
         Default::default(),
     );
     for ev in rx.iter() {
@@ -1496,6 +1622,9 @@ fn busy_server_is_retried_and_other_errors_are_not() {
             read_secrets: false,
             max_steps: crate::llm::DEFAULT_MAX_STEPS,
             model_fast: None,
+            run_commands: false,
+            commands: vec![],
+            timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let msgs = vec![json!({"role": "user", "content": "hi"})];
@@ -1505,7 +1634,6 @@ fn busy_server_is_retried_and_other_errors_are_not() {
             crate::git::Base::Worktree,
             msgs,
             tx,
-            Default::default(),
             Default::default(),
         );
         let mut evs = vec![];
@@ -1547,7 +1675,7 @@ fn light_tasks_use_the_fast_model() {
     let d = std::env::temp_dir().join(format!("ezcode-fm-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     sh(&d, &["init", "-q"]);
-    let model_for = |ask: &str| {
+    let request_for = |ask: &str| {
         let (url, seen) = fake_llm_rec(vec![sse(&[json!({"content": "ok"})])]);
         let mut app = App::new(d.clone());
         app.chat.cfg = Some(crate::config::AiConfig {
@@ -1557,6 +1685,9 @@ fn light_tasks_use_the_fast_model() {
             read_secrets: false,
             max_steps: crate::llm::DEFAULT_MAX_STEPS,
             model_fast: Some("quick".into()),
+            run_commands: false,
+            commands: vec![],
+            timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         });
         app.chat_send(ask.into());
         let start = std::time::Instant::now();
@@ -1565,11 +1696,18 @@ fn light_tasks_use_the_fast_model() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
-        body["model"].as_str().unwrap().to_string()
+        body
     };
-    assert_eq!(model_for("/summary"), "quick");
-    assert_eq!(model_for("/review"), "strong");
-    assert_eq!(model_for("why is this slow?"), "strong");
+    let summary = request_for("/summary");
+    assert_eq!(summary["model"], "quick");
+    assert!(
+        summary["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("at most 12 rounds")
+    );
+    assert_eq!(request_for("/review")["model"], "strong");
+    assert_eq!(request_for("why is this slow?")["model"], "strong");
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -1826,6 +1964,9 @@ fn notes_deletion_keeps_picked_indices_and_renamed_secrets_hide_in_context() {
         read_secrets: false,
         max_steps: 4,
         model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
     });
     app.chat_send("what changed?".into());
     let start = std::time::Instant::now();
@@ -2138,6 +2279,9 @@ fn qol_commit_picker_and_chat_persistence() {
         read_secrets: false,
         max_steps: 4,
         model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
     });
     app.chat_send("where does it start?".into());
     let start = std::time::Instant::now();
@@ -2340,4 +2484,280 @@ fn jump_unreviewed_code_block_spacing_and_idle_drag_buffer() {
         app.screen.is_none(),
         "idle redraw does not clone screen buffer"
     );
+}
+
+#[test]
+fn ai_runs_a_command_only_after_y_or_an_allowlist_match() {
+    use ratatui::crossterm::event::KeyCode;
+    use serde_json::json;
+    let d = TempDir(std::env::temp_dir().join(format!("ezcode-run-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*d);
+    std::fs::create_dir_all(&*d).unwrap();
+    sh(&d, &["init", "-q"]);
+
+    // One AI run: the model asks to run `command`, then answers. Returns the app (after
+    // `answer` handled any y / n popup) and the request bodies the model received.
+    let scenario = |command: &str, allow: &[&str], answer: Option<KeyCode>| {
+        let call = json!({"tool_calls": [{"index": 0, "id": "r1", "type": "function",
+            "function": {"name": "run_command", "arguments": json!({"command": command}).to_string()}}]});
+        let mut replies = vec![sse(&[json!({"role": "assistant", "content": ""}), call])];
+        if command == "git ls-files" {
+            replies.push(sse(&[
+                json!({"tool_calls":[{"index":0,"id":"r2","type":"function",
+                "function":{"name":"read_command_output","arguments":"{\"id\":1}"}}]}),
+            ]));
+        }
+        replies.push(sse(&[json!({"content":"Done."})]));
+        let (url, seen) = fake_llm_rec(replies);
+        let mut app = App::new(d.to_path_buf());
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: url,
+            api_key: String::new(),
+            model: "test".into(),
+            read_secrets: false,
+            max_steps: crate::llm::DEFAULT_MAX_STEPS,
+            model_fast: None,
+            run_commands: true,
+            commands: allow.iter().map(|s| s.to_string()).collect(),
+            timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        });
+        // the last scenario's chat is restored from disk; /new starts clean
+        app.chat_send("/new".into());
+        assert!(app.chat.msgs.is_empty() && app.chat.items.is_empty());
+        app.chat_send("are the tests green?".into());
+        let start = std::time::Instant::now();
+        let mut asked = None;
+        let mut popup = String::new();
+        while app.chat.busy && start.elapsed().as_secs() < 15 {
+            app.chat_poll();
+            if let Some(cmd) = app.run_ask.as_ref().map(|a| a.cmd.clone()) {
+                asked = Some(cmd.clone());
+                let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+                t.draw(|f| draw(f, &mut app)).unwrap();
+                let s = screen(&t);
+                assert!(s.contains("Run this command?"), "{s}");
+                popup = s;
+                // nothing else reacts while the popup is open
+                app.key(KeyCode::Char('j').into());
+                assert!(app.run_ask.is_some());
+                app.key(answer.expect("did not expect to be asked").into());
+                assert!(app.run_ask.is_none());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!app.chat.busy, "AI run did not finish");
+        let bodies = seen.lock().unwrap().clone();
+        (app, asked, bodies, popup)
+    };
+    let info = |app: &App| -> Vec<String> {
+        app.chat
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Info(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // y runs it, and the model gets the exit code and output
+    let (app, asked, bodies, popup) = scenario("git --version", &[], Some(KeyCode::Char('y')));
+    assert_eq!(asked.as_deref(), Some("git --version"));
+    assert!(
+        popup.contains("git --version") && !popup.contains("! It"),
+        "{popup}"
+    );
+    assert!(bodies[0].contains("\"run_command\""), "tool is offered");
+    assert!(bodies[1].contains("exit code 0") && bodies[1].contains("git version"));
+    assert!(
+        info(&app)
+            .iter()
+            .any(|t| t.starts_with("git --version → exit code 0")),
+        "{:?}",
+        info(&app)
+    );
+
+    // The next model request gets a tail. Reading the retained preview brings
+    // back its first line and produces no second execution event.
+    for i in 0..128 {
+        std::fs::write(d.join(format!("source-file-{i:03}.txt")), "").unwrap();
+    }
+    sh(&d, &["add", "."]);
+    let (app, _, bodies, _) = scenario("git ls-files", &[], Some(KeyCode::Char('y')));
+    let tool_result = |body: &str| {
+        let req: serde_json::Value = serde_json::from_str(body).unwrap();
+        req["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(bodies.len(), 3);
+    let summary = tool_result(&bodies[1]);
+    let preview = tool_result(&bodies[2]);
+    assert!(
+        summary.contains("exit code 0")
+            && summary.contains("id=1")
+            && summary.contains("source-file-127.txt"),
+        "{summary}"
+    );
+    assert!(!summary.contains("source-file-000.txt"));
+    assert!(preview.contains("source-file-000.txt") && preview.contains("source-file-127.txt"));
+    assert!(summary.len() < preview.len() / 4);
+    assert_eq!(
+        info(&app)
+            .iter()
+            .filter(|s| s.starts_with("git ls-files →"))
+            .count(),
+        1
+    );
+    // n declines: nothing runs and the model is told
+    let (app, asked, bodies, _) = scenario("git --version", &[], Some(KeyCode::Char('n')));
+    assert!(asked.is_some());
+    assert!(bodies[1].contains("the user declined") && !bodies[1].contains("git version"));
+    assert!(info(&app).contains(&"declined: git --version".to_string()));
+
+    // the user's allowlist runs it without asking
+    let (_, asked, bodies, _) = scenario("git --version", &["git --version"], None);
+    assert!(asked.is_none());
+    assert!(bodies[1].contains("git version"));
+
+    // inline, encoded code is flagged in red in the popup; n keeps it from running
+    let hidden = format!(
+        "bun -e 'eval(Buffer.from(\"{}\",\"hex\").toString())'",
+        "6c6f67".repeat(30)
+    );
+    let (_, asked, bodies, popup) = scenario(&hidden, &[], Some(KeyCode::Char('n')));
+    assert!(asked.is_some());
+    assert!(popup.contains("! It runs inline code"), "{popup}");
+    assert!(
+        popup.contains("! It contains encoded or generated code"),
+        "{popup}"
+    );
+    assert!(
+        popup.contains("6c6f676c6f67"),
+        "the whole command is still shown: {popup}"
+    );
+    assert!(bodies[1].contains("the user declined"));
+
+    // a destructive command is refused outright: never asked, even when allowlisted
+    let (app, asked, bodies, _) = scenario("rm -rf src", &["rm"], None);
+    assert!(asked.is_none());
+    assert!(
+        bodies[1].contains("not run: rm: deleting files is not allowed"),
+        "{}",
+        bodies[1]
+    );
+    assert!(
+        info(&app)
+            .iter()
+            .any(|t| t.starts_with("refused: rm -rf src")),
+        "{:?}",
+        info(&app)
+    );
+    let (_, asked, bodies, _) = scenario("cat /etc/passwd", &["cat"], None);
+    assert!(asked.is_none());
+    assert!(
+        bodies[1].contains("outside the repository"),
+        "{}",
+        bodies[1]
+    );
+
+    // shell syntax is refused before anyone is asked
+    let (_, asked, bodies, _) = scenario("git --version && git status", &[], None);
+    assert!(asked.is_none());
+    assert!(bodies[1].contains("shell syntax"), "{}", bodies[1]);
+}
+
+/// A server that reads each request and never answers; returns its URL and how many
+/// requests it received.
+fn silent_llm() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = seen.clone();
+    std::thread::spawn(move || {
+        let mut held = vec![];
+        for c in listener.incoming().flatten() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut c = c;
+            let mut buf = [0u8; 4096];
+            let _ = c.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let _ = c.read(&mut buf);
+            held.push(c);
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn a_silent_model_times_out_once_and_cancel_stops_at_once() {
+    use ratatui::crossterm::event::KeyCode;
+    use std::sync::atomic::Ordering;
+    let d = TempDir(std::env::temp_dir().join(format!("ezcode-silent-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*d);
+    std::fs::create_dir_all(&*d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let cfg = |url: String, timeout_secs: u64| crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        model_fast: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs,
+    };
+
+    // silent for the whole timeout: one clear error, no retry
+    let (url, seen) = silent_llm();
+    let mut app = App::new(d.to_path_buf());
+    app.chat.cfg = Some(cfg(url, 1));
+    app.chat_send("/new".into());
+    app.chat_send("hello?".into());
+    let start = std::time::Instant::now();
+    while app.chat.busy && start.elapsed().as_secs() < 20 {
+        app.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!app.chat.busy);
+    let err = app.chat.items.iter().rev().find_map(|i| match i {
+        Item::Error(e) => Some(e.clone()),
+        _ => None,
+    });
+    assert!(
+        err.as_deref()
+            .is_some_and(|e| e.contains("sent nothing for 1s") && e.contains("ai_timeout")),
+        "{err:?}"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 1, "a timeout is not retried");
+    assert!(
+        !app.chat
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Tool(t) if t.starts_with("retrying"))),
+        "no retry line"
+    );
+
+    // the spinner shows how long the current wait has lasted
+    let (url, _) = silent_llm();
+    app.chat.cfg = Some(cfg(url, 60));
+    app.chat.open = true;
+    app.chat_send("are you there?".into());
+    assert!(app.chat.busy);
+    app.chat.last_ev = std::time::Instant::now() - std::time::Duration::from_secs(75);
+    let mut t = Terminal::new(TestBackend::new(160, 30)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let s = screen(&t);
+    assert!(s.contains("thinking… 1m 15s"), "{s}");
+
+    // Esc ends the run at once, though the model is still silent
+    let cancel = app.chat.cancel.clone();
+    let t0 = std::time::Instant::now();
+    app.key(KeyCode::Esc.into());
+    assert!(!app.chat.busy && app.chat.rx.is_none());
+    assert!(t0.elapsed().as_millis() < 500);
+    assert!(cancel.load(Ordering::Relaxed), "the worker is told to stop");
+    assert!(matches!(app.chat.items.last(), Some(Item::Error(e)) if e == "cancelled"));
 }
