@@ -9,7 +9,8 @@
 //! A case passes when the whole `cargo test` suite passes and every test line the fix
 //! added is still there. Builds share `target/eval-replay`, so dependencies compile once.
 //! `EZCODE_EVAL_PREFLIGHT=1` only checks the cases: that each fails as set up and
-//! passes with the real fix, without calling a model. Results are appended to
+//! passes with the real fix, without calling a model. `EZCODE_EVAL_CASE=943f994,a7dc0bb`
+//! runs only the cases whose fix starts with one of those. Results are appended to
 //! `target/eval-replay-history.tsv`.
 
 use crate::config::AppConfig;
@@ -288,6 +289,20 @@ fn tests_kept(root: &Path, kept: &[(String, Vec<String>)]) -> Vec<String> {
     missing
 }
 
+/// The cases to run: all, or those `EZCODE_EVAL_CASE` names by the start of their fix.
+fn cases() -> Vec<&'static Case> {
+    let only = std::env::var("EZCODE_EVAL_CASE").unwrap_or_default();
+    let want: Vec<&str> = only
+        .split(',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .collect();
+    CASES
+        .iter()
+        .filter(|c| want.is_empty() || want.iter().any(|w| c.fix.starts_with(w)))
+        .collect()
+}
+
 #[test]
 #[ignore = "builds old commits; run with: cargo test --release -- --ignored eval_replay --nocapture"]
 fn eval_replay() {
@@ -303,7 +318,7 @@ fn eval_replay() {
     };
     if preflight {
         println!("\npreflight: each case must fail as set up and pass with its real fix\n");
-        for c in CASES {
+        for c in cases() {
             let (d, kept) = set_up(c);
             let (pass, failed) = cargo_test(&d);
             // the real fix: every Rust file as the fix commit left it
@@ -371,7 +386,7 @@ fn eval_replay() {
     );
     let (mut wins, mut rounds, mut secs) = (0, 0, 0.0);
     let mut rows = vec![];
-    for c in CASES {
+    for c in cases() {
         let (d, kept) = set_up(c);
         let (pass, failing) = cargo_test(&d);
         if pass {
@@ -443,7 +458,7 @@ fn eval_replay() {
     }
     println!(
         "\nsolved {wins}/{} past fixes, {rounds} rounds, {secs:.0}s in all",
-        CASES.len()
+        cases().len()
     );
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -452,7 +467,7 @@ fn eval_replay() {
         "{stamp}\t{}{}\t{wins}/{}\t{rounds}\t{secs:.0}\t{}\n",
         ai.model,
         if no_check { " no-check" } else { "" },
-        CASES.len(),
+        cases().len(),
         rows.join(" | ")
     );
     let path = repo().join("target").join("eval-replay-history.tsv");
