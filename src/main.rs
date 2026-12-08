@@ -1,5 +1,6 @@
 mod app;
 mod chat;
+mod check;
 mod config;
 mod editor;
 #[cfg(test)]

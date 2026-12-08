@@ -371,7 +371,13 @@ pub fn system_prompt(
 (for example \"are the tests green?\"). The user approves every run and may decline; if they do, carry on without it \
 and do not ask again. Run one program with plain arguments (no shell syntax). Never use it to change files, install \
 packages, push, or reach the network unless the user asks: propose edits with @@@ EDIT instead. Prefer the narrowest \
-command (one test file before the whole suite). The user must be able to read exactly what runs: never \
+command (one test file before the whole suite). \
+To see whether edits work before you propose them, call check_edits with the exact @@@ EDIT blocks and one check \
+command (tests, build, linter): ezcode applies them in a temporary copy of the repository and runs the command \
+there, so the user's files stay unchanged. When a task has a check, run it on your edits before you answer; if it \
+fails, fix the edits and check again. Then propose the same blocks in your answer, and say the check passed only if \
+it did, naming the command. Checks run the edits as written, without the formatter. \
+The user must be able to read exactly what runs: never \
 encode, escape into hex or numbers, or eval generated code. For anything longer than a one-line command, propose a \
 script file with @@@ EDIT, and run it once the user has applied it. Stay within this repository and the task: \
 do not inspect the user's machine beyond it (environment variables, other containers or services, global packages, \
@@ -1597,8 +1603,11 @@ fn execute_calls(
     reads: &tools::ReadCache,
     msgs: &mut Vec<Value>,
 ) -> bool {
-    let is_cmd =
-        |name: &str| name == "run_command" || (name == "read_command_output" && cfg.run_commands);
+    let is_cmd = |name: &str| {
+        name == "run_command"
+            || name == "check_edits"
+            || (name == "read_command_output" && cfg.run_commands)
+    };
     let mut idx = 0;
     while idx < calls.len() {
         if cancel.load(Ordering::Relaxed) {
@@ -1628,6 +1637,17 @@ fn execute_calls(
             };
             let out = if name == "run_command" {
                 run_command(
+                    root,
+                    &args,
+                    cfg,
+                    tx,
+                    cancel,
+                    owned,
+                    active_commands,
+                    previews,
+                )
+            } else if name == "check_edits" {
+                check_edits(
                     root,
                     &args,
                     cfg,
@@ -1841,6 +1861,8 @@ fn tool_arguments(call: &Value) -> Option<Value> {
 pub struct RunAsk {
     /// the command as one line, exactly as it will run
     pub cmd: String,
+    /// where it runs when not the repository root, such as a check copy with edits applied
+    pub place: Option<String>,
     /// reasons to read it twice (`run::warnings`), worked out from the parsed words
     pub warnings: Vec<&'static str>,
     pub reply: Sender<bool>,
@@ -1930,7 +1952,7 @@ fn run_command(
     if !cfg.run_commands {
         return "not run: run_command is turned off in the user's settings".into();
     }
-    let words = match crate::run::parse(args["command"].as_str().unwrap_or("")) {
+    let words = match command_words(&args["command"]) {
         Ok(w) => w,
         Err(e) => return format!("not run: {e}"),
     };
@@ -1944,33 +1966,8 @@ fn run_command(
             return format!("$ {shown}\nnot run: {why}");
         }
     };
-    if !crate::run::allowed(&words, &cfg.commands) {
-        let (reply, answer) = std::sync::mpsc::channel();
-        let ask = RunAsk {
-            cmd: shown.clone(),
-            warnings: crate::run::warnings(&words),
-            reply,
-            scroll: 0,
-            max_scroll: 0,
-            page_rows: 0,
-            can_approve: false,
-        };
-        if !send_event(tx, cancel, Ev::Ask(ask)) {
-            return format!("$ {shown}\nnot run: ezcode closed the request");
-        }
-        let yes = loop {
-            match answer.recv_timeout(Duration::from_millis(100)) {
-                Ok(yes) => break yes,
-                Err(RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
-                Err(_) => break false,
-            }
-        };
-        if !yes {
-            let _ = send_event(tx, cancel, Ev::Info(format!("declined: {shown}")));
-            return format!(
-                "$ {shown}\nnot run: the user declined. Carry on without it, and do not ask to run it again unless the user asks."
-            );
-        }
+    if let Err(why) = approve(&words, &shown, None, cfg, tx, cancel) {
+        return why;
     }
     if cancel.load(Ordering::Relaxed) {
         return "not run: cancelled".into();
@@ -2000,6 +1997,170 @@ fn run_command(
         Some(id) => format!("{report}\nUse this full container ID for follow-up commands: {id}"),
         None => report,
     }
+}
+
+/// The command's words. Models sometimes send a list of words (`["cargo", "test"]`),
+/// as a JSON array or as text that holds one; it is read through the same parser as a
+/// plain command, so the same shell syntax is refused, and must come out as the same
+/// words, so what the popup shows is still exactly what runs.
+fn command_words(v: &Value) -> Result<Vec<String>, String> {
+    let list: Option<Vec<String>> = match v {
+        Value::Array(_) => serde_json::from_value(v.clone()).ok(),
+        Value::String(s) if s.trim_start().starts_with('[') => serde_json::from_str(s).ok(),
+        _ => None,
+    };
+    let Some(list) = list else {
+        return crate::run::parse(v.as_str().unwrap_or(""));
+    };
+    let words = crate::run::parse(&crate::run::display(&list))?;
+    if words != list {
+        return Err("could not read the command as a list of words: send it as one line".into());
+    }
+    Ok(words)
+}
+
+/// Ask the user to run `words` unless their own `ai_commands` allow it. `Err` holds the
+/// tool result when it will not run.
+fn approve(
+    words: &[String],
+    shown: &str,
+    place: Option<String>,
+    cfg: &AiConfig,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if crate::run::allowed(words, &cfg.commands) {
+        return Ok(());
+    }
+    let (reply, answer) = std::sync::mpsc::channel();
+    let ask = RunAsk {
+        cmd: shown.to_string(),
+        place,
+        warnings: crate::run::warnings(words),
+        reply,
+        scroll: 0,
+        max_scroll: 0,
+        page_rows: 0,
+        can_approve: false,
+    };
+    if !send_event(tx, cancel, Ev::Ask(ask)) {
+        return Err(format!("$ {shown}\nnot run: ezcode closed the request"));
+    }
+    let yes = loop {
+        match answer.recv_timeout(Duration::from_millis(100)) {
+            Ok(yes) => break yes,
+            Err(RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
+            Err(_) => break false,
+        }
+    };
+    if yes {
+        return Ok(());
+    }
+    let _ = send_event(tx, cancel, Ev::Info(format!("declined: {shown}")));
+    Err(format!(
+        "$ {shown}\nnot run: the user declined. Carry on without it, and do not ask to run it again unless the user asks."
+    ))
+}
+
+/// Handle a `check_edits` call: apply the edit blocks in a temporary copy of the
+/// repository (`check::Copy`), then run one command there under the same policy and
+/// approval as `run_command`. The user's files are never written.
+#[allow(clippy::too_many_arguments)]
+fn check_edits(
+    root: &std::path::Path,
+    args: &Value,
+    cfg: &AiConfig,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+    owned: &Mutex<HashSet<String>>,
+    active_commands: &crate::run::ActiveCommands,
+    previews: &mut CommandPreviews,
+) -> String {
+    if !cfg.run_commands {
+        return "not run: check_edits is turned off in the user's settings".into();
+    }
+    let edits = crate::propose::parse(args["edits"].as_str().unwrap_or(""));
+    if edits.is_empty() {
+        return "not run: `edits` holds no complete @@@ EDIT … @@@ WITH … @@@ END block".into();
+    }
+    let words = match command_words(&args["command"]) {
+        Ok(w) => w,
+        Err(e) => return format!("not run: {e}"),
+    };
+    let shown = crate::run::display(&words);
+    let copy = match crate::check::Copy::new(root, cfg.read_secrets) {
+        Ok(c) => c,
+        Err(e) => return format!("not run: {e}"),
+    };
+    let (applied, ok) = copy.apply(&edits);
+    let applied = applied
+        .iter()
+        .map(|l| format!("- {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !ok {
+        return format!(
+            "Edits tried in a temporary copy (the user's files are unchanged):\n{applied}\n$ {shown}\nnot run: fix the edits that did not apply, re-reading those lines first, and check again"
+        );
+    }
+    // the copy is the root here: the command may use it and the temp folder, not the
+    // user's repository
+    let mine = owned.lock().map(|o| o.clone()).unwrap_or_default();
+    let starts = match crate::run::policy::check(&copy.dir, &words, &mine, cfg.read_secrets) {
+        Ok(name) => name,
+        Err(why) => {
+            let _ = send_event(tx, cancel, Ev::Info(format!("refused: {shown} ({why})")));
+            return format!("$ {shown}\nnot run: {why}");
+        }
+    };
+    if starts.is_some() {
+        return format!(
+            "$ {shown}\nnot run: check_edits does not start containers; use run_command"
+        );
+    }
+    let files: Vec<&str> = {
+        let mut f: Vec<&str> = edits.iter().map(|p| p.path.as_str()).collect();
+        f.dedup();
+        f
+    };
+    let place = format!(
+        "Run in a temporary copy of the repository with {} proposed edit(s) applied ({}). Your files stay unchanged.",
+        edits.len(),
+        files.join(", ")
+    );
+    if let Err(why) = approve(&words, &shown, Some(place), cfg, tx, cancel) {
+        return why;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return "not run: cancelled".into();
+    }
+    let Some(_active) = active_commands.begin() else {
+        return "not run: ezcode is closing".into();
+    };
+    let out = crate::run::run_with_env(
+        &copy.dir,
+        &words,
+        crate::run::TIMEOUT,
+        cancel,
+        &cfg.api_key,
+        cfg.read_secrets,
+        &copy.env,
+    );
+    let _ = send_event(
+        tx,
+        cancel,
+        Ev::Info(format!("checked edits: {shown} → {}", out.status)),
+    );
+    // a result in the copy says nothing about the repository's own state, so it is not
+    // kept as a verified command
+    let report = previews.report(&shown, false, out);
+    let mut lacks = String::new();
+    for n in &copy.notes {
+        lacks.push_str(&format!("\nnote: {n}"));
+    }
+    format!(
+        "{report}\n[ran in a temporary copy with these edits applied; the user's files are unchanged]\n{applied}{lacks}"
+    )
 }
 
 /// Tokens an AI run used, added up over its rounds. Servers name the cache and reasoning
@@ -2433,19 +2594,23 @@ fn trim_run(msgs: &mut [Value], limits: Limits) -> Vec<usize> {
 
 fn is_command_result(text: &str) -> bool {
     text.starts_with("<tool_result name=\"run_command\">")
+        || text.starts_with("<tool_result name=\"check_edits\">")
 }
 
 /// Shorten a `run_command` result to at most `budget` characters, keeping what decides
 /// the next step: the command and its exit line, the lines that report errors, failures
 /// and test results, and the last lines. `why` ends the note that says it was shortened.
 fn command_digest(text: &str, budget: usize, why: &str) -> String {
-    let body = text
-        .strip_prefix("<tool_result name=\"run_command\">\n")
-        .unwrap_or(text);
+    let name = if text.starts_with("<tool_result name=\"check_edits\">") {
+        "check_edits"
+    } else {
+        "run_command"
+    };
+    let open = format!("<tool_result name=\"{name}\">\n");
+    let body = text.strip_prefix(open.as_str()).unwrap_or(text);
     let body = body.strip_suffix("\n</tool_result>").unwrap_or(body);
     let lines: Vec<&str> = body.lines().collect();
     let note = format!("\n…[output shortened to its result and failures; {why}]");
-    let open = "<tool_result name=\"run_command\">\n";
     let close = "\n</tool_result>";
     let room = budget.saturating_sub(open.len() + close.len() + note.chars().count());
     let key = |l: &str| {
@@ -2969,6 +3134,33 @@ mod tests {
         );
         assert_eq!(err.unwrap_err(), "ezcode closed the request");
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_command_may_come_as_a_list_of_words() {
+        let w = |v: Value| command_words(&v);
+        assert_eq!(
+            w(json!("python3 -m unittest")).unwrap(),
+            ["python3", "-m", "unittest"]
+        );
+        assert_eq!(
+            w(json!(["python3", "-m", "unittest"])).unwrap(),
+            ["python3", "-m", "unittest"]
+        );
+        assert_eq!(
+            w(json!("[\"cargo\", \"test\"]")).unwrap(),
+            ["cargo", "test"]
+        );
+        assert_eq!(
+            w(json!(["pytest", "-k", "a b"])).unwrap(),
+            ["pytest", "-k", "a b"]
+        );
+        // the same refusals as a plain command, and nothing that would show differently
+        assert!(w(json!(["ls", "|", "sh"])).is_err());
+        assert!(w(json!(["echo", "$HOME"])).is_err());
+        assert!(w(json!(["echo", "a\"b"])).is_err());
+        assert!(w(json!([])).is_err());
+        assert!(w(json!([1, 2])).is_err());
     }
 
     #[test]

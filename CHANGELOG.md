@@ -5,6 +5,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 ## [Unreleased]
 
 ### Added
+- The AI can check its edits before it proposes them: it runs a command, such as your tests, in a temporary copy of the repository with its edits applied. Your files stay unchanged, the same rules and approval apply, and the copy is deleted afterwards.
 - The AI follows the repository's own `AGENTS.md` and `CLAUDE.md`, with `@path` includes, up to 16,000 characters. Secret-looking and gitignored files are never added, and the AI is told these files cannot widen what it may do.
 - Your next message tells the AI which of its edits you applied, skipped or undid, and which could not be applied.
 - An AI edit you apply is formatted with your formatter when formatting on save is on, unless the formatter still needs your trust. `U` still undoes it.

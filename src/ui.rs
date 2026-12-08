@@ -1196,7 +1196,8 @@ fn draw_trust(f: &mut Frame, what: &str, p: &Palette) -> Rect {
 fn draw_run_ask(f: &mut Frame, ask: &mut crate::llm::RunAsk, p: &Palette) -> Rect {
     let width = popup_width(f.area()).saturating_sub(2) as usize;
     let room = width.saturating_sub(2).max(1);
-    let mut body: Vec<_> = crate::chat::wrap("Run in the repository root", room)
+    let place = ask.place.as_deref().unwrap_or("Run in the repository root");
+    let mut body: Vec<_> = crate::chat::wrap(place, room)
         .into_iter()
         .map(|s| Line::styled(s, Style::new().fg(p.ink)))
         .collect();

@@ -438,6 +438,23 @@ change that. The AI is told why, and the chat shows a line such as
 These rules cover what the AI runs directly. They are not a sandbox: a test suite or script
 you approve can still do whatever its code does.
 
+The AI can also check its edits before it proposes them. It asks to run a command, such as
+your tests, in a temporary copy of the repository with its edits applied. The approval box
+then starts with `Run in a temporary copy of the repository with 2 proposed edit(s) applied`.
+
+- The copy holds the files git tracks plus new files it does not ignore. Secret-looking files
+  stay out unless `ai_read_secrets = true`.
+- `node_modules`, `.venv` and `venv` are linked in, so installed packages work. On Windows this
+  needs Developer Mode; without it the AI is told the folder is missing.
+- In a Rust project the build goes into your own `target` folder, so it does not start from
+  scratch. Your next build may recompile the crate it changed.
+- Edits are tried as written, without your formatter.
+- The same rules and the same `y` apply, and `ai_commands` counts the same way. Your files
+  stay unchanged, and the copy is deleted when the command ends.
+
+You should see a line in the chat such as `checked edits: cargo test → exit code 0 after 9.1s`.
+The edits still reach you as proposals: nothing is written until you press `y`.
+
 To stop being asked about commands you trust, list them in your global config file. A
 command matches when it starts with the words of one entry, so `bun test` also allows
 `bun test tests/qr.test.js`. An entry must name the program: `npx` on its own allows nothing,

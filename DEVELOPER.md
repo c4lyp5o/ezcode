@@ -52,22 +52,38 @@ You should see a table of cases, then a line such as `found 7/7 planted bugs, 0 
 alarm(s)`. Each case also shows input, output and cached tokens when the provider reports them, and the notes the AI wrote. Each run is added to `target/eval-history.tsv`. Run it before and after you
 change a prompt or a tool, and compare.
 
-A second eval measures the AI doing work. Each case is a small Python repository with failing
-tests: a bug in the code, a test left stale by an intended change, two bugs in two files, a
-fix that the repository's `AGENTS.md` says needs a `CHANGELOG.md` line, and the two bugs again
-with one round of tool calls per request, so the AI has to stop, leave a progress note and pick
-up on `continue`. It needs `python3`.
+A second eval measures the AI doing work. Each case is a Python repository with failing tests:
+
+- a bug in the code, and a test left stale by an intended change;
+- two bugs in two files, and the same with one round of tool calls per request, so the AI has
+  to stop, leave a progress note and pick up on `continue`;
+- a fix that the repository's `AGENTS.md` says needs a `CHANGELOG.md` line;
+- a failing test whose cause is in another file, and a bug whose obvious fix breaks another test;
+- a file that changes after the first answer, so the AI's edit no longer applies;
+- a repository of about 50 files, with the cause two calls away from the failing test.
+
+It needs `python3`.
 
 ```bash
 cargo test --release -- --ignored eval_work --nocapture
 ```
 
-The AI may run `python3 -m unittest`; every other command is declined. After each answer the
-eval applies its edits and runs the tests. If they still fail, it sends `continue` with the edit
-results and the AI's progress note, up to three requests. You should see a table of cases, then
-a line such as `solved 5/5 tasks`, with one line per request showing its rounds, edits, progress note and test result. A case fails if the tests still fail, if the AI changed a file
-the right fix leaves alone (such as the test, when the code is wrong), or if it skipped a file the
-repository's rules ask for. Each run is added to `target/eval-work-history.tsv`.
+The AI may run `python3 -m unittest`, directly or with `check_edits`; every other command is
+declined. After each answer the eval applies its edits and runs the tests. If they still fail, it
+sends `continue` with the edit results and the AI's progress note, up to three requests. You
+should see a table of cases, then a line such as `solved 9/9 tasks`, with one line per request
+showing its rounds, edits, progress note and test result. A case fails if the tests still fail,
+if the AI changed a file the right fix leaves alone (such as the test, when the code is wrong),
+or if it skipped a file the right fix changes. Each run is added to `target/eval-work-history.tsv`.
+
+To measure what `check_edits` adds, run it again with checks declined:
+
+```bash
+EZCODE_EVAL_NO_CHECK=1 cargo test --release -- --ignored eval_work --nocapture
+```
+
+`cargo test` also checks, without a model, that each case fails as planted and passes with its
+intended fix.
 
 ## Code layout
 
@@ -94,6 +110,7 @@ repository's rules ask for. Each run is added to `target/eval-work-history.tsv`.
 | `src/fmt.rs` | Picks a formatter and runs it on the buffer |
 | `src/config.rs` | Reads the global and repository config files and environment variables |
 | `src/chat.rs` | Chat state, `.git/ezcode-chat.json` persistence, `path:line` links, word wrap |
+| `src/check.rs` | `check_edits`: a temporary copy of the repository where the AI tries its edits and runs one check command |
 | `src/memory.rs` | Repository AI memory, note parsing and compacted turn summaries |
 | `src/memory/store.rs` | Shared memory lock, atomic state writes and chat checkpoint recovery |
 | `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |

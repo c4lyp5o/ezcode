@@ -101,6 +101,13 @@ pub fn specs(run_commands: bool) -> Value {
             json!(["command"]),
         ));
         list.push(f(
+            "check_edits",
+            "Try @@@ EDIT blocks in a temporary copy of the repository and run one check command there (tests, build, linter). The user's files stay unchanged; the user approves each run. Use it to confirm a fix before proposing it.",
+            json!({"edits":{"type":"string","description":"@@@ EDIT <path> / existing lines / @@@ WITH / new lines / @@@ END blocks, exactly as in your answer"},
+                "command":{"type":"string"}}),
+            json!(["edits", "command"]),
+        ));
+        list.push(f(
             "read_command_output",
             "Read a saved command preview by ID without rerunning it. The latest 8 previews are available this turn.",
             json!({"id":{"type":"integer"}}),
@@ -219,6 +226,11 @@ pub fn label(name: &str, args: &Value) -> String {
         "git_show" => format!("show {}", s("rev")),
         "read_command_output" => format!("read command output {}", args["id"]),
         "run_command" => format!("run {}", s("command")),
+        "check_edits" => format!(
+            "check {} edit(s): {}",
+            crate::propose::parse(s("edits")).len(),
+            s("command")
+        ),
         _ => name.to_string(),
     }
 }

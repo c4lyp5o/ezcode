@@ -1595,6 +1595,111 @@ fn enter_makes_the_ai_answer_now() {
 }
 
 #[test]
+fn check_edits_runs_in_a_copy_and_leaves_the_repo_alone() {
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-ce-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "old\n").unwrap();
+    std::fs::write(d.join("empty.txt"), "").unwrap();
+    sh(&d, &["add", "."]);
+    sh(
+        &d,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    );
+    let edits = "@@@ EDIT a.txt\nold\n@@@ WITH\nnew\n@@@ END\n";
+    let call = |id: &str, args: serde_json::Value| {
+        sse(&[
+            json!({"tool_calls": [{"index": 0, "id": id, "type": "function",
+            "function": {"name": "check_edits", "arguments": args.to_string()}}]}),
+        ])
+    };
+    // a diff against an empty file prints a.txt as the command sees it
+    let (url, seen) = fake_llm_rec(vec![
+        call(
+            "c1",
+            json!({"edits": edits, "command": "git diff --no-index empty.txt a.txt"}),
+        ),
+        call(
+            "c2",
+            json!({"edits": "@@@ EDIT a.txt\nmissing\n@@@ WITH\nx\n@@@ END\n", "command": "git diff --no-index empty.txt a.txt"}),
+        ),
+        sse(&[json!({"content": "Checked."})]),
+    ]);
+    let cfg = crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
+        run_commands: true,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::llm::spawn(
+        cfg,
+        d.clone(),
+        crate::git::Base::Worktree,
+        vec![json!({"role": "user", "content": "fix it"})],
+        tx,
+        Default::default(),
+    );
+    let (mut places, mut infos) = (vec![], vec![]);
+    for ev in rx.iter() {
+        match ev {
+            crate::llm::Ev::Ask(ask) => {
+                places.push(ask.place.clone().unwrap_or_default());
+                ask.reply.send(true).unwrap();
+            }
+            crate::llm::Ev::Info(i) => infos.push(i),
+            crate::llm::Ev::Err(e) => {
+                infos.push(e);
+                break;
+            }
+            crate::llm::Ev::Done(..) => break,
+            _ => {}
+        }
+    }
+    let bodies = seen.lock().unwrap().clone();
+    assert_eq!(
+        places.len(),
+        1,
+        "an edit that does not apply is not run: {places:?} {infos:?}"
+    );
+    assert!(places[0].contains("temporary copy") && places[0].contains("a.txt"));
+    assert!(bodies[1].contains("+new"), "the command saw the edit");
+    assert!(!bodies[1].contains("+old"));
+    assert!(bodies[1].contains("the user's files are unchanged"));
+    assert!(bodies[2].contains("could not apply the edit to a.txt"));
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "old\n");
+    let leftovers = std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(&format!("ezcode-check-{}-", std::process::id()))
+        })
+        .count();
+    assert_eq!(leftovers, 0, "copies are deleted");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 fn answer_round_drops_tool_choice_when_the_server_refuses_it() {
     use serde_json::json;
     let d = std::env::temp_dir().join(format!("ezcode-tc-{}", std::process::id()));
@@ -2725,6 +2830,7 @@ fn long_command_cannot_be_approved_until_the_last_page_is_visible() {
     let (reply, answer) = std::sync::mpsc::channel();
     app.run_ask = Some(crate::llm::RunAsk {
         cmd: format!("cargo test {} last-argument", "many-tests ".repeat(100)),
+        place: None,
         warnings: vec!["READ THIS LAST WARNING"],
         reply,
         scroll: 0,

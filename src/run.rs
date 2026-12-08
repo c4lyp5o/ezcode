@@ -643,6 +643,19 @@ pub fn run(
     secret: &str,
     read_secrets: bool,
 ) -> CommandResult {
+    run_with_env(root, words, timeout, cancel, secret, read_secrets, &[])
+}
+
+/// [`run`] with variables ezcode itself sets, such as the build folder of a check copy.
+pub fn run_with_env(
+    root: &Path,
+    words: &[String],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    secret: &str,
+    read_secrets: bool,
+    env: &[(String, String)],
+) -> CommandResult {
     let prog = match program(root, &words[0]) {
         Ok(p) => p,
         Err(e) => return CommandResult::not_run(e),
@@ -662,7 +675,8 @@ pub fn run(
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .envs(env.iter().map(|(k, v)| (k, v)));
     let mut masks: Vec<String> = vec![];
     if !secret.is_empty() {
         masks.push(secret.to_string());
