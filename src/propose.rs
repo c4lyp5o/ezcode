@@ -99,6 +99,44 @@ pub fn parse(text: &str) -> Vec<Proposal> {
 /// Apply one proposal to file content. The old text must appear exactly once.
 /// Line endings follow the file, so CRLF files stay CRLF.
 pub fn apply_to(content: &str, p: &Proposal) -> Result<String, String> {
+    let first = apply_as_written(content, p);
+    // the AI reads files through `llm::escape_tool_result`, which shows a `<tool_result`
+    // tag as `<\tool_result` (`</` as `<\/`); an edit copied from such a read names the
+    // file's lines in that form, so look again with the tags as the file has them
+    let (old, new) = (unescape_tool_tags(&p.old), unescape_tool_tags(&p.new));
+    match first {
+        Err(e) if old != p.old && e.contains("were not found") => apply_as_written(
+            content,
+            &Proposal {
+                old,
+                new,
+                ..p.clone()
+            },
+        ),
+        r => r,
+    }
+}
+
+/// Undo `llm::escape_tool_result`'s change to `<tool_result` and `</tool_result` tags,
+/// also when a model doubled the backslash (`<\\/tool_result`).
+fn unescape_tool_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("<\\") {
+        out.push_str(&rest[..at + 1]);
+        let after = rest[at + 1..].trim_start_matches('\\');
+        let tag = after.strip_prefix('/').unwrap_or(after);
+        if tag.starts_with("tool_result") {
+            rest = after;
+        } else {
+            rest = &rest[at + 1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn apply_as_written(content: &str, p: &Proposal) -> Result<String, String> {
     let crlf = content.contains("\r\n");
     let fix = |s: &str| {
         let s = s.replace("\r\n", "\n");
@@ -204,6 +242,39 @@ mod tests {
         let p = parse("@@@ EDIT a.txt\n  \n@@@ WITH\nx\n@@@ END\n");
         assert!(p[0].is_new_file(), "blank lines count as none");
         assert!(!parse("@@@ EDIT a.txt\nold\n@@@ WITH\nx\n@@@ END\n")[0].is_new_file());
+    }
+
+    // a read shows `</tool_result>` as `<\/tool_result>` (llm::escape_tool_result); an
+    // edit copied from it still applies, with the file's own tags
+    #[test]
+    fn an_edit_copied_from_an_escaped_read_applies() {
+        let p = Proposal {
+            path: "src/a.rs".into(),
+            note: None,
+            old: "let s = text.ends_with(\"<\\/tool_result>\");".into(),
+            new: "let s = text.trim().ends_with(\"<\\/tool_result>\") || x.starts_with(\"<\\tool_result\");".into(),
+        };
+        let file = "fn f() {\n    let s = text.ends_with(\"</tool_result>\");\n}\n";
+        assert_eq!(
+            apply_to(file, &p).unwrap(),
+            "fn f() {\n    let s = text.trim().ends_with(\"</tool_result>\") || x.starts_with(\"<tool_result\");\n}\n"
+        );
+        let doubled = Proposal {
+            old: "let s = text.ends_with(\"<\\\\/tool_result>\");".into(),
+            new: "let s = 1; // a <\\b> stays".into(),
+            ..p.clone()
+        };
+        assert_eq!(
+            apply_to(file, &doubled).unwrap(),
+            "fn f() {\n    let s = 1; // a <\\b> stays\n}\n"
+        );
+        // a file that really holds the escaped form is matched as written
+        let escaped = "let s = text.ends_with(\"<\\/tool_result>\");\n";
+        assert!(
+            apply_to(escaped, &p)
+                .unwrap()
+                .contains("<\\/tool_result>\") ||")
+        );
     }
 
     #[test]
