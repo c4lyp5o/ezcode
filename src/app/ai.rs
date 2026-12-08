@@ -691,6 +691,13 @@ impl App {
                     }
                     self.chat.live = false;
                 }
+                Ev::Retract => {
+                    if self.chat.live && matches!(self.chat.items.last(), Some(Item::Assistant(_)))
+                    {
+                        self.chat.items.pop();
+                    }
+                    self.chat.live = false;
+                }
                 Ev::Tool(l) => {
                     self.chat.live = false;
                     self.chat.items.push(Item::Tool(l));

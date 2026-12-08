@@ -15,6 +15,12 @@ pub const DEFAULT_MAX_STEPS: usize = 50;
 /// Rounds for a review of the changes.
 pub const REVIEW_STEPS: usize = 15;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 4_096;
+/// How far the default output limit may grow when a reply is cut off by it. Reasoning
+/// tokens count against the limit, so a model that thinks long before a large edit can
+/// use all of 4096 and stop mid-sentence. A limit the user set is never raised.
+const MAX_RAISED_OUTPUT_TOKENS: usize = 32_768;
+/// Replies that come back empty or cut off and are asked for again within one request.
+const MAX_REDOS: usize = 2;
 /// Seconds the model may stay silent before ezcode gives up (`ai_timeout` changes it).
 /// Reasoning models can think for minutes on a big request before their first word.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
@@ -37,6 +43,8 @@ pub enum Ev {
     Delta(String),
     /// the whole assistant text of one reply (replaces the streamed pieces)
     Text(String),
+    /// drop the streamed pieces of the reply in progress: it is being asked for again
+    Retract,
     /// a tool call being executed (short label)
     Tool(String),
     /// what the run cost, shown when it ends: rounds, time and tokens if reported
@@ -593,6 +601,8 @@ pub fn spawn(
         let mut previews = CommandPreviews::default();
         let reads = tools::ReadCache::default();
         let max = cfg.max_steps.max(1);
+        // a reply that came back empty or cut off is asked for again with this note
+        let (mut redo_note, mut redos) = (None::<String>, 0usize);
         let started = std::time::Instant::now();
         let (mut used, mut rounds) = (RunUsage::default(), 0usize);
 
@@ -631,40 +641,79 @@ pub fn spawn(
             } else {
                 None
             };
+            let note = match (redo_note.take(), note) {
+                (Some(redo), Some(note)) => Some(format!("{redo} {note}")),
+                (redo, note) => redo.or(note),
+            };
             let stubbed = trim_run(&mut msgs, limits);
             reads.evict_messages(&stubbed);
             let elevate_effort = last || (step > 0 && step >= nudge);
             // shortening the newest batch is cheap, so it is tried first and does not
             // use up one of the two compaction retries
             let mut batch_trimmed = false;
-            let mut resp = loop {
-                let req_msgs = with_transient_note(&msgs, note.as_deref());
-                match send_round(
-                    &agent,
-                    &url,
-                    &cfg,
-                    &req_msgs,
-                    &tool_specs,
-                    &cache_key,
-                    last,
-                    elevate_effort,
-                    max_tokens_cap,
-                    &mut opts,
-                    &tx,
-                    &cancel,
-                ) {
-                    Ok(r) => break r,
-                    Err(SendError::ContextOverflow(err)) => {
-                        if !batch_trimmed {
-                            batch_trimmed = true;
-                            let cut = trim_latest_tool_batch(&mut msgs, limits.batch_target);
-                            if !cut.is_empty() {
-                                reads.evict_messages(&cut);
+            let mut stream_retried = false;
+            let msg = loop {
+                let mut resp = loop {
+                    let req_msgs = with_transient_note(&msgs, note.as_deref());
+                    match send_round(
+                        &agent,
+                        &url,
+                        &cfg,
+                        &req_msgs,
+                        &tool_specs,
+                        &cache_key,
+                        last,
+                        elevate_effort,
+                        max_tokens_cap,
+                        &mut opts,
+                        &tx,
+                        &cancel,
+                    ) {
+                        Ok(r) => break r,
+                        Err(SendError::ContextOverflow(err)) => {
+                            if !batch_trimmed {
+                                batch_trimmed = true;
+                                let cut = trim_latest_tool_batch(&mut msgs, limits.batch_target);
+                                if !cut.is_empty() {
+                                    reads.evict_messages(&cut);
+                                    if !send_event(
+                                        &tx,
+                                        &cancel,
+                                        Ev::Info(
+                                            "context limit reached — shortened the newest tool results and retrying"
+                                                .into(),
+                                        ),
+                                    ) {
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if overflow_retries < 2
+                                && recover_from_overflow(
+                                    &agent,
+                                    &url,
+                                    &cfg,
+                                    &root,
+                                    &branch,
+                                    &mut msgs,
+                                    &mut memory,
+                                    &mut saved,
+                                    &mut max_tokens_cap,
+                                    overflow_retries,
+                                    &mut opts,
+                                    &mut used.compaction,
+                                    &tx,
+                                    &cancel,
+                                )
+                            {
+                                overflow_retries += 1;
+                                reads.clear();
                                 if !send_event(
                                     &tx,
                                     &cancel,
                                     Ev::Info(
-                                        "context limit reached — shortened the newest tool results and retrying"
+                                        "context limit reached — compacted history and retrying"
                                             .into(),
                                     ),
                                 ) {
@@ -672,66 +721,106 @@ pub fn spawn(
                                 }
                                 continue;
                             }
-                        }
-                        if overflow_retries < 2
-                            && recover_from_overflow(
-                                &agent,
-                                &url,
-                                &cfg,
-                                &root,
-                                &branch,
-                                &mut msgs,
-                                &mut memory,
-                                &mut saved,
-                                &mut max_tokens_cap,
-                                overflow_retries,
-                                &mut opts,
-                                &mut used.compaction,
-                                &tx,
-                                &cancel,
-                            )
-                        {
-                            overflow_retries += 1;
-                            reads.clear();
-                            if !send_event(
-                                &tx,
-                                &cancel,
-                                Ev::Info(
-                                    "context limit reached — compacted history and retrying".into(),
-                                ),
-                            ) {
-                                return;
+                            if cancel.load(Ordering::Relaxed) {
+                                let _ = tx.send(Ev::Err("cancelled".into()));
+                            } else {
+                                let _ = tx.send(Ev::Err(err));
                             }
-                            continue;
+                            return;
                         }
-                        if cancel.load(Ordering::Relaxed) {
-                            let _ = tx.send(Ev::Err("cancelled".into()));
-                        } else {
-                            let _ = tx.send(Ev::Err(err));
+                        Err(SendError::Fatal(e)) => {
+                            let _ = tx.send(Ev::Err(e));
+                            return;
                         }
+                    }
+                };
+                let before = used.chat.input;
+                let read = read_reply(&mut resp, &tx, &cancel, &mut used.chat, cfg.timeout_secs);
+                if used.chat.input > before {
+                    used.last_prompt = used.chat.input - before;
+                }
+                // nothing in this reply has run yet, so asking again is safe
+                let retry = match &read {
+                    Ok(m) if opts.max_tokens && is_cut_off(m) => raised_output_cap(
+                        max_tokens_cap,
+                        cfg.max_output_tokens,
+                        cfg.context,
+                    )
+                    .map(|next| {
+                        let cap = max_tokens_cap.replace(next).unwrap_or_default();
+                        format!(
+                            "the reply hit the {cap}-token output limit — asking again with {next}"
+                        )
+                    }),
+                    Err(e) if !stream_retried && is_stream_glitch(e) => {
+                        stream_retried = true;
+                        Some(format!("{e} — asking again"))
+                    }
+                    _ => None,
+                };
+                if let Some(why) = retry {
+                    if !send_event(&tx, &cancel, Ev::Retract)
+                        || !send_event(&tx, &cancel, Ev::Info(why))
+                    {
                         return;
                     }
-                    Err(SendError::Fatal(e)) => {
+                    continue;
+                }
+                match read {
+                    Ok(m) => break m,
+                    Err(e) => {
                         let _ = tx.send(Ev::Err(e));
                         return;
                     }
                 }
             };
-            let before = used.chat.input;
-            let msg = match read_reply(&mut resp, &tx, &cancel, &mut used.chat, cfg.timeout_secs) {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = tx.send(Ev::Err(e));
-                    return;
-                }
-            };
-            if used.chat.input > before {
-                used.last_prompt = used.chat.input - before;
-            }
             if msg.is_null() {
                 let _ = tx.send(Ev::Err("empty response from model".into()));
                 return;
             }
+            // A reply cut off by the output limit may end inside an edit block or a tool
+            // call, so none of it is used; an empty one says nothing. Either was taken as
+            // the answer before, ending the request halfway. Ask again, a few times.
+            let cut_off = is_cut_off(&msg);
+            let empty = msg["content"].as_str().is_none_or(|t| t.trim().is_empty())
+                && msg["tool_calls"].as_array().is_none_or(|c| c.is_empty());
+            if (cut_off || empty) && !last && redos < MAX_REDOS {
+                redos += 1;
+                let (why, note) = if cut_off {
+                    (
+                        "the reply was cut off by the output limit — asking again",
+                        "Your last reply was cut off by the output limit and was not used. \
+Think briefly, then make the next tool call or answer. Split a large edit into several \
+smaller edit blocks.",
+                    )
+                } else {
+                    (
+                        "the reply was empty — asking again",
+                        "Your last reply was empty. Continue the task: make the next tool \
+call, or give your answer.",
+                    )
+                };
+                if !send_event(&tx, &cancel, Ev::Retract)
+                    || !send_event(&tx, &cancel, Ev::Info(why.into()))
+                {
+                    return;
+                }
+                redo_note = Some(note.into());
+                continue;
+            }
+            let msg = if cut_off {
+                if !send_event(&tx, &cancel, Ev::Retract) {
+                    return;
+                }
+                let limit = max_tokens_cap
+                    .map(|n| format!(" {n}-token"))
+                    .unwrap_or_default();
+                json!({"role": "assistant", "content": format!(
+                    "(the reply was cut off by the{limit} output limit: raise ai_max_output_tokens, or ask a narrower question)"
+                )})
+            } else {
+                msg
+            };
             let text = msg["content"].as_str().filter(|t| !t.trim().is_empty());
             if let Some(t) = text
                 && !send_event(&tx, &cancel, Ev::Text(t.to_string()))
@@ -2421,6 +2510,38 @@ will not be finished, end with the @@@ PROGRESS block."
     )
 }
 
+/// The server stopped the reply because it reached the output limit.
+fn is_cut_off(msg: &Value) -> bool {
+    msg["finish_reason"].as_str() == Some("length")
+}
+
+/// The next output limit after a reply was cut off by `current`, or `None` to keep it.
+/// Only ezcode's default grows (by four, at most to `MAX_RAISED_OUTPUT_TOKENS` and a
+/// quarter of the context): a limit the user set stays, and so does one lowered after a
+/// context overflow, which raising would only bring back.
+fn raised_output_cap(
+    current: Option<usize>,
+    configured: Option<usize>,
+    context: usize,
+) -> Option<usize> {
+    let (current, configured) = (current?, configured?);
+    if configured != DEFAULT_MAX_OUTPUT_TOKENS || current < configured {
+        return None;
+    }
+    let ceiling = MAX_RAISED_OUTPUT_TOKENS.min(context / 4);
+    (current < ceiling).then(|| current.saturating_mul(4).min(ceiling))
+}
+
+/// The stream failed partway in a way another try may not repeat: a provider error
+/// event (such as a malformed tool call), a dropped connection or a cut-off stream.
+/// A timeout is not retried, since the wait would start over.
+fn is_stream_glitch(e: &str) -> bool {
+    e.starts_with("stream error:")
+        || e.starts_with("stream broke off:")
+        || e == "model stream ended before the reply was complete"
+        || e == "invalid JSON in model stream"
+}
+
 /// Attach a transient reminder/budget note as a request-only suffix.
 fn with_transient_note(msgs: &[Value], note: Option<&str>) -> Vec<Value> {
     let mut out = msgs.to_vec();
@@ -2746,12 +2867,19 @@ fn read_reply_response(
             return Err(format!("HTTP {status}: {m}"));
         }
         snapshots.observe(usage_snapshot(&v));
-        return Ok(v["choices"][0]["message"].clone());
+        let mut msg = v["choices"][0]["message"].clone();
+        if let Some(why) = v["choices"][0]["finish_reason"].as_str()
+            && msg.is_object()
+        {
+            msg["finish_reason"] = json!(why);
+        }
+        return Ok(msg);
     }
     let mut content = String::new();
     let mut calls: Vec<Value> = vec![];
     let mut saw_event = false;
     let mut finished = false;
+    let mut finish_reason = None;
     let reader = std::io::BufReader::new(resp.body_mut().as_reader());
     for line in std::io::BufRead::lines(reader) {
         if cancel.load(Ordering::Relaxed) {
@@ -2779,7 +2907,10 @@ fn read_reply_response(
         }
         saw_event = true;
         snapshots.observe(usage_snapshot(&v));
-        finished |= v["choices"][0]["finish_reason"].is_string();
+        if let Some(why) = v["choices"][0]["finish_reason"].as_str() {
+            finished = true;
+            finish_reason = Some(why.to_string());
+        }
         merge_delta_inner(
             &v["choices"][0]["delta"],
             &mut content,
@@ -2797,6 +2928,10 @@ fn read_reply_response(
     let mut msg = json!({"role": "assistant", "content": content});
     if !calls.is_empty() {
         msg["tool_calls"] = Value::Array(calls);
+    }
+    // read by the loop only: the message kept in the history is built afresh
+    if let Some(why) = finish_reason {
+        msg["finish_reason"] = json!(why);
     }
     Ok(msg)
 }
@@ -3136,6 +3271,43 @@ mod tests {
         );
         assert_eq!(err.unwrap_err(), "ezcode closed the request");
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn only_the_default_output_limit_grows_when_a_reply_is_cut_off() {
+        let d = Some(DEFAULT_MAX_OUTPUT_TOKENS);
+        assert_eq!(raised_output_cap(d, d, 200_000), Some(16_384));
+        assert_eq!(raised_output_cap(Some(16_384), d, 200_000), Some(32_768));
+        assert_eq!(raised_output_cap(Some(32_768), d, 200_000), None, "ceiling");
+        assert_eq!(
+            raised_output_cap(d, d, 32_000),
+            Some(8_000),
+            "a quarter of the context"
+        );
+        assert_eq!(raised_output_cap(d, d, 16_000), None, "no room to grow");
+        assert_eq!(
+            raised_output_cap(Some(1_000), Some(1_000), 200_000),
+            None,
+            "user's limit"
+        );
+        assert_eq!(
+            raised_output_cap(Some(1_024), d, 200_000),
+            None,
+            "lowered after an overflow"
+        );
+        assert_eq!(raised_output_cap(None, None, 200_000), None);
+    }
+
+    #[test]
+    fn broken_streams_are_retried_but_timeouts_and_http_errors_are_not() {
+        assert!(is_stream_glitch("stream error: malformed tool call"));
+        assert!(is_stream_glitch("stream broke off: connection reset"));
+        assert!(is_stream_glitch(
+            "model stream ended before the reply was complete"
+        ));
+        assert!(!is_stream_glitch(&silent_for(600)));
+        assert!(!is_stream_glitch("HTTP 400: bad request"));
+        assert!(!is_stream_glitch("cancelled"));
     }
 
     #[test]

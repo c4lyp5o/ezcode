@@ -1775,6 +1775,185 @@ fn answer_round_drops_tool_choice_when_the_server_refuses_it() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// A `text/event-stream` body of these deltas that ends with this `finish_reason`.
+fn sse_ending(deltas: &[serde_json::Value], why: &str) -> (&'static str, String) {
+    let (ctype, body) = sse(deltas);
+    let end = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({"choices": [{"delta": {}, "finish_reason": why}]})
+    );
+    (ctype, body.replace("data: [DONE]\n\n", &end))
+}
+
+/// Ask once with this output limit; return the texts, the infos and the request bodies.
+fn ask_with_limit(
+    tag: &str,
+    replies: Vec<(&'static str, String)>,
+    max_output_tokens: Option<usize>,
+) -> (Vec<String>, Vec<String>, Vec<serde_json::Value>) {
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let (url, seen) = fake_llm_rec(replies);
+    let cfg = crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        prompt_cache: false,
+        max_output_tokens,
+        reasoning_effort: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 200_000,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::llm::spawn(
+        cfg,
+        d.clone(),
+        crate::git::Base::Worktree,
+        vec![json!({"role": "user", "content": "fix it"})],
+        tx,
+        Default::default(),
+    );
+    let (mut texts, mut infos) = (vec![], vec![]);
+    for ev in rx.iter() {
+        match ev {
+            crate::llm::Ev::Text(t) => texts.push(t),
+            crate::llm::Ev::Info(i) => infos.push(i),
+            crate::llm::Ev::Err(e) => texts.push(format!("error: {e}")),
+            crate::llm::Ev::Done(..) => break,
+            _ => {}
+        }
+    }
+    std::fs::remove_dir_all(&d).ok();
+    let bodies = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    (texts, infos, bodies)
+}
+
+#[test]
+fn a_reply_cut_off_by_the_default_limit_is_asked_again_with_a_higher_one() {
+    use serde_json::json;
+    let (texts, infos, bodies) = ask_with_limit(
+        "cut",
+        vec![
+            sse_ending(&[json!({"content": "Let me check the tests"})], "length"),
+            sse(&[json!({"content": "Fixed."})]),
+        ],
+        Some(crate::llm::DEFAULT_MAX_OUTPUT_TOKENS),
+    );
+    assert_eq!(
+        texts,
+        vec!["Fixed."],
+        "the cut-off text is never the answer"
+    );
+    assert!(
+        infos.iter().any(|i| i.contains("4096-token output limit")),
+        "{infos:?}"
+    );
+    assert_eq!(bodies[0]["max_completion_tokens"], 4096);
+    assert_eq!(bodies[1]["max_completion_tokens"], 16_384);
+    assert_eq!(
+        bodies[0]["messages"], bodies[1]["messages"],
+        "the same round again"
+    );
+}
+
+#[test]
+fn a_reply_cut_off_by_the_users_limit_is_redone_and_then_reported() {
+    use serde_json::json;
+    let cut = || sse_ending(&[json!({"content": "@@@ EDIT a.rs\nold"})], "length");
+    let (texts, _, bodies) = ask_with_limit("cutu", vec![cut(), cut(), cut()], Some(1_000));
+    assert_eq!(bodies.len(), 3, "asked again twice, never past MAX_REDOS");
+    assert!(
+        bodies.iter().all(|b| b["max_completion_tokens"] == 1_000),
+        "user's limit stays"
+    );
+    let last = bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .contains("cut off by the output limit")
+    );
+    assert_eq!(texts.len(), 1);
+    assert!(
+        texts[0].contains("cut off by the 1000-token output limit"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts[0].contains("@@@ EDIT"),
+        "half an edit is never shown"
+    );
+}
+
+#[test]
+fn an_empty_reply_is_asked_again() {
+    use serde_json::json;
+    let (texts, infos, bodies) = ask_with_limit(
+        "empty",
+        vec![
+            sse(&[json!({"content": "  "})]),
+            sse(&[json!({"content": "Done."})]),
+        ],
+        None,
+    );
+    assert_eq!(texts, vec!["Done."]);
+    assert!(infos.iter().any(|i| i.contains("empty")), "{infos:?}");
+    let last = bodies[1]["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap()
+            .contains("Your last reply was empty")
+    );
+}
+
+#[test]
+fn a_broken_stream_is_asked_again_once() {
+    use serde_json::json;
+    let broken = || {
+        let (ctype, body) = sse(&[json!({"content": "Half"})]);
+        let bad = body.replace(
+            "data: [DONE]",
+            r#"data: {"error": {"message": "malformed tool call"}}"#,
+        );
+        (ctype, bad)
+    };
+    let (texts, infos, bodies) = ask_with_limit(
+        "glitch",
+        vec![broken(), sse(&[json!({"content": "Ok."})])],
+        None,
+    );
+    assert_eq!(texts, vec!["Ok."]);
+    assert!(
+        infos.iter().any(|i| i.contains("malformed tool call")),
+        "{infos:?}"
+    );
+    assert_eq!(bodies.len(), 2);
+    let (texts, _, bodies) = ask_with_limit("glitch2", vec![broken(), broken()], None);
+    assert_eq!(bodies.len(), 2, "only once");
+    assert_eq!(texts, vec!["error: stream error: malformed tool call"]);
+}
+
 #[test]
 fn ai_is_reminded_to_wrap_up_midway() {
     use serde_json::json;

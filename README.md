@@ -320,7 +320,7 @@ ezcode reads settings in this order. The first one that is set wins:
 | `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files, and gives its commands secret-looking variables |
 | `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `50`: the most rounds of tool calls before the AI must answer (1 to 200). Chat and note fixes get all of it; a review gets 15, explain and summary 8, a commit draft 4 |
 | `ai_prompt_cache` | `EZCODE_AI_PROMPT_CACHE` | `true`: sends a stable `prompt_cache_key`; set it to `false` if your server rejects that field |
-| `ai_max_output_tokens` | `EZCODE_AI_MAX_OUTPUT_TOKENS` | `4096`: sends `max_completion_tokens`; set it to `0` if your server rejects that field |
+| `ai_max_output_tokens` | `EZCODE_AI_MAX_OUTPUT_TOKENS` | `4096`: sends `max_completion_tokens`; set it to `0` if your server rejects that field. A reply cut off by the default is asked for again with up to 32768; a value you set is never raised |
 | `ai_reasoning_effort` | `EZCODE_AI_REASONING_EFFORT` | `low`: low effort for tool rounds and medium for the final answer. Set `medium`, `high` or `xhigh` for more thought, or `off` to send none. Models that cannot reason are asked again without it. You can also switch it live with `E`, `Ctrl+E`, clicking `effort` on the AI header, or `/effort` |
 | `ai_commands` | `EZCODE_AI_COMMANDS` | none: commands the AI may run without asking, separated by commas. See [Let the AI run commands](#let-the-ai-run-commands) |
 | `ai_run_commands` | `EZCODE_AI_RUN_COMMANDS` | `true`: `false` stops the AI from asking to run commands at all |

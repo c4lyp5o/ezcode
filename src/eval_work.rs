@@ -526,6 +526,8 @@ pub(crate) struct Outcome {
     pub secs: f64,
     pub usage: llm::Usage,
     pub error: Option<String>,
+    /// replies ezcode asked for again (cut off, empty, or a broken stream)
+    pub asked_again: usize,
 }
 
 fn run_case(ai: &crate::config::AiConfig, c: &Case) -> Outcome {
@@ -631,6 +633,7 @@ pub(crate) fn drive(d: &Drive) -> Outcome {
         );
         let mut text = String::new();
         let mut done = None;
+        let mut again = vec![];
         for ev in rx.iter() {
             match ev {
                 Ev::Text(t) => {
@@ -672,10 +675,17 @@ pub(crate) fn drive(d: &Drive) -> Outcome {
                     done = Some(m);
                     break;
                 }
-                Ev::Delta(_) | Ev::Info(_) | Ev::Compacted { .. } => {}
+                Ev::Info(i) if i.contains("asking again") => again.push(i),
+                Ev::Delta(_) | Ev::Info(_) | Ev::Retract | Ev::Compacted { .. } => {}
             }
         }
         o.rounds += turn_rounds;
+        o.asked_again += again.len();
+        let again_note = if again.is_empty() {
+            String::new()
+        } else {
+            format!(", asked again {} ({})", again.len(), again.join("; "))
+        };
         let Some(history) = done else { break };
         msgs = history;
         o.last_answer = text.trim().to_string();
@@ -691,7 +701,7 @@ pub(crate) fn drive(d: &Drive) -> Outcome {
         o.progress_notes += usize::from(progress.is_some());
         o.pass = (d.passes)(root);
         o.log.push(format!(
-            "request {}: {turn_rounds} rounds, {applied} edits applied, {failed} failed, progress note {}, tests {}",
+            "request {}: {turn_rounds} rounds, {applied} edits applied, {failed} failed, progress note {}, tests {}{again_note}",
             turn + 1,
             if progress.is_some() { "yes" } else { "no" },
             if o.pass { "pass" } else { "fail" },
