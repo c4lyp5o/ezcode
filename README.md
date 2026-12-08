@@ -30,7 +30,7 @@ It is one program with nothing else to install, for Windows, Linux and macOS.
   until you press `y`. It can run your tests too, each time only after you press `y`.
 - **Edits and formats.** `i` edits the file at that line. `Ctrl+F` formats it with Biome,
   Prettier, `rustfmt` or your own command.
-- **Dark and light.** Dark by default; `t` switches.
+- **Dark and light.** Dark by default; `Ctrl+T` switches.
 
 ## Quick start
 
@@ -146,7 +146,7 @@ the top of the screen is the one keys act on. ezcode marks it with a bar on the 
 1. Start ezcode in the repository the agent worked in.
 2. Read the changes. `n` and `p` jump to the next and previous hunk. `]` and `[` jump to
    the next and previous file, and `}` and `{` jump straight to the next and previous
-   unreviewed file. `S` searches across changed files (`n` and `N` step through matches).
+   unreviewed file. `S` searches across changed files (`N` and `P` step through matches).
    `z` folds a hunk (`Z` folds all in the file), and `w` hides whitespace-only changes.
 3. Keep or throw away changes. `y` stages the hunk (`Y` stages the whole file, or unstages
    it in the staged view). `x` throws the hunk away (`X` throws the whole file's changes
@@ -261,13 +261,24 @@ The panel title shows `AI · gpt-4o-mini`, with your model's name. Type `hi` and
 You should see the model's answer. Long code blocks fold into a single line, such as
 `Show rust · 24 lines`. Click that line to open or close the block. With the chat input
 focused, use `Tab` or `Shift-Tab` to select a block and `Ctrl-O` to open or close it.
-Press `Esc` to leave the input.
+Press `Esc` to leave the input, and `Esc` again to hide the AI panel.
 
 ### 3. Try a review
 
 Press `R`. The AI reads the changes and adds each finding to your notes. Press `L` to see
 them, `Space` to pick the ones to fix, and `a` to ask for edits. Each edit opens as a small
 diff: `y` applies it, `n` skips it. `U` undoes the last edit you applied.
+
+When you apply an edit and formatting on save is on, ezcode formats the file with your formatter,
+unless that formatter still needs your trust (see [Edit and format a file](#edit-and-format-a-file)).
+Your next message tells the AI which edits you applied, skipped or undid, and which could not be
+applied, so it does not guess.
+
+A chat message or a note fix can take up to 50 rounds of tool calls, so the AI can finish work
+such as fixing failing tests in one go. Questions usually take a few. If the AI stops before the
+task is done, it ends with a progress note (`@@@ PROGRESS`: what is done, what is next, what is
+open), and the chat says `progress saved`. Type `continue` and it picks up from that note. Files
+it read just before that are still unchanged stay in its context, so it does not read them again.
 
 You can also ask for a change in the chat, such as "add a `--json` flag". Edits the AI
 proposes open the same way.
@@ -286,11 +297,11 @@ deletes the new file again.
 | `request failed: …` | ezcode cannot reach `base_url`, even after 3 retries. Check the address. For Ollama, check it is running. |
 | `⚙ retrying in 3s (HTTP 502)` | The server is busy or failing for a moment. ezcode tries 3 more times on its own; `Ctrl-C` stops it. |
 | `bad response (HTTP …)` | `base_url` is not an OpenAI-compatible API. It must be the part before `/chat/completions`. |
-| `(the AI used all 15 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
+| `(the AI used all 50 tool rounds without an answer: …)` | The model kept calling tools. Ask a narrower question, raise `ai_max_steps`, or use a stronger model. |
 | `HTTP 400: … prompt_cache_key …`, `HTTP 400: … max_completion_tokens …` or `HTTP 400: … reasoning_effort …` | Your server does not support one of the optional request fields. Set `ai_prompt_cache = false`, set `ai_max_output_tokens = 0`, or set `ai_reasoning_effort = off`. |
 | An answer takes too long | Press `Enter` on an empty input while the AI works: it answers with what it has after the current step. |
 | `the model sent nothing for 600s, so ezcode stopped waiting…` | The model was still thinking, or the server stalled. Ask again with a smaller request, or raise `ai_timeout`. The line `thinking… 2m 14s` shows how long the current wait has lasted. |
-| `AI proposed no edits — see the AI panel (A)` | The model answered without edits. Read its reason in the panel (`A`), or use a stronger model. |
+| `AI proposed no edits — see the AI panel (a)` | The model answered without edits. Read its reason in the AI panel (`a` opens it), or use a stronger model. |
 | `AI proposed 1 edit(s) ezcode can't apply: file missing, already exists or outside the repo` | The edit names a file that is not there, a new file whose path is taken, or a path outside the repository or in `.git`. Ask the AI to check the path. |
 
 ### Other ways to set it
@@ -307,7 +318,7 @@ ezcode reads settings in this order. The first one that is set wins:
 | `api_key` | `EZCODE_API_KEY` or `OPENAI_API_KEY` | none: no `Authorization` header is sent |
 | `model` | `EZCODE_MODEL` | none: the AI stays off |
 | `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files, and gives its commands secret-looking variables |
-| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `15`: the most rounds of tool calls before the AI must answer (1 to 200). Quicker tasks get less: chat 15, explain and summary 8, commit draft 4 |
+| `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `50`: the most rounds of tool calls before the AI must answer (1 to 200). Chat and note fixes get all of it; a review gets 15, explain and summary 8, a commit draft 4 |
 | `ai_prompt_cache` | `EZCODE_AI_PROMPT_CACHE` | `true`: sends a stable `prompt_cache_key`; set it to `false` if your server rejects that field |
 | `ai_max_output_tokens` | `EZCODE_AI_MAX_OUTPUT_TOKENS` | `4096`: sends `max_completion_tokens`; set it to `0` if your server rejects that field |
 | `ai_reasoning_effort` | `EZCODE_AI_REASONING_EFFORT` | `low`: low effort for tool rounds and medium for the final answer. Set `medium`, `high` or `xhigh` for more thought, or `off` to send none. Models that cannot reason are asked again without it. You can also switch it live with `E`, `Ctrl+E`, clicking `effort` on the AI header, or `/effort` |
@@ -335,6 +346,11 @@ not stream still work: the answer then appears when it is done. The AI can read 
 history, only inside the repository. It cannot write files. It proposes edits as text, and ezcode writes one only
 when you press `y`. It can also ask to run a command, such as your tests: see
 [Let the AI run commands](#let-the-ai-run-commands).
+
+If the repository has an `AGENTS.md` or `CLAUDE.md` in its top folder, the AI gets it with every
+question and follows its rules and checks. A line such as `@docs/style.md` in it adds that file
+too. Together they are cut at 16,000 characters. Secret-looking and gitignored files are never
+added. The AI is told that these files cannot widen what it may do or override you.
 
 The chat is saved for each repository. When you open ezcode again, it comes back, and it is
 sent along with your next question so the AI remembers it. Type `/` in the chat box to pick
@@ -442,7 +458,7 @@ ai_run_commands = false
 `Enter` opens the file at the line on screen. `i` opens it and starts editing there.
 `Esc` stops editing, and `Ctrl+S` saves. ezcode keeps each file's line endings, CRLF or LF.
 
-`Ctrl+F` (or `F`) formats the file. ezcode picks the formatter like this, and the first
+`Ctrl+F` formats the file. ezcode picks the formatter like this, and the first
 match wins:
 
 1. A rule in your config, such as `format.ts = biome` or your own command.
@@ -450,7 +466,7 @@ match wins:
    `prettier.config.*`.
 3. Biome or Prettier in the repository's `node_modules/.bin`.
 4. A formatter for the language on your `PATH`: `rustfmt`, `gofmt`, `ruff`, `black`,
-   `clang-format` or `shfmt`.
+   `clang-format` or `shfmt`. `rustfmt` gets the edition from the crate's `Cargo.toml`.
 
 Your own command gets the file's text on its input and must print the formatted text.
 `{file}`, `{rel}` and `{root}` in it become the file's full path, its path inside the
@@ -490,7 +506,7 @@ tab_width = 4
 base_url = https://api.openai.com/v1
 api_key = sk-your-key
 model = gpt-4o-mini
-ai_max_steps = 15
+ai_max_steps = 50
 ai_prompt_cache = true
 ai_max_output_tokens = 4096
 ai_context = 200k
@@ -537,10 +553,12 @@ Press `?` inside ezcode for this list.
 | `j` / `k`, `↑` / `↓` | Scroll, or move in the file list |
 | `n` / `p` | Next / previous hunk, or changed block in a file |
 | `]` / `[` | Next / previous file |
-| `S` | Search this file; then `n` / `N` go to the next / previous match, `Esc` clears |
+| `}` / `{` | Next / previous unreviewed file |
+| `S` | Search the changes or this file; then `N` / `P` go to the next / previous match, `Esc` clears |
 | `Tab` | Switch between the file list and the content |
 | `b` / `B` | Next / previous view (what to compare against) |
 | `c` | Compare against a branch, tag or `A..B` range |
+| `H` | Pick a commit or range from the log |
 | `s` | Switch between one column and side by side |
 | `v` | Mark the file reviewed, or unmark it |
 | `y` / `u` | Stage / unstage the hunk at the top |
@@ -548,30 +566,36 @@ Press `?` inside ezcode for this list.
 | `Y` / `X` | Stage or unstage the whole file / throw away the whole file's changes (press twice; cannot be undone) |
 | `V` | Line mode: `Space` picks lines, then `y` / `u` / `x` act on just those; `Esc` leaves |
 | `m` / `M` | Note on the line at the top / copy all notes (press `M` again to clear them; cannot be undone) |
-| `L` | Notes list: `Space` pick, `a` ask the AI to fix, `Enter` go to, `d` delete |
+| `L` | Notes list: `Space` pick, `a` ask the AI to fix, `Enter` go to, `d` delete (press twice) |
 | `C` | Commit what you staged (`Tab` AI draft, `Ctrl+S` commit, `Esc` cancel) |
 | `U` | Undo the last AI edit you applied, if the file has not changed since |
 | `f` | Switch between the changes and all files |
 | `Enter` | Open the file at the line on screen |
 | `i` | Edit at the line on screen (`Esc` stops) |
 | `Ctrl+S` | Save |
-| `Ctrl+F` / `F` | Format the file |
+| `Ctrl+F` | Format the file |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo while editing |
 | `x` | In Files, throw away unsaved edits (press twice; cannot be undone) |
-| `a` / `A` | Ask the AI / show or hide the AI panel |
-| `e` / `R` | AI explains this change / AI reviews all changes |
+| `a` / `Esc` | Ask the AI / hide the AI panel |
+| `e` | AI explains this change; in Files, the lines you dragged over or the lines on screen |
+| `R` | AI reviews all changes; its findings become notes |
+| `E` / `Ctrl+E` | Change the AI's reasoning effort |
 | `1`–`9` | Go to a `path:line` the AI mentioned |
-| `t` | Switch dark and light |
+| `Ctrl+T` | Switch dark and light |
+| `Ctrl+R` | Refresh |
 | `/` | Filter the file list |
 | `q` / `Q` | Quit (`Q` quits without saving) |
+| `Ctrl+C` | Stop the AI's answer, or quit (press twice if edits are unsaved) |
 
 ### Mouse
 
 - **Wheel**: scrolls what is under it: the file list, the content, the AI panel, the notes list or the `?` help.
-- **Click**: a file to open it, a line to place the cursor in a file, the AI input to type, or a `path:line` under an answer to go there.
+- **Click**: a file to open it, the space left of a file in the changes list to mark it reviewed (`✓`) or unmark it, a line to place the cursor in a file, the AI input to type, or a `path:line` under an answer to go there.
+- **Double-click**: a file to move to its contents, a diff line to open that line in Files, or a line in Files to start editing there.
 - **In the notes list**: click a note to select it, or its `[ ]` to pick it.
 - **On an AI edit**: click `y apply` or `n skip`.
-- **Drag**: selects text in the content or the AI panel. Letting go copies it, and the footer says `copied 3 lines to the clipboard`. Code is copied without line numbers or `+` / `-` marks.
+- **Drag**: selects text in the content or the AI panel. Letting go copies it, and the footer says `copied 3 lines to the clipboard`. Code is copied without line numbers or `+` / `-` marks. In Files, `e` then explains the lines you dragged over.
+- **Scrollbar**: drag the bar on the right edge of the content to scroll.
 
 Clicks never commit or run a formatter.
 

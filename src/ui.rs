@@ -33,7 +33,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             .min(total_w.saturating_sub(lw + 12));
         let [list, content, chat] = Layout::horizontal([
             Constraint::Length(lw),
-            Constraint::Min(10),
+            Constraint::Min(20),
             Constraint::Length(cw),
         ])
         .areas(body);
@@ -42,7 +42,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_chat(f, app, chat);
     } else {
         let [list, content] =
-            Layout::horizontal([Constraint::Length(lw), Constraint::Min(10)]).areas(body);
+            Layout::horizontal([Constraint::Length(lw), Constraint::Min(20)]).areas(body);
         draw_list(f, app, list);
         draw_content(f, app, content);
     }
@@ -65,6 +65,36 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if app.help && app.run_ask.is_none() {
         app.popup_rect = draw_help(f, &mut app.help_scroll, p);
+    }
+    // Show that other popups are waiting behind the active one.
+    let open = [
+        app.run_ask.is_some(),
+        app.commit_box.open,
+        app.trust.ask.is_some(),
+        !app.proposals.is_empty(),
+        app.notes_list.open,
+        app.log.open,
+        app.help,
+    ]
+    .iter()
+    .filter(|&&b| b)
+    .count();
+    let hidden = open.saturating_sub(1);
+    if hidden > 0 && f.area().height > 3 {
+        let fa = f.area();
+        let r = Rect::new(fa.width.saturating_sub(18), 1, 16.min(fa.width), 3);
+        f.render_widget(Clear, r);
+        f.render_widget(
+            Paragraph::new(format!(" +{hidden} more \n close one to see it "))
+                .block(
+                    Block::bordered()
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::new().fg(p.accent))
+                        .style(Style::new().bg(p.raised).fg(p.dim)),
+                )
+                .wrap(Wrap { trim: true }),
+            r,
+        );
     }
     if let Some(d) = app.drag {
         if d.active {
@@ -168,17 +198,24 @@ fn key_hints<'a>(pairs: &[(&'a str, &'a str)], pinned: usize, width: u16, p: &Pa
     let mut room =
         (width as usize).saturating_sub(1 + pairs[split..].iter().map(len).sum::<usize>());
     let mut shown: Vec<(&str, &str)> = vec![];
+    let mut truncated = false;
     for pair in &pairs[..split] {
         if len(pair) > room {
+            truncated = true;
             break;
         }
         room -= len(pair);
         shown.push(*pair);
     }
+    let shown_count = shown.len();
     shown.extend_from_slice(&pairs[split..]);
     let mut out = vec![Span::raw(" ")];
     for (i, (k, label)) in shown.iter().enumerate() {
         if i > 0 {
+            out.push(Span::styled("  ", Style::new().fg(p.mute)));
+        }
+        if truncated && i == shown_count {
+            out.push(Span::styled("…", Style::new().fg(p.mute)));
             out.push(Span::styled("  ", Style::new().fg(p.mute)));
         }
         out.push(Span::styled(*k, Style::new().fg(p.dim).bold()));
@@ -259,7 +296,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         } else {
             (format!("   {}", app.msg), p.warn)
         };
-        let cap = aw.saturating_sub(9 + 1 + disp_width(&hint)).max(8);
+        let cap = aw
+            .saturating_sub(disp_width(" compare ") + 1 + disp_width(&hint))
+            .max(8);
         Line::from(vec![
             Span::styled(" compare ", Style::new().fg(p.accent).bold()),
             Span::styled(tail_fit(&app.compare_input, cap), Style::new().fg(p.ink)),
@@ -294,7 +333,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(" search ", Style::new().fg(p.accent).bold()),
             Span::styled(app.search.clone(), Style::new().fg(p.ink)),
             Span::styled(
-                "   n / N next / previous match · Esc clears",
+                "   N / P next / previous match · Esc clears",
                 Style::new().fg(p.mute),
             ),
         ])
@@ -334,7 +373,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("C", "commit"),
                     ("i", "edit"),
                     ("a", "AI"),
-                    ("t", theme_lbl),
+                    ("Ctrl-T", theme_lbl),
                     ("?", "help"),
                     ("q", "quit"),
                 ],
@@ -346,13 +385,12 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 &[
                     ("j/k", "scroll"),
                     ("i", "edit"),
-                    ("F", "format"),
                     ("Ctrl-S", "save"),
                     ("n/p", "change"),
                     ("[/]", "file"),
                     ("f", "diff"),
                     ("a", "AI"),
-                    ("t", theme_lbl),
+                    ("Ctrl-T", theme_lbl),
                     ("?", "help"),
                     ("q", "quit"),
                 ],
@@ -413,7 +451,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
                 None => (String::new(), path.clone()),
             };
             let tone = if seen {
-                Style::new().fg(p.mute)
+                Style::new().fg(p.dim)
             } else {
                 Style::new().fg(p.ink)
             };
@@ -486,9 +524,10 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Content;
     let inner = area.inner(Margin::new(1, 1));
     app.content_rect = inner;
+    app.content_area = area;
     app.view_h = inner.height as usize;
     app.view_w = inner.width as usize;
-    let title = content_title(app, p);
+    let title = content_title(app, p, focused);
     let bstyle = if app.editing {
         Style::new().fg(p.ok)
     } else {
@@ -512,6 +551,25 @@ fn draw_content(f: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(lines).style(Style::new().bg(p.surface).fg(p.ink)),
         inner,
     );
+    // Right-border scrollbar: thumb sized/positioned by scroll fraction.
+    if h > 0 && app.content_len() > h {
+        let total = app.content_len();
+        let thumb_h = ((h * h) / total).max(1);
+        let track = h - thumb_h;
+        let thumb_y = if track == 0 {
+            0
+        } else {
+            app.scroll.min(total.saturating_sub(1)) * track / (total - 1)
+        };
+        let sx = area.x + area.width - 1;
+        for row in 0..h {
+            if let Some(cell) = f.buffer_mut().cell_mut((sx, inner.y + row as u16)) {
+                let thumb = row >= thumb_y && row < thumb_y + thumb_h;
+                cell.set_char(if thumb { '█' } else { '│' });
+                cell.set_style(Style::new().fg(p.mute).bg(p.surface));
+            }
+        }
+    }
     if app.editing
         && app.view == View::Files
         && let Some(o) = &app.open
@@ -557,17 +615,21 @@ fn content_pos(app: &App, p: &Palette) -> Option<Line<'static>> {
     if total == 0 {
         return None;
     }
-    let pct = ((app.scroll + 1).min(total) * 100) / total;
+    let pct = if total <= 1 {
+        100
+    } else {
+        app.scroll.min(total - 1) * 100 / (total - 1)
+    };
     Some(Line::styled(format!(" {pct}% "), Style::new().fg(p.mute)))
 }
 
-fn content_title(app: &App, p: &Palette) -> Line<'static> {
+fn content_title(app: &App, p: &Palette, focused: bool) -> Line<'static> {
     match app.view {
         View::Diff => match app.cur_diff() {
             Some(fd) => {
                 let mut s = vec![Span::styled(
                     format!(" {} ", fd.path),
-                    Style::new().fg(p.ink).bold(),
+                    Style::new().fg(if focused { p.ink } else { p.dim }).bold(),
                 )];
                 if let Some(o) = &fd.old_path {
                     s.push(Span::styled(
@@ -603,7 +665,7 @@ fn content_title(app: &App, p: &Palette) -> Line<'static> {
             Some(o) => {
                 let mut s = vec![Span::styled(
                     format!(" {} ", o.path),
-                    Style::new().fg(p.ink).bold(),
+                    Style::new().fg(if focused { p.ink } else { p.dim }).bold(),
                 )];
                 if o.buf.dirty {
                     s.push(Span::styled("[+] ", Style::new().fg(p.warn).bold()));
@@ -705,6 +767,24 @@ fn spans(
     if let Some((c, e)) = run_key {
         out.push(Span::styled(run, style(c, e)));
     }
+    let truncated = width > 0
+        && segs
+            .iter()
+            .flat_map(|(_, t)| t.chars())
+            .map(crate::editor::char_display_width)
+            .sum::<usize>()
+            > skip + width;
+    if truncated {
+        if taken < width {
+            out.push(Span::styled("…", Style::new().fg(fallback_fg).bg(bg)));
+        } else if let Some(last) = out.last_mut() {
+            let mut s = last.content.to_string();
+            if s.pop().is_some() {
+                s.push('…');
+                last.content = s.into();
+            }
+        }
+    }
     if taken < width {
         out.push(Span::styled(" ".repeat(width - taken), Style::new().bg(bg)));
     }
@@ -796,7 +876,10 @@ fn diff_lines(app: &App, h: usize, w: usize, p: &Palette) -> Vec<Line<'static>> 
                 let mut v = with_mark(v, mark);
                 if app.line.on && i == app.line.cursor {
                     for s in &mut v {
-                        s.style = s.style.add_modifier(Modifier::UNDERLINED);
+                        s.style = s
+                            .style
+                            .bg(p.hover)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                     }
                 }
                 Line::from(v)
@@ -1236,12 +1319,12 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
             ("g  G", "top / bottom"),
             ("h  l", "scroll sideways"),
             ("n  p", "next / previous hunk or change"),
-            ("]  [  J  K", "next / previous file"),
+            ("]  [", "next / previous file"),
             ("}  {", "next / previous unreviewed file"),
             ("Tab", "switch focus: list ↔ content"),
             ("f", "switch Diff ↔ Files"),
             ("/", "filter the file list"),
-            ("S", "search changes / file (n / N, Esc clears)"),
+            ("S", "search changes / file (N / P, Esc clears)"),
         ],
     ),
     (
@@ -1266,7 +1349,10 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("m", "note on the line at the top"),
             ("M", "copy all notes (twice: clear them)"),
-            ("L", "notes list: Space picks, a asks for edits"),
+            (
+                "L",
+                "notes list: Space picks, a asks for edits, d deletes (twice)",
+            ),
             ("C", "commit staged (Tab AI draft, Ctrl-S)"),
         ],
     ),
@@ -1274,8 +1360,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         "AI",
         &[
             ("a", "ask the AI in the chat panel"),
-            ("A", "show / hide the AI panel"),
-            ("e", "explain the current diff"),
+            (
+                "e",
+                "explain diff / selected file lines / visible file window",
+            ),
+            ("Esc", "hide the AI panel"),
             ("E  Ctrl-E", "cycle AI reasoning effort"),
             ("R", "review: findings become notes"),
             ("y  n  Esc", "apply / skip / stop an AI edit"),
@@ -1290,7 +1379,7 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
         &[
             ("i", "edit at the current line"),
             ("Ctrl-S", "save (runs the formatter if set)"),
-            ("Ctrl-F  F", "format with the repo's formatter"),
+            ("Ctrl-F", "format with the repo's formatter"),
             ("Ctrl-Z  Ctrl-Y", "undo / redo"),
             ("x", "Files: discard unsaved edits (twice)"),
             ("Esc", "leave Edit mode"),
@@ -1299,10 +1388,11 @@ const HELP: &[(&str, &[(&str, &str)])] = &[
     (
         "App",
         &[
-            ("t", "dark ↔ light theme"),
-            ("r", "refresh"),
+            ("Ctrl-T", "dark ↔ light theme"),
+            ("Ctrl-R", "refresh"),
             ("?", "this help"),
             ("q  Q", "quit / quit without saving"),
+            ("Ctrl-C", "quit (twice with unsaved edits), or stop the AI"),
         ],
     ),
 ];

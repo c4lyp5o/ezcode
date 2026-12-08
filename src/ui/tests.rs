@@ -274,15 +274,24 @@ fn edits_formats_and_saves_file() {
     app.trust.path = None; // session-only mode
     std::fs::write(d.join(".ezcode"), "format.txt = tr a-z A-Z\n").unwrap();
     app.key(KeyCode::Esc.into());
-    app.key(KeyCode::Char('r').into());
-    app.key(KeyCode::Char('F').into());
+    app.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char('r'),
+        ratatui::crossterm::event::KeyModifiers::CONTROL,
+    ));
+    app.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char('f'),
+        ratatui::crossterm::event::KeyModifiers::CONTROL,
+    ));
     assert!(app.trust.ask.is_some(), "new sig prompts in session mode");
     app.key(KeyCode::Char('n').into()); // skip this sig for session
-    app.key(KeyCode::Char('F').into());
+    app.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char('f'),
+        ratatui::crossterm::event::KeyModifiers::CONTROL,
+    ));
     assert!(app.trust.ask.is_none(), "same sig stays skipped");
     std::fs::write(d.join(".ezcode"), "format.txt = tr A-Z a-z\n").unwrap();
-    app.key(KeyCode::Char('r').into());
-    app.key(KeyCode::Char('F').into());
+    app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+    app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
     assert!(
         app.trust.ask.is_some(),
         "in-session .ezcode edit must re-prompt after refresh"
@@ -330,7 +339,10 @@ fn toggles_dark_and_light_theme() {
 
     let mut app = App::new(d.clone());
     assert_eq!(app.theme, ThemeMode::Dark);
-    app.key(ratatui::crossterm::event::KeyCode::Char('t').into());
+    app.key(ratatui::crossterm::event::KeyEvent::new(
+        ratatui::crossterm::event::KeyCode::Char('t'),
+        ratatui::crossterm::event::KeyModifiers::CONTROL,
+    ));
     assert_eq!(app.theme, ThemeMode::Light);
     let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
     t.draw(|f| draw(f, &mut app)).unwrap();
@@ -1088,12 +1100,12 @@ fn searches_the_diff_and_the_open_file() {
     assert_eq!(hits.len(), 2, "only the two added lines match");
     assert_eq!(app.scroll, hits[0]);
     assert!(app.msg.starts_with("match 1 of 2"), "{}", app.msg);
-    app.key(KeyCode::Char('n').into());
+    app.key(KeyCode::Char('N').into());
     assert_eq!(app.scroll, hits[1]);
-    app.key(KeyCode::Char('n').into());
+    app.key(KeyCode::Char('N').into());
     assert_eq!(app.scroll, hits[0]);
     assert!(app.msg.contains("(wrapped)"), "{}", app.msg);
-    app.key(KeyCode::Char('N').into());
+    app.key(KeyCode::Char('P').into());
     assert_eq!(app.scroll, hits[1]);
 
     let mut t = Terminal::new(TestBackend::new(120, 24)).unwrap();
@@ -1360,7 +1372,7 @@ fn stages_unstages_and_discards_single_lines() {
         app.msg
     );
 
-    key(&mut app, 'b');
+    app.key(KeyCode::Char('b').into());
     assert_eq!(app.base(), crate::git::Base::Staged);
     key(&mut app, 'V');
     key(&mut app, ' ');
@@ -1395,7 +1407,7 @@ fn stages_unstages_and_discards_single_lines() {
     );
 
     // Bracketed paste routes into compare, filter, search, note, and commit prompts
-    key(&mut app, 'B');
+    app.key(KeyCode::Char('B').into());
     assert_eq!(app.base(), crate::git::Base::Worktree);
     key(&mut app, 'c');
     app.paste("HEAD\n");
@@ -1407,7 +1419,8 @@ fn stages_unstages_and_discards_single_lines() {
     assert_eq!(app.filter, "brand");
     app.key(KeyCode::Esc.into());
 
-    key(&mut app, 'S');
+    app.key(KeyCode::Char('S').into());
+    assert!(app.searching);
     app.paste("two\n");
     assert_eq!(app.search_input, "two");
     app.key(KeyCode::Esc.into());
@@ -1578,6 +1591,82 @@ fn enter_makes_the_ai_answer_now() {
     let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
     assert_eq!(body["tool_choice"], "none");
     assert!(body.to_string().contains("asked you to answer now"));
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn answer_round_drops_tool_choice_when_the_server_refuses_it() {
+    use serde_json::json;
+    let d = std::env::temp_dir().join(format!("ezcode-tc-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    // as one real server answers: only "auto" is supported
+    let refuse = (
+        "400|application/json",
+        json!({"error": {"message": "only `\"auto\"` is supported for `tool_choice`. `\"none\"`, `\"required\"`, and named function choices are not currently supported"}}).to_string(),
+    );
+    let (url, seen) = fake_llm_rec(vec![
+        refuse,
+        sse(&[json!({"content": "Short answer."})]),
+        sse(&[json!({"content": "Second answer."})]),
+    ]);
+    let cfg = crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: "test".into(),
+        read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
+    };
+    let provider = crate::llm::ProviderOptions::default();
+    let ask = |cfg: crate::config::AiConfig| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::llm::spawn(
+            cfg,
+            d.clone(),
+            crate::git::Base::Worktree,
+            vec![json!({"role": "user", "content": "review"})],
+            tx,
+            crate::llm::Controls {
+                wrap: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                provider_options: provider.clone(),
+                ..Default::default()
+            },
+        );
+        let mut texts = vec![];
+        for ev in rx.iter() {
+            match ev {
+                crate::llm::Ev::Text(t) => texts.push(t),
+                crate::llm::Ev::Err(e) => texts.push(format!("error: {e}")),
+                crate::llm::Ev::Done(..) => break,
+                _ => {}
+            }
+        }
+        texts
+    };
+    assert_eq!(ask(cfg.clone()), vec!["Short answer."]);
+    // the next run on the same server does not send it again
+    assert_eq!(ask(cfg), vec!["Second answer."]);
+    let bodies: Vec<serde_json::Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["tool_choice"], "none");
+    assert!(bodies[1]["tool_choice"].is_null(), "retried without it");
+    assert!(
+        bodies[2]["tool_choice"].is_null(),
+        "remembered for this server"
+    );
+    assert!(bodies[1].to_string().contains("Do not call tools"));
     std::fs::remove_dir_all(&d).ok();
 }
 
@@ -1841,7 +1930,7 @@ fn mouse_reaches_list_chat_notes_and_popups() {
     assert_eq!(app.sel(), 1);
 
     // click the chat input to type, a ref to jump, elsewhere to leave
-    app.key(KeyCode::Char('A').into());
+    app.key(KeyCode::Char('a').into());
     app.chat.items = vec![crate::chat::Item::Assistant("see a.txt:2".into())];
     app.chat.refs = vec![("a.txt".into(), 2)];
     redraw(&mut app);
@@ -2042,6 +2131,7 @@ fn notes_deletion_keeps_picked_indices_and_renamed_secrets_hide_in_context() {
     app.notes_list.open = true;
     app.notes_list.picked.extend([0usize, 2usize]);
     app.notes_list.sel = 1;
+    app.key(KeyCode::Char('d').into());
     app.key(KeyCode::Char('d').into());
     assert_eq!(app.notes.len(), 2);
     let mut got: Vec<usize> = app.notes_list.picked.iter().copied().collect();
@@ -2250,16 +2340,16 @@ fn qol_whitespace_toggle_hunk_folding_and_cross_file_search() {
     assert!(app.msg.starts_with("match 1 of 1"), "{}", app.msg);
 
     // Next match hops into b.txt and auto-unfolds its matching hunk
-    app.key(KeyCode::Char('n').into());
+    app.key(KeyCode::Char('N').into());
     assert_eq!(app.cur_diff().unwrap().path, "b.txt");
     assert!(app.rows.len() > 1, "matching hunk in b.txt unfolded");
     assert!(app.msg.contains("in b.txt"), "{}", app.msg);
 
     // Next match wraps across changed files back to a.txt; `N` steps back to b.txt
-    app.key(KeyCode::Char('n').into());
+    app.key(KeyCode::Char('N').into());
     assert_eq!(app.cur_diff().unwrap().path, "a.txt");
     assert!(app.msg.contains("in a.txt"), "{}", app.msg);
-    app.key(KeyCode::Char('N').into());
+    app.key(KeyCode::Char('P').into());
     assert_eq!(app.cur_diff().unwrap().path, "b.txt");
 
     std::fs::remove_dir_all(&d).ok();
@@ -2616,7 +2706,7 @@ fn jump_unreviewed_code_block_spacing_and_idle_drag_buffer() {
         cr.y + 1,
     ));
     assert!(app.screen.is_none(), "screen released after mouse-up");
-    assert!(app.drag.is_some_and(|dr| !dr.active));
+    assert!(app.drag.is_none(), "selection highlight cleared on copy");
     t.draw(|f| draw(f, &mut app)).unwrap();
     assert!(
         app.screen.is_none(),
@@ -3332,9 +3422,12 @@ fn reasoning_effort_lever_cycles_by_keys_mouse_and_slash_menu() {
         context: 64_000,
     });
 
-    // `E` in normal mode opens the AI pane and advances off -> low.
+    // `Ctrl+E` in normal mode opens the AI pane and advances off -> low.
     let mut t = Terminal::new(TestBackend::new(140, 24)).unwrap();
-    app.key(KeyCode::Char('E').into());
+    app.key(ratatui::crossterm::event::KeyEvent::new(
+        KeyCode::Char('e'),
+        ratatui::crossterm::event::KeyModifiers::CONTROL,
+    ));
     assert!(app.chat.open);
     assert_eq!(
         app.chat
@@ -3564,4 +3657,476 @@ fn context_gauge_shows_how_full_the_window_is() {
     assert!(gauge(&mut app).starts_with("━━━━━─── 40k/64k "));
     app.chat_send("/clear".into());
     assert!(gauge(&mut app).starts_with("──────── ~0/64k "));
+}
+
+#[test]
+fn picked_lines_stay_with_their_file_and_never_leak_secrets() {
+    use ratatui::crossterm::event::{
+        KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let d = TempDir::new("picked");
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join(".env"), "API_TOKEN=SUPERSECRET\n").unwrap();
+    std::fs::write(d.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    sh(&d, &["add", "-f", ".env", "a.txt"]);
+    sh(&d, &["commit", "-qm", "init"]);
+
+    let mut app = App::new(d.path());
+    app.key(KeyCode::Char('f').into());
+    assert!(app.view == View::Files);
+    let open = |app: &mut App, name: &str| {
+        let i = app
+            .visible_all()
+            .iter()
+            .position(|&i| app.all[i] == name)
+            .unwrap();
+        app.select(i);
+    };
+    let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
+    let ev = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let pick = |app: &mut App, t: &mut Terminal<TestBackend>, r0: u16, r1: u16| {
+        t.draw(|f| draw(f, app)).unwrap();
+        let cr = app.content_rect;
+        app.mouse(ev(
+            MouseEventKind::Down(MouseButton::Left),
+            cr.x + 9,
+            cr.y + r0,
+        ));
+        t.draw(|f| draw(f, app)).unwrap();
+        app.mouse(ev(
+            MouseEventKind::Drag(MouseButton::Left),
+            cr.x + 10,
+            cr.y + r1,
+        ));
+        t.draw(|f| draw(f, app)).unwrap();
+        app.mouse(ev(
+            MouseEventKind::Up(MouseButton::Left),
+            cr.x + 10,
+            cr.y + r1,
+        ));
+    };
+
+    // picked lines are sent with their real line numbers
+    open(&mut app, "a.txt");
+    pick(&mut app, &mut t, 1, 2);
+    let ctx = app.chat_context();
+    assert!(ctx.contains("User selected a.txt lines 2-3"), "{ctx}");
+    assert!(
+        ctx.contains("    2| two") && ctx.contains("    3| three"),
+        "{ctx}"
+    );
+
+    // lines picked in a secret file are dropped when another file opens
+    open(&mut app, ".env");
+    pick(&mut app, &mut t, 0, 0);
+    assert!(app.picked_lines.is_some());
+    open(&mut app, "a.txt");
+    assert!(app.picked_lines.is_none(), "picked lines follow their file");
+    // and are never sent for another file, even if still held
+    app.picked_lines = Some((".env".into(), 0, vec!["API_TOKEN=SUPERSECRET".into()]));
+    let ctx = app.chat_context();
+    assert!(!ctx.contains("SUPERSECRET"), "secret leaked: {ctx}");
+    assert!(ctx.contains("User is reading a.txt"), "{ctx}");
+
+    // a drag past the pane edge stays inside the pane
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let cr = app.content_rect;
+    app.mouse(ev(
+        MouseEventKind::Down(MouseButton::Left),
+        cr.x + 9,
+        cr.y + 1,
+    ));
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    app.mouse(ev(MouseEventKind::Drag(MouseButton::Left), 0, 0));
+    let dr = app.drag.unwrap();
+    assert_eq!(dr.to, (cr.x, cr.y), "drag clamped to the content pane");
+    app.mouse(ev(MouseEventKind::Up(MouseButton::Left), 0, 0));
+}
+
+#[test]
+fn esc_hides_ai_panel_and_disarms_confirm_and_h_opens_log() {
+    use ratatui::crossterm::event::KeyCode;
+    let d = TempDir::new("escs");
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "a1\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), "a2\n").unwrap();
+
+    let mut app = App::new(d.path());
+    // Esc stops typing, then hides the AI panel
+    app.key(KeyCode::Char('a').into());
+    assert!(app.chat.open && app.chat.typing);
+    app.key(KeyCode::Esc.into());
+    assert!(app.chat.open && !app.chat.typing);
+    app.key(KeyCode::Esc.into());
+    assert!(!app.chat.open, "Esc hides the AI panel");
+
+    // x, Esc, x must not discard: Esc cancels the first press
+    app.key(KeyCode::Char('x').into());
+    assert!(app.msg.starts_with("press x again"), "{}", app.msg);
+    app.key(KeyCode::Esc.into());
+    app.key(KeyCode::Char('x').into());
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "a2\n");
+    app.key(KeyCode::Char('x').into());
+    assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "a1\n");
+
+    // H opens the commit picker; b and B step the base
+    app.key(KeyCode::Char('H').into());
+    assert!(app.log.open, "H opens the commit picker");
+    app.key(KeyCode::Esc.into());
+    assert!(!app.log.open);
+    app.key(KeyCode::Char('b').into());
+    let fwd = app.base();
+    app.key(KeyCode::Char('B').into());
+    assert_ne!(app.base(), fwd);
+    assert_eq!(app.base(), crate::git::Base::Worktree);
+}
+
+#[test]
+fn scrollbar_drag_releases_the_mouse() {
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let d = TempDir::new("sbar");
+    sh(&d, &["init", "-q"]);
+    let long: String = (1..=200).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(d.join("a.txt"), "x\n").unwrap();
+    std::fs::write(d.join("b.txt"), "y\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), &long).unwrap();
+    std::fs::write(d.join("b.txt"), "z\n").unwrap();
+
+    let mut app = App::new(d.path());
+    let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let ev = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let a = app.content_area;
+    let sx = a.x + a.width - 1;
+    app.mouse(ev(MouseEventKind::Down(MouseButton::Left), sx, a.y + 1));
+    assert!(app.drag.is_some_and(|dr| dr.scrollbar));
+    app.mouse(ev(
+        MouseEventKind::Drag(MouseButton::Left),
+        sx,
+        a.y + a.height - 2,
+    ));
+    assert!(app.scroll > 0, "dragging the thumb scrolls");
+    app.mouse(ev(
+        MouseEventKind::Up(MouseButton::Left),
+        sx,
+        a.y + a.height - 2,
+    ));
+    assert!(app.drag.is_none(), "mouse-up ends the scrollbar drag");
+
+    // the next click reaches the file list
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let before = app.sel();
+    let r = app.list_rect;
+    let other = 1 - before;
+    app.mouse(ev(
+        MouseEventKind::Down(MouseButton::Left),
+        r.x + 3,
+        r.y + 1 + other as u16,
+    ));
+    assert_eq!(
+        app.sel(),
+        other,
+        "click after a scrollbar drag is not swallowed"
+    );
+}
+
+#[test]
+fn double_click_opens_and_edits_and_triple_click_does_nothing_more() {
+    use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let d = TempDir::new("dclick");
+    sh(&d, &["init", "-q"]);
+    let body: String = (1..=30).map(|i| format!("l{i}\n")).collect();
+    std::fs::write(d.join("a.txt"), &body).unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), body.replace("l20\n", "L20\n")).unwrap();
+
+    let mut app = App::new(d.path());
+    let mut t = Terminal::new(TestBackend::new(110, 20)).unwrap();
+    let down = |col, row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let up = |col, row| MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let click = |app: &mut App, t: &mut Terminal<TestBackend>, col, row| {
+        t.draw(|f| draw(f, app)).unwrap();
+        app.mouse(down(col, row));
+        t.draw(|f| draw(f, app)).unwrap();
+        app.mouse(up(col, row));
+    };
+
+    // double-click a file in the list moves focus to its contents
+    t.draw(|f| draw(f, &mut app)).unwrap();
+    let r = app.list_rect;
+    click(&mut app, &mut t, r.x + 4, r.y + 1);
+    assert!(app.focus == Focus::List);
+    click(&mut app, &mut t, r.x + 4, r.y + 1);
+    assert!(app.focus == Focus::Content, "double-click a file shows it");
+
+    // double-click the `+L20` diff line opens that line in Files
+    let row = app
+        .rows
+        .iter()
+        .position(|r| {
+            matches!(r, Row::Line(h, l)
+                if app.cur_diff().unwrap().hunks[*h].lines[*l].new == Some(20)
+                    && app.cur_diff().unwrap().hunks[*h].lines[*l].kind == Kind::Add)
+        })
+        .unwrap();
+    let cr = app.content_rect;
+    let y = cr.y + (row - app.scroll) as u16;
+    click(&mut app, &mut t, cr.x + 20, y);
+    assert!(app.view == View::Diff, "one click stays in Diff");
+    click(&mut app, &mut t, cr.x + 20, y);
+    assert!(
+        app.view == View::Files,
+        "double-click opens the line in Files"
+    );
+    assert_eq!(app.open.as_ref().unwrap().buf.row, 19);
+    assert!(!app.editing);
+
+    // a third click is a fresh single click, not another double-click
+    click(&mut app, &mut t, cr.x + 20, y);
+    assert!(!app.editing, "triple-click does nothing more");
+
+    // double-click a line in Files starts editing there
+    let cr = app.content_rect;
+    let y = cr.y + 2;
+    let target = app.scroll + 2;
+    click(&mut app, &mut t, cr.x + 9, y);
+    click(&mut app, &mut t, cr.x + 9, y);
+    assert!(app.editing, "double-click in Files starts editing");
+    assert_eq!(app.open.as_ref().unwrap().buf.row, target);
+}
+
+#[test]
+fn stray_ctrl_keys_do_nothing_and_ctrl_c_guards_unsaved_edits() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let d = TempDir::new("ctrlk");
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "a1\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    std::fs::write(d.join("a.txt"), "a2\n").unwrap();
+
+    let mut app = App::new(d.path());
+    // Ctrl keys with no job in Diff never run their plain letter's job
+    let split = app.split;
+    app.key(ctrl('s'));
+    assert_eq!(app.split, split, "Ctrl-S in Diff does not toggle split");
+    app.key(ctrl('f'));
+    assert!(
+        app.view == View::Diff,
+        "Ctrl-F in Diff does not switch view"
+    );
+    app.key(ctrl('h'));
+    assert!(!app.log.open && app.hscroll == 0, "Ctrl-H does nothing");
+    app.key(KeyCode::Char('S').into());
+    assert!(app.searching, "S starts a search");
+    app.key(KeyCode::Esc.into());
+
+    // Ctrl-C quits at once without unsaved edits
+    app.key(ctrl('c'));
+    assert!(app.quit);
+
+    // with unsaved edits it asks first; another key cancels the ask
+    let mut app = App::new(d.path());
+    app.key(KeyCode::Char('f').into());
+    app.key(KeyCode::Char('i').into());
+    app.key(KeyCode::Char('z').into());
+    app.key(KeyCode::Esc.into());
+    assert!(app.is_dirty());
+    app.key(ctrl('c'));
+    assert!(!app.quit && app.msg.contains("Ctrl-C again"), "{}", app.msg);
+    app.key(KeyCode::Char('j').into());
+    app.key(ctrl('c'));
+    assert!(!app.quit, "j cancelled the first Ctrl-C");
+    app.key(ctrl('c'));
+    assert!(app.quit, "a second Ctrl-C quits");
+}
+
+#[test]
+fn edit_results_reach_the_ai_and_applied_edits_are_formatted() {
+    use ratatui::crossterm::event::KeyCode;
+    let d = TempDir::new("editres");
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(d.join("b.txt"), "x\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    // a formatter from the user's own config needs no repository trust
+    let mut app = App::new(d.path());
+    app.cfg.format_on_save = true;
+    app.cfg.formatters.insert("txt".into(), "tr a-z A-Z".into());
+    let edit = |path: &str, old: &str, new: &str| {
+        (
+            crate::propose::Proposal {
+                path: path.into(),
+                note: None,
+                old: old.into(),
+                new: new.into(),
+            },
+            None,
+        )
+    };
+    app.proposals = vec![
+        edit("a.txt", "two\n", "three\n"),
+        edit("b.txt", "x\n", "y\n"),
+        edit("a.txt", "missing\n", "z\n"),
+    ];
+    app.key(KeyCode::Char('y').into());
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "ONE\nTHREE\n"
+        );
+        assert!(app.msg.contains("formatted"), "{}", app.msg);
+    }
+    app.key(KeyCode::Char('n').into());
+    app.key(KeyCode::Char('y').into());
+    assert_eq!(app.edit_results.len(), 3, "{:?}", app.edit_results);
+    assert!(app.edit_results[0].starts_with("applied edit to a.txt"));
+    assert_eq!(app.edit_results[1], "the user skipped the edit to b.txt");
+    assert!(app.edit_results[2].starts_with("could not apply the edit to a.txt"));
+    #[cfg(not(windows))]
+    {
+        app.key(KeyCode::Char('U').into());
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert_eq!(
+            app.edit_results.last().unwrap(),
+            "the user undid the applied edit to a.txt"
+        );
+    }
+
+    // the next request carries them once, then they are cleared
+    let (url, seen) = fake_llm_rec(vec![sse(&[serde_json::json!({"content": "ok"})])]);
+    app.chat.cfg = Some(crate::config::AiConfig {
+        base_url: url,
+        api_key: "k".into(),
+        model: "m".into(),
+        read_secrets: false,
+        max_steps: 3,
+        prompt_cache: true,
+        max_output_tokens: None,
+        reasoning_effort: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
+    });
+    std::fs::write(d.join("AGENTS.md"), "Rule: never leak secrets.\n").unwrap();
+    app.chat_send("what now?".into());
+    let start = std::time::Instant::now();
+    while app.chat.busy && start.elapsed().as_secs() < 10 {
+        app.chat_poll();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let body = seen.lock().unwrap().join("\n");
+    assert!(
+        body.contains("[Edit results since your last answer]"),
+        "{body}"
+    );
+    assert!(
+        body.contains("- the user skipped the edit to b.txt"),
+        "{body}"
+    );
+    assert!(
+        body.contains("Rule: never leak secrets."),
+        "project instructions sent"
+    );
+    assert!(
+        body.contains("Engineering judgement"),
+        "judgement rules sent"
+    );
+    assert!(app.edit_results.is_empty());
+}
+
+#[test]
+fn progress_note_carries_into_the_next_message() {
+    let d = TempDir::new("progress");
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("a.txt"), "a\n").unwrap();
+    sh(&d, &["add", "."]);
+    sh(&d, &["commit", "-qm", "init"]);
+    let mut app = App::new(d.path());
+    let first = "Out of rounds.\n@@@ PROGRESS\ndone: fixed esc\nnext: scrollbar test\n@@@ END";
+    let (url, seen) = fake_llm_rec(vec![
+        sse(&[serde_json::json!({ "content": first })]),
+        sse(&[serde_json::json!({"content": "All done."})]),
+    ]);
+    app.chat.cfg = Some(crate::config::AiConfig {
+        base_url: url,
+        api_key: "k".into(),
+        model: "m".into(),
+        read_secrets: false,
+        max_steps: 50,
+        prompt_cache: true,
+        max_output_tokens: None,
+        reasoning_effort: None,
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: 64_000,
+    });
+    let wait = |app: &mut App| {
+        let start = std::time::Instant::now();
+        while app.chat.busy && start.elapsed().as_secs() < 10 {
+            app.chat_poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    app.chat_send("fix the tests".into());
+    wait(&mut app);
+    assert_eq!(
+        app.progress.as_deref(),
+        Some("done: fixed esc\nnext: scrollbar test")
+    );
+    assert!(
+        app.chat
+            .items
+            .iter()
+            .any(|i| matches!(i, crate::chat::Item::Info(t) if t.starts_with("progress saved")))
+    );
+    app.chat_send("continue".into());
+    wait(&mut app);
+    let bodies = seen.lock().unwrap().clone();
+    assert!(
+        bodies[0].contains("rounds of tool calls.")
+            && bodies[0].contains("Budget for this request: 50"),
+        "chat gets the work budget"
+    );
+    assert!(
+        bodies[1].contains(
+            "[Your progress note from your last answer]\\ndone: fixed esc\\nnext: scrollbar test"
+        ),
+        "{}",
+        bodies[1]
+    );
+    assert!(app.progress.is_none(), "a finished answer leaves no note");
 }

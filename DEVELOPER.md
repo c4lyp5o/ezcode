@@ -39,17 +39,35 @@ Unit tests live next to the code they test; the screen tests are in `src/ui/test
 
 ## Measure the AI
 
-This runs the AI review on six small repositories (planted bugs, an injection attempt and
-a clean change), using the model in
+This runs the AI review on nine small repositories (planted bugs, an injection attempt, a
+test changed to match a bug, a break of the repository's own `AGENTS.md` rule, the same change
+without that `AGENTS.md`, and a clean change), using the model in
 your config. It costs a few requests, so normal `cargo test` and CI skip it.
 
 ```bash
-cargo test --release -- --ignored eval --nocapture
+cargo test --release -- --ignored eval_review --nocapture
 ```
 
-You should see a table of cases, then a line such as `found 5/5 planted bugs, 0 false
-alarm(s)`. Each case also shows input, output and cached tokens when the provider reports them. Each run is added to `target/eval-history.tsv`. Run it before and after you
+You should see a table of cases, then a line such as `found 7/7 planted bugs, 0 false
+alarm(s)`. Each case also shows input, output and cached tokens when the provider reports them, and the notes the AI wrote. Each run is added to `target/eval-history.tsv`. Run it before and after you
 change a prompt or a tool, and compare.
+
+A second eval measures the AI doing work. Each case is a small Python repository with failing
+tests: a bug in the code, a test left stale by an intended change, two bugs in two files, a
+fix that the repository's `AGENTS.md` says needs a `CHANGELOG.md` line, and the two bugs again
+with one round of tool calls per request, so the AI has to stop, leave a progress note and pick
+up on `continue`. It needs `python3`.
+
+```bash
+cargo test --release -- --ignored eval_work --nocapture
+```
+
+The AI may run `python3 -m unittest`; every other command is declined. After each answer the
+eval applies its edits and runs the tests. If they still fail, it sends `continue` with the edit
+results and the AI's progress note, up to three requests. You should see a table of cases, then
+a line such as `solved 5/5 tasks`, with one line per request showing its rounds, edits, progress note and test result. A case fails if the tests still fail, if the AI changed a file
+the right fix leaves alone (such as the test, when the code is wrong), or if it skipped a file the
+repository's rules ask for. Each run is added to `target/eval-work-history.tsv`.
 
 ## Code layout
 
@@ -79,10 +97,12 @@ change a prompt or a tool, and compare.
 | `src/memory.rs` | Repository AI memory, note parsing and compacted turn summaries |
 | `src/memory/store.rs` | Shared memory lock, atomic state writes and chat checkpoint recovery |
 | `src/notes.rs` | Review notes: saved in the git folder, Markdown export, OSC 52 clipboard |
+| `src/project.rs` | The repository's `AGENTS.md` / `CLAUDE.md`, with `@path` includes, for the AI's system prompt |
 | `src/propose.rs` | AI edit proposals: prompt, `@@@ EDIT` parser, apply-once that keeps CRLF |
 | `src/run.rs` | Commands the AI asks to run: shell-free parsing, the `ai_commands` allowlist, running with a time limit, which passing commands count as checks worth remembering |
 | `src/run/policy.rs` | Commands refused before the user is asked: paths outside the repo, secret files, destructive commands, options and variables that run other programs, containers the AI did not start |
 | `src/eval.rs` | Live eval of the AI review (ignored by default) |
+| `src/eval_work.rs` | Live eval of the AI fixing failing tests over several requests (ignored by default) |
 | `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (15) tool rounds, then an answer round, with history and tool-output limits sized to `ai_context` |
 | `src/tools.rs` | The AI's read-only tools, kept inside the repository |
 

@@ -213,7 +213,7 @@ impl App {
                 self.clamp();
                 let n = hits.iter().position(|&r| r == pick).unwrap_or(0) + 1;
                 self.msg = format!(
-                    "match {n} of {} — n / N next / previous, Esc clears",
+                    "match {n} of {} — N / P next / previous, Esc clears",
                     hits.len()
                 );
                 return;
@@ -244,7 +244,7 @@ impl App {
                         let n = if forward { 1 } else { new_hits.len() };
                         let path = self.files[fi].path.clone();
                         self.msg = format!(
-                            "match {n} of {} in {path} — n / N next / previous, Esc clears",
+                            "match {n} of {} in {path} — N / P next / previous, Esc clears",
                             new_hits.len()
                         );
                         return;
@@ -272,7 +272,7 @@ impl App {
             self.clamp();
             let n = hits.iter().position(|&r| r == pick).unwrap_or(0) + 1;
             self.msg = format!(
-                "match {n} of {} (wrapped) — n / N next / previous, Esc clears",
+                "match {n} of {} (wrapped) — N / P next / previous, Esc clears",
                 hits.len()
             );
             return;
@@ -319,7 +319,7 @@ impl App {
         let n = hits.iter().position(|&r| r == pick).unwrap_or(0) + 1;
         let wrap = if wrapped { " (wrapped)" } else { "" };
         self.msg = format!(
-            "match {n} of {}{wrap} — n / N next / previous, Esc clears",
+            "match {n} of {}{wrap} — N / P next / previous, Esc clears",
             hits.len()
         );
     }

@@ -235,7 +235,7 @@ impl App {
     }
 
     /// Describe what the user is looking at, attached to each question.
-    pub(super) fn chat_context(&self) -> String {
+    pub(crate) fn chat_context(&self) -> String {
         let mut s = self.describe_view();
         if s.len() > 4000 {
             let mut end = 4000;
@@ -328,15 +328,31 @@ impl App {
                         ));
                         return s;
                     }
-                    let end = (self.scroll + self.view_h).min(o.buf.lines.len());
-                    s.push_str(&format!(
-                        "User is reading {} lines {}-{}:\n",
-                        o.path,
-                        (self.scroll + 1).min(end.max(1)),
-                        end
-                    ));
-                    for (i, line) in o.buf.lines.iter().enumerate().take(end).skip(self.scroll) {
-                        s.push_str(&format!("{:>5}| {}\n", i + 1, git::clean(line)));
+                    // lines picked with the mouse in this same file take priority over the window
+                    if let Some((_, start, lines)) =
+                        self.picked_lines.as_ref().filter(|(p, ..)| *p == o.path)
+                    {
+                        s.push_str(&format!(
+                            "User selected {} lines {}-{}:\n",
+                            o.path,
+                            start + 1,
+                            start + lines.len()
+                        ));
+                        for (i, line) in lines.iter().enumerate() {
+                            s.push_str(&format!("{:>5}| {}\n", start + i + 1, git::clean(line)));
+                        }
+                    } else {
+                        let end = (self.scroll + self.view_h).min(o.buf.lines.len());
+                        s.push_str(&format!(
+                            "User is reading {} lines {}-{}:\n",
+                            o.path,
+                            (self.scroll + 1).min(end.max(1)),
+                            end
+                        ));
+                        for (i, line) in o.buf.lines.iter().enumerate().take(end).skip(self.scroll)
+                        {
+                            s.push_str(&format!("{:>5}| {}\n", i + 1, git::clean(line)));
+                        }
                     }
                 }
             }
@@ -451,6 +467,7 @@ impl App {
         }
         let prompt = match text.as_str() {
             "/clear" => {
+                self.progress = None;
                 match memory::clear_chat(&self.root, self.chat.saved_revision) {
                     Ok(latest) => self.memory = latest,
                     Err(e) => {
@@ -472,15 +489,16 @@ impl App {
                 return;
             }
             "/review" => llm::REVIEW_PROMPT.to_string(),
+            "/explain" if self.view == View::Files => "Explain what the code I'm looking at does (the lines I selected, if any), then point out anything suspicious. Keep it short.".to_string(),
             "/explain" => "Explain what the change I'm looking at does and why it likely was made, then point out anything suspicious. Keep it short.".to_string(),
             "/summary" => "Summarize all current changes in plain words: what was done, grouped by intent, and which files matter most.".to_string(),
             _ => text.clone(),
         };
         // tool-round budgets by task; ai_max_steps is the ceiling
         let steps = match text.as_str() {
-            "/review" => usize::MAX,
+            "/review" => llm::REVIEW_STEPS,
             "/explain" | "/summary" => 8,
-            _ => 15,
+            _ => llm::DEFAULT_MAX_STEPS,
         };
         self.chat_request_with_notes(text, prompt, steps, declared_notes);
     }
@@ -518,17 +536,40 @@ impl App {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // chat and note fixes carry on the task: they get what became of the AI's edits, so
+        // it never assumes one was applied, and its progress note; quick tasks leave them
+        let task = steps >= llm::DEFAULT_MAX_STEPS;
+        // what became of the edits the AI proposed, so it never assumes one was applied
+        let results = if !task || self.edit_results.is_empty() {
+            String::new()
+        } else {
+            let lines: Vec<String> = self
+                .edit_results
+                .drain(..)
+                .map(|r| format!("- {r}"))
+                .collect();
+            format!(
+                "\n\n[Edit results since your last answer]\n{}",
+                lines.join("\n")
+            )
+        };
+        let progress = task
+            .then(|| self.progress.take())
+            .flatten()
+            .map(|p| format!("\n\n[Your progress note from your last answer]\n{p}"))
+            .unwrap_or_default();
         let ask = format!(
-            "{prompt}\n\n(Budget for this request: {budget} rounds of tool calls.){}",
+            "{prompt}\n\n(Budget for this request: {budget} rounds of tool calls.){results}{progress}{}",
             self.chat_context()
         );
         msgs.push(json!({"role": "user", "content": ask}));
-        llm::trim_prior_turns(&mut msgs);
+        llm::trim_prior_turns_fresh(&mut msgs, &self.root);
         let sys = llm::system_prompt(
             &repo,
             &self.branch,
             &self.memory.prompt_block(),
             cfg.run_commands,
+            &crate::project::prompt_block_for(&self.root),
         );
         if msgs.first().and_then(|m| m["role"].as_str()) == Some("system") {
             msgs[0]["content"] = json!(sys);

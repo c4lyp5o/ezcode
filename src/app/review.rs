@@ -191,6 +191,18 @@ impl App {
             }
             KeyCode::Char('d') if n > 0 => {
                 let removed = self.notes_list.sel;
+                let armed = self.confirm.as_ref().is_some_and(|(p, h)| {
+                    p == &format!("d\0{removed}") && h == &"\0notes-list".to_string()
+                });
+                if !armed {
+                    self.confirm_twice(
+                        'd',
+                        (removed.to_string().as_str(), "\0notes-list"),
+                        "delete this note",
+                    );
+                    return;
+                }
+                self.confirm = None;
                 self.notes.remove(removed);
                 self.notes_list.picked = self
                     .notes_list
@@ -213,7 +225,7 @@ impl App {
                 self.jump_to_note(&note);
             }
             KeyCode::Char('a') if n > 0 => self.ask_fix(),
-            _ => {}
+            _ => self.msg = "no action for that key — ? for help".into(),
         }
     }
 
@@ -276,7 +288,7 @@ impl App {
         self.notes_list.open = false;
         self.notes_list.picked.clear();
         self.fixing = Some(sent.clone());
-        self.chat_request(shown, propose::prompt(&sent), 12);
+        self.chat_request(shown, propose::prompt(&sent), llm::DEFAULT_MAX_STEPS);
         if !self.chat.busy {
             self.fixing = None;
         } else {
@@ -295,13 +307,20 @@ impl App {
                     self.commit_box.input = draft;
                     self.msg = "AI draft ready — edit it, then Ctrl+S commits".into();
                 }
-                (true, None) => self.msg = "AI gave no message — see the AI panel (A)".into(),
+                (true, None) => self.msg = "AI gave no message — see the AI panel (a)".into(),
                 _ => {}
             }
             return;
         }
         if !ok {
             return;
+        }
+        self.progress = memory::parse_progress(&text);
+        if self.progress.is_some() {
+            self.chat.items.push(Item::Info(
+                "progress saved — the AI picks it up from your next message, such as \"continue\""
+                    .into(),
+            ));
         }
         let root = self.root.clone();
         self.proposal_scroll = 0;
@@ -343,7 +362,7 @@ impl App {
         } else if added > 0 {
             self.msg = format!("AI added {added} note(s) — L to pick what it should fix");
         } else if sent.is_some() {
-            self.msg = "AI proposed no edits — see the AI panel (A)".into();
+            self.msg = "AI proposed no edits — see the AI panel (a)".into();
         }
     }
 
@@ -410,7 +429,7 @@ impl App {
                 self.proposal_scroll = 0;
                 let (p, note) = self.proposals.remove(0);
                 self.msg = match self.apply_proposal(&p) {
-                    Ok((before, after)) => {
+                    Ok((before, after, formatted)) => {
                         if self.ai_undo.len() >= 10 {
                             self.ai_undo.remove(0);
                         }
@@ -425,24 +444,42 @@ impl App {
                             }
                         }
                         self.reload_keep_scroll();
-                        if p.is_new_file() {
-                            format!("created {} — U undoes it", p.path)
+                        let what = if p.is_new_file() {
+                            "created"
                         } else {
-                            format!("applied edit to {} — U undoes it", p.path)
-                        }
+                            "applied edit to"
+                        };
+                        let fmt = if formatted { ", formatted" } else { "" };
+                        self.edit_results.push(format!("{what} {}{fmt}", p.path));
+                        format!("{what} {}{fmt} — U undoes it", p.path)
                     }
-                    Err(e) => e,
+                    Err(e) => {
+                        self.edit_results
+                            .push(format!("could not apply the edit to {}: {e}", p.path));
+                        e
+                    }
                 };
             }
             KeyCode::Char('n') => {
                 self.proposal_scroll = 0;
-                self.proposals.remove(0);
+                let (p, _) = self.proposals.remove(0);
+                self.edit_results
+                    .push(format!("the user skipped the edit to {}", p.path));
             }
             KeyCode::Esc => {
+                if self.proposals.is_empty() {
+                    return;
+                }
                 self.proposal_scroll = 0;
-                self.proposals.clear();
+                for (p, _) in self.proposals.drain(..) {
+                    self.edit_results.push(format!(
+                        "the user stopped before reviewing the edit to {}",
+                        p.path
+                    ));
+                }
+                self.msg = "cleared all AI proposals — Esc again to close".into();
             }
-            _ => {}
+            _ => self.msg = "no action for that key — ? for help".into(),
         }
     }
 
@@ -481,11 +518,17 @@ impl App {
             }
         }
         self.reload_keep_scroll();
+        self.edit_results
+            .push(format!("the user undid the applied edit to {path}"));
         self.msg = format!("undid the AI edit to {path}");
     }
 
-    /// Write one AI edit; returns the file's text before (None for a new file) and after.
-    pub(super) fn apply_proposal(&self, p: &Proposal) -> Result<(Option<String>, String), String> {
+    /// Write one AI edit; returns the file's text before (None for a new file), the text
+    /// written, and whether the repository's formatter ran on it.
+    pub(super) fn apply_proposal(
+        &self,
+        p: &Proposal,
+    ) -> Result<(Option<String>, String, bool), String> {
         if p.is_new_file() {
             let full = tools::new_file_path(&self.root, &p.path)?;
             let mut text = p.new.clone();
@@ -502,7 +545,8 @@ impl App {
                 .open(&full)
                 .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))
                 .map_err(|e| format!("could not create {}: {e}", p.path))?;
-            return Ok((None, text));
+            let (text, formatted) = self.format_applied(&p.path, &full, text);
+            return Ok((None, text, formatted));
         }
         if self.is_dirty() && self.open.as_ref().is_some_and(|o| o.path == p.path) {
             return Err(format!("{} has unsaved edits — save first", p.path));
@@ -512,6 +556,20 @@ impl App {
         let content = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", p.path))?;
         let updated = propose::apply_to(&content, p)?;
         std::fs::write(&full, &updated).map_err(|e| format!("could not write {}: {e}", p.path))?;
-        Ok((Some(content), updated))
+        let (updated, formatted) = self.format_applied(&p.path, &full, updated);
+        Ok((Some(content), updated, formatted))
+    }
+
+    /// Run the repository's formatter on a file an AI edit just wrote, when formatting on
+    /// save is on and the formatter needs no new trust; a formatter that fails leaves the
+    /// edit as written. Returns the file's text and whether it was formatted.
+    fn format_applied(&self, rel: &str, full: &std::path::Path, text: String) -> (String, bool) {
+        if !self.cfg.format_on_save || !matches!(self.gate(rel), Gate::Run) {
+            return (text, false);
+        }
+        match crate::fmt::format_buffer(&self.root, rel, &text, &self.cfg) {
+            Ok((out, _)) if out != text && std::fs::write(full, &out).is_ok() => (out, true),
+            _ => (text, false),
+        }
     }
 }

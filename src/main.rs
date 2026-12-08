@@ -4,12 +4,15 @@ mod config;
 mod editor;
 #[cfg(test)]
 mod eval;
+#[cfg(test)]
+mod eval_work;
 mod fmt;
 mod git;
 mod hl;
 mod llm;
 mod memory;
 mod notes;
+mod project;
 mod propose;
 mod run;
 mod theme;
