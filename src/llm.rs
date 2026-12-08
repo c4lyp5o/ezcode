@@ -2250,7 +2250,7 @@ fn check_edits(
         lacks.push_str(&format!("\nnote: {n}"));
     }
     format!(
-        "{report}\n[ran in a temporary copy with these edits applied; the user's files are unchanged]\n{applied}{lacks}"
+        "{report}\n[ran in a temporary copy with these edits applied; the user's files are unchanged]\n{applied}{lacks}\nThese edits are not applied anywhere: to propose them, put the same @@@ EDIT blocks in your answer."
     )
 }
 

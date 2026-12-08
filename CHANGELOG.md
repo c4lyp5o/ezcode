@@ -35,6 +35,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ### Fixed
 - AI edits to lines holding a `<tool_result>` tag now apply. ezcode shows that tag to the AI in an escaped form, so it cannot end a tool result early, and an edit the AI copied from what it read never matched the file.
+- When an AI edit does not match the file, the AI is told where the closest match starts and the first line that differs, so it copies the right text instead of guessing again. After a passing check, it is told that checked edits are not kept and must still be proposed in its answer.
 - `rustfmt` now formats edition 2024 code, such as `if let … &&` chains, by passing the crate's edition.
 - When the AI runs out of tool rounds, or you ask it to answer now, it answers on servers that accept only `"auto"` for `tool_choice`. Before, the request failed with `HTTP 400: only "auto" is supported for tool_choice`.
 - A tool call with malformed arguments no longer breaks the rest of the request. Strict servers refused the whole history with `HTTP 400: arguments must be valid JSON`; ezcode now sends that call back with empty arguments, and the AI is still told it did not run.

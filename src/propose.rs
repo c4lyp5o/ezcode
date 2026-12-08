@@ -212,7 +212,58 @@ fn apply_as_written(content: &str, p: &Proposal) -> Result<String, String> {
             }
         }
     }
-    Err(format!("{}: the lines to replace were not found", p.path))
+    Err(format!(
+        "{}: the lines to replace were not found{}",
+        p.path,
+        nearest(&lines, &want)
+    ))
+}
+
+/// Where the old text comes closest to the file, so a model can copy the right text
+/// instead of guessing: the window holding the most of its lines (ignoring indentation),
+/// and the first line in it that differs.
+fn nearest(lines: &[&str], want: &[&str]) -> String {
+    let show = |l: &str| {
+        let l = l.trim();
+        match l.char_indices().nth(160) {
+            Some((i, _)) => format!("{}…", &l[..i]),
+            None => l.to_string(),
+        }
+    };
+    let same = |a: &str, b: &str| a.trim() == b.trim();
+    // models usually start right and go wrong partway: rank by the matching lines at the
+    // start, then by matching lines in all
+    let at_line = |i: usize, k: usize| lines.get(i + k).is_some_and(|l| same(l, want[k]));
+    let best = (0..lines.len())
+        .map(|i| {
+            let lead = (0..want.len()).take_while(|&k| at_line(i, k)).count();
+            let hits = (0..want.len())
+                .filter(|&k| !want[k].trim().is_empty() && at_line(i, k))
+                .count();
+            (lead, hits, i)
+        })
+        .max_by_key(|&(lead, hits, i)| (lead, hits, std::cmp::Reverse(i)))
+        .map(|(_, hits, i)| (hits, i));
+    let Some((hits, at)) = best.filter(|&(hits, _)| hits > 0) else {
+        return format!(
+            "; no line of the file matches any of its lines. Its first line is `{}`: re-read the file and copy the lines exactly",
+            show(want[0])
+        );
+    };
+    let Some(k) = (0..want.len()).find(|&k| !at_line(at, k)) else {
+        return String::new();
+    };
+    let have = match lines.get(at + k) {
+        Some(l) => format!("the file has `{}`", show(l)),
+        None => "the file ends".to_string(),
+    };
+    format!(
+        "; the closest match starts at line {} ({hits} of {} lines the same), but at line {} {have} where the edit has `{}`. Copy the lines from the file exactly",
+        at + 1,
+        want.len(),
+        at + k + 1,
+        show(want[k])
+    )
 }
 
 #[cfg(test)]
@@ -274,6 +325,37 @@ mod tests {
             apply_to(escaped, &p)
                 .unwrap()
                 .contains("<\\/tool_result>\") ||")
+        );
+    }
+
+    // a miss names the closest place and the first line that differs, so the model can
+    // copy the file's text instead of guessing again
+    #[test]
+    fn a_miss_points_at_the_first_line_that_differs() {
+        let edit = |old: &str| Proposal {
+            path: "src/a.rs".into(),
+            note: None,
+            old: old.into(),
+            new: "x".into(),
+        };
+        let file = "fn a() {}\nfn stub() {\n    let t = \"<tool_result>\";\n    t\n}\n";
+        let e = apply_to(
+            file,
+            &edit("fn stub() {\n    let t = \"<tool-result>\";\n    t\n}"),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("src/a.rs: the lines to replace were not found; the closest match starts at line 2 (3 of 4 lines the same), but at line 3 the file has `let t = \"<tool_result>\";` where the edit has `let t = \"<tool-result>\";`"), "{e}");
+        let e = apply_to(file, &edit("fn stub() {\n    t\n}\nfn b() {}")).unwrap_err();
+        assert!(
+            e.contains("starts at line 2 (1 of 4 lines the same), but at line 3 the file has"),
+            "{e}"
+        );
+        let e = apply_to(file, &edit("nothing like it")).unwrap_err();
+        assert!(
+            e.contains(
+                "no line of the file matches any of its lines. Its first line is `nothing like it`"
+            ),
+            "{e}"
         );
     }
 

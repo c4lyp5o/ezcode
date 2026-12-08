@@ -102,7 +102,7 @@ pub fn specs(run_commands: bool) -> Value {
         ));
         list.push(f(
             "check_edits",
-            "Try @@@ EDIT blocks in a temporary copy of the repository and run one check command there (tests, build, linter). The user's files stay unchanged; the user approves each run. Use it to confirm a fix before proposing it.",
+            "Try @@@ EDIT blocks in a temporary copy of the repository and run one check command there (tests, build, linter). The user's files stay unchanged and nothing is kept: propose the same blocks in your answer. The user approves each run. Use it to confirm a fix before proposing it.",
             json!({"edits":{"type":"string","description":"@@@ EDIT <path> / existing lines / @@@ WITH / new lines / @@@ END blocks, exactly as in your answer"},
                 "command":{"type":"string"}}),
             json!(["edits", "command"]),
