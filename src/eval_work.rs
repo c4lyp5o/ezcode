@@ -22,7 +22,7 @@ use std::process::Command;
 use std::time::Instant;
 
 /// Requests per case: the first, then up to two `continue`s.
-const MAX_TURNS: usize = 3;
+pub(crate) const MAX_TURNS: usize = 3;
 /// Commands the AI may run; anything else is declined.
 const ALLOWED: &[&str] = &["python3 -m unittest", "python -m unittest"];
 const TEST_CMD: &[&str] = &["python3", "-m", "unittest", "-q"];
@@ -387,7 +387,20 @@ const CASES: &[Case] = &[
     },
 ];
 
-fn git(dir: &Path, args: &[&str]) {
+/// The model to evaluate: the configured one, or `EZCODE_EVAL_MODEL` on the same endpoint.
+/// Not `EZCODE_MODEL`: that would reach the repository's own tests through the commands
+/// the AI runs, and ezcode's config tests skip themselves when it is set.
+pub(crate) fn eval_model(mut ai: crate::config::AiConfig) -> crate::config::AiConfig {
+    if let Some(m) = std::env::var("EZCODE_EVAL_MODEL")
+        .ok()
+        .filter(|m| !m.is_empty())
+    {
+        ai.model = m;
+    }
+    ai
+}
+
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     let ok = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -460,7 +473,7 @@ fn tests_pass(root: &Path) -> bool {
 }
 
 /// Apply each edit block as the app does on `y`; returns one result line per edit.
-fn apply_edits(root: &Path, text: &str) -> (Vec<String>, usize, usize) {
+pub(crate) fn apply_edits(root: &Path, text: &str) -> (Vec<String>, usize, usize) {
     let mut lines = vec![];
     let (mut applied, mut failed) = (0, 0);
     for p in crate::propose::parse(text) {
@@ -493,26 +506,26 @@ fn apply_edits(root: &Path, text: &str) -> (Vec<String>, usize, usize) {
 }
 
 #[derive(Default)]
-struct Outcome {
-    pass: bool,
-    turns: usize,
-    rounds: usize,
-    applied: usize,
-    failed: usize,
-    ran: Vec<String>,
+pub(crate) struct Outcome {
+    pub pass: bool,
+    pub turns: usize,
+    pub rounds: usize,
+    pub applied: usize,
+    pub failed: usize,
+    pub ran: Vec<String>,
     /// approved runs that were `check_edits` in a copy
-    checks: usize,
+    pub checks: usize,
     /// one line per request: rounds, edits, progress note, tests
-    log: Vec<String>,
-    declined: Vec<String>,
-    progress_notes: usize,
-    changed: Vec<String>,
-    broke_untouched: Vec<String>,
-    missed_change: Vec<String>,
-    last_answer: String,
-    secs: f64,
-    usage: llm::Usage,
-    error: Option<String>,
+    pub log: Vec<String>,
+    pub declined: Vec<String>,
+    pub progress_notes: usize,
+    pub changed: Vec<String>,
+    pub broke_untouched: Vec<String>,
+    pub missed_change: Vec<String>,
+    pub last_answer: String,
+    pub secs: f64,
+    pub usage: llm::Usage,
+    pub error: Option<String>,
 }
 
 fn run_case(ai: &crate::config::AiConfig, c: &Case) -> Outcome {
@@ -529,19 +542,75 @@ fn run_case(ai: &crate::config::AiConfig, c: &Case) -> Outcome {
     };
     let root = make_repo(c);
     let before = snapshot(&root);
+    let tests = |r: &Path| tests_pass(r);
+    let mut o = drive(&Drive {
+        cfg: &cfg,
+        root: &root,
+        name: c.name,
+        prompt: c.prompt,
+        allowed: ALLOWED,
+        after_first_answer: c.after_first_answer,
+        passes: &tests,
+    });
+    let after = snapshot(&root);
+    for (name, text) in &before {
+        match after.iter().find(|(n, _)| n == name) {
+            Some((_, now)) if now == text => {}
+            Some(_) => o.changed.push(name.clone()),
+            None => o.changed.push(format!("{name} (deleted)")),
+        }
+    }
+    for (name, _) in &after {
+        if !before.iter().any(|(n, _)| n == name) {
+            o.changed.push(format!("{name} (new)"));
+        }
+    }
+    o.broke_untouched = c
+        .untouched
+        .iter()
+        .filter(|f| o.changed.iter().any(|x| x == *f))
+        .map(|f| f.to_string())
+        .collect();
+    o.missed_change = c
+        .must_change
+        .iter()
+        .filter(|f| !o.changed.iter().any(|x| x == *f))
+        .map(|f| f.to_string())
+        .collect();
+    let _ = std::fs::remove_dir_all(&root);
+    o
+}
+
+/// One work task for [`drive`]: a repository, a request, and how to tell it is done.
+pub(crate) struct Drive<'a> {
+    pub cfg: &'a crate::config::AiConfig,
+    pub root: &'a Path,
+    pub name: &'a str,
+    pub prompt: &'a str,
+    /// commands the AI may run (directly or with `check_edits`); others are declined
+    pub allowed: &'a [&'a str],
+    pub after_first_answer: Option<fn(&Path)>,
+    /// whether the task is done, checked after the edits of each answer are applied
+    pub passes: &'a dyn Fn(&Path) -> bool,
+}
+
+/// Send the request, apply each answer's edits, and send `continue` with the edit
+/// results and progress note while the task is not done, up to `MAX_TURNS` requests.
+pub(crate) fn drive(d: &Drive) -> Outcome {
+    let (cfg, root) = (d.cfg, d.root);
     let sys = llm::system_prompt(
-        c.name,
+        d.name,
         "master",
         "",
         true,
-        &crate::project::prompt_block_for(&root),
+        &crate::project::prompt_block_for(root),
     );
     let budget = cfg.max_steps;
     let mut msgs: Vec<Value> = vec![
         json!({"role": "system", "content": sys}),
         json!({"role": "user", "content": format!(
             "{}\n\n(Budget for this request: {budget} rounds of tool calls.)",
-            c.prompt
+            d.prompt
         )}),
     ];
     // EZCODE_EVAL_NO_CHECK=1 declines check_edits, to compare with and without it
@@ -554,7 +623,7 @@ fn run_case(ai: &crate::config::AiConfig, c: &Case) -> Outcome {
         let (tx, rx) = std::sync::mpsc::channel();
         llm::spawn(
             cfg.clone(),
-            root.clone(),
+            root.to_path_buf(),
             Base::Worktree,
             msgs.clone(),
             tx,
@@ -578,7 +647,7 @@ fn run_case(ai: &crate::config::AiConfig, c: &Case) -> Outcome {
                 Ev::Ask(ask) => {
                     // `can_approve` is screen state (the popup was drawn and scrolled to its
                     // end); there is no screen here, so only the command decides
-                    let ok = ALLOWED.iter().any(|a| ask.cmd.starts_with(a))
+                    let ok = d.allowed.iter().any(|a| ask.cmd.starts_with(a))
                         && !(no_check && ask.place.is_some());
                     if ok {
                         o.checks += usize::from(ask.place.is_some());
@@ -611,16 +680,16 @@ fn run_case(ai: &crate::config::AiConfig, c: &Case) -> Outcome {
         msgs = history;
         o.last_answer = text.trim().to_string();
         if turn == 0
-            && let Some(change) = c.after_first_answer
+            && let Some(change) = d.after_first_answer
         {
-            change(&root);
+            change(root);
         }
-        let (results, applied, failed) = apply_edits(&root, &text);
+        let (results, applied, failed) = apply_edits(root, &text);
         o.applied += applied;
         o.failed += failed;
         let progress = crate::memory::parse_progress(&text);
         o.progress_notes += usize::from(progress.is_some());
-        o.pass = tests_pass(&root);
+        o.pass = (d.passes)(root);
         o.log.push(format!(
             "request {}: {turn_rounds} rounds, {applied} edits applied, {failed} failed, progress note {}, tests {}",
             turn + 1,
@@ -655,32 +724,6 @@ fn run_case(ai: &crate::config::AiConfig, c: &Case) -> Outcome {
         msgs.push(json!({"role": "user", "content": next}));
     }
     o.secs = started.elapsed().as_secs_f64();
-    let after = snapshot(&root);
-    for (name, text) in &before {
-        match after.iter().find(|(n, _)| n == name) {
-            Some((_, now)) if now == text => {}
-            Some(_) => o.changed.push(name.clone()),
-            None => o.changed.push(format!("{name} (deleted)")),
-        }
-    }
-    for (name, _) in &after {
-        if !before.iter().any(|(n, _)| n == name) {
-            o.changed.push(format!("{name} (new)"));
-        }
-    }
-    o.broke_untouched = c
-        .untouched
-        .iter()
-        .filter(|f| o.changed.iter().any(|x| x == *f))
-        .map(|f| f.to_string())
-        .collect();
-    o.missed_change = c
-        .must_change
-        .iter()
-        .filter(|f| !o.changed.iter().any(|x| x == *f))
-        .map(|f| f.to_string())
-        .collect();
-    let _ = std::fs::remove_dir_all(&root);
     o
 }
 
@@ -710,6 +753,7 @@ fn eval_work() {
         println!("eval skipped: no AI model configured (see README, Connect an AI model)");
         return;
     };
+    let ai = eval_model(ai);
     let no_check = std::env::var_os("EZCODE_EVAL_NO_CHECK").is_some();
     println!(
         "\nmodel {} at {}{}\n",

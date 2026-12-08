@@ -6,6 +6,8 @@ mod editor;
 #[cfg(test)]
 mod eval;
 #[cfg(test)]
+mod eval_replay;
+#[cfg(test)]
 mod eval_work;
 mod fmt;
 mod git;

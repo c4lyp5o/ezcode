@@ -1337,12 +1337,12 @@ fn rules(
 mod tests {
     use super::*;
 
-    /// A repository folder outside the system temp folder, so "outside" really is.
+    /// A repository folder outside the system temp folder, so "outside" really is, also
+    /// in a check_edits copy, whose CARGO_TARGET_DIR is the repository's own build folder.
     fn repo() -> PathBuf {
-        let d = std::env::current_dir()
-            .unwrap()
-            .join("target")
-            .join("policy-test-repo");
+        let base = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+        let base = base.unwrap_or_else(|| std::env::current_dir().unwrap().join("target"));
+        let d = base.canonicalize().unwrap_or(base).join("policy-test-repo");
         std::fs::create_dir_all(d.join(".git")).ok();
         std::fs::create_dir_all(d.join("src")).ok();
         d

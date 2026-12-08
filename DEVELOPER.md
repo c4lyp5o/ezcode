@@ -85,6 +85,35 @@ EZCODE_EVAL_NO_CHECK=1 cargo test --release -- --ignored eval_work --nocapture
 `cargo test` also checks, without a model, that each case fails as planted and passes with its
 intended fix.
 
+A third eval replays ezcode's own past fixes. For each one it clones this repository to a
+temporary folder at the commit before the fix, adds only the fix's new tests, and removes the
+later history, so the tests fail and the fix cannot be looked up. The AI may run `cargo test`,
+`cargo check`, `cargo build` and `cargo clippy`. A case passes when the whole suite passes and
+every test line the fix added is still there. Builds share `target/eval-replay`; the first run
+compiles the dependencies, and a full run takes several minutes.
+
+```bash
+cargo test --release -- --ignored eval_replay --nocapture
+```
+
+You should see one row per fix, then a line such as `solved 6/8 past fixes`. Each run is added to
+`target/eval-replay-history.tsv`. To check the cases without calling a model, so each fails as
+set up and passes with its real fix:
+
+```bash
+EZCODE_EVAL_PREFLIGHT=1 cargo test --release -- --ignored eval_replay --nocapture
+```
+
+Every eval uses the model from your config. To run the same cases against another model on the
+same endpoint, name it in `EZCODE_EVAL_MODEL`:
+
+```bash
+EZCODE_EVAL_MODEL=other-model cargo test --release -- --ignored eval_work --nocapture
+```
+
+Do not use `EZCODE_MODEL` for this. The commands the AI runs inherit it, and ezcode's own config
+tests skip themselves when it is set, so a replayed fix can pass before the AI does anything.
+
 ## Code layout
 
 | Path | What it does |
@@ -120,6 +149,7 @@ intended fix.
 | `src/run/policy.rs` | Commands refused before the user is asked: paths outside the repo, secret files, destructive commands, options and variables that run other programs, containers the AI did not start |
 | `src/eval.rs` | Live eval of the AI review (ignored by default) |
 | `src/eval_work.rs` | Live eval of the AI fixing failing tests over several requests (ignored by default) |
+| `src/eval_replay.rs` | Live eval that replays ezcode's past fixes: the fix's tests without the fix (ignored by default) |
 | `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (15) tool rounds, then an answer round, with history and tool-output limits sized to `ai_context` |
 | `src/tools.rs` | The AI's read-only tools, kept inside the repository |
 

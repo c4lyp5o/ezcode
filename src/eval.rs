@@ -249,6 +249,7 @@ fn eval_review() {
         println!("eval skipped: no AI model configured (see README, Connect an AI model)");
         return;
     };
+    let ai = crate::eval_work::eval_model(ai);
     println!("\nmodel {} at {}\n", ai.model, ai.base_url);
     println!(
         "{:<18} {:>6} {:>6} {:>6} {:>7} {:>7}  result",

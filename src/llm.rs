@@ -370,7 +370,9 @@ pub fn system_prompt(
         " You can also call run_command to run tests, builds or linters when running them settles a question \
 (for example \"are the tests green?\"). The user approves every run and may decline; if they do, carry on without it \
 and do not ask again. Run one program with plain arguments (no shell syntax). Never use it to change files, install \
-packages, push, or reach the network unless the user asks: propose edits with @@@ EDIT instead. Prefer the narrowest \
+packages, push, or reach the network unless the user asks: propose edits with @@@ EDIT instead. Use the test, build and lint \
+commands the repository documents (its project instructions, README or contributing guide, or a Verified command \
+in memory) instead of guessing another runner. Prefer the narrowest \
 command (one test file before the whole suite). \
 To see whether edits work before you propose them, call check_edits with the exact @@@ EDIT blocks and one check \
 command (tests, build, linter): ezcode applies them in a temporary copy of the repository and runs the command \
@@ -3134,6 +3136,15 @@ mod tests {
         );
         assert_eq!(err.unwrap_err(), "ezcode closed the request");
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn the_ai_is_told_to_use_the_documented_test_command() {
+        let p = system_prompt("r", "b", "", true, "");
+        assert!(p.contains("commands the repository documents"));
+        assert!(
+            !system_prompt("r", "b", "", false, "").contains("commands the repository documents")
+        );
     }
 
     #[test]

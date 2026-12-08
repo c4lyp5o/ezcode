@@ -18,6 +18,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - Popups tell you when more are waiting behind them (`+1 more`), and a cut-off line ends in `…`.
 
 ### Changed
+- The AI runs the test, build and lint commands your repository documents, such as in `AGENTS.md` or the README, instead of guessing another test runner.
 - Chat messages and note fixes can take up to 50 rounds of tool calls (`ai_max_steps` now defaults to 50); reviews take 15, explain and summary 8, commit drafts 4. The AI is reminded to wrap up at three quarters of a large budget instead of two fifths.
 - If the AI stops before a task is done, it ends with a progress note (`@@@ PROGRESS`). ezcode keeps it and sends it with your next message, such as `continue`.
 - Files the AI read in the turn before your message stay whole while they are unchanged, so continuing a task does not mean reading them again.
