@@ -422,7 +422,16 @@ pub fn outside_folder(
             .unwrap_or(canon.clone())
     };
     let inside = |f: &Path| bases.iter().any(|b| f.starts_with(b) && f != b);
-    let private_hit = |f: &Path| private.iter().any(|d| f.starts_with(d) || d.starts_with(f));
+    // a base inside a private folder stays readable: on Windows the temp folder is in
+    // AppData, which is private as a whole
+    let in_exempt_base = |f: &Path| {
+        bases
+            .iter()
+            .any(|b| f.starts_with(b) && f != b && private.iter().any(|d| b.starts_with(d)))
+    };
+    let private_hit = |f: &Path| {
+        !in_exempt_base(f) && private.iter().any(|d| f.starts_with(d) || d.starts_with(f))
+    };
     let top = git::git(&dir, &["rev-parse", "--show-toplevel"])
         .map(|t| PathBuf::from(t.trim()))
         .and_then(|t| t.canonicalize().ok());
@@ -1199,6 +1208,27 @@ mod tests {
             at(&elsewhere.to_string_lossy()).is_err(),
             "outside the home folder"
         );
+        // a base inside a private folder, like the temp folder in AppData on Windows,
+        // stays readable, and the rest of that private folder does not
+        for (path, text) in [
+            (home.join("AppData/Local/Temp/scratch/s.md"), "scratch"),
+            (home.join("AppData/Roaming/app/token.json"), "{}"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let bases = vec![c(home.clone()), c(home.join("AppData/Local/Temp"))];
+        let private = vec![c(home.join("AppData"))];
+        let at = |p: &str| outside_folder(&repo, p, &bases, &private);
+        assert_eq!(
+            at("~/AppData/Local/Temp/scratch/s.md"),
+            Ok(Some((
+                c(home.join("AppData/Local/Temp/scratch")),
+                "s.md".into()
+            )))
+        );
+        assert!(at("~/AppData/Roaming/app/token.json").is_err());
+        assert!(at("~/AppData/Local/Temp").is_err(), "the base itself");
         let _ = std::fs::remove_dir_all(&t);
     }
 
