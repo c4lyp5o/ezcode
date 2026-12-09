@@ -647,7 +647,7 @@ pub fn spawn(
             };
             let stubbed = trim_run(&mut msgs, limits);
             reads.evict_messages(&stubbed);
-            let elevate_effort = last || (step > 0 && step >= nudge);
+            let elevate_effort = last || (step > 0 && step >= nudge) || latest_check_failed(&msgs);
             // shortening the newest batch is cheap, so it is tried first and does not
             // use up one of the two compaction retries
             let mut batch_trimmed = false;
@@ -911,6 +911,30 @@ fn prompt_cache_key(root: &std::path::Path, model: &str) -> String {
     } else {
         format!("ezcode:{repo}:{model}")
     }
+}
+
+/// Whether a command or check in the newest tool batch failed. The next round then
+/// thinks harder (low becomes medium): at low effort a model often gave up on a fix after
+/// a failing test, with almost no reasoning.
+fn latest_check_failed(msgs: &[Value]) -> bool {
+    let Some(batch) = msgs.iter().rposition(|m| m["role"] == "assistant") else {
+        return false;
+    };
+    msgs[batch + 1..]
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|c| {
+            c.starts_with("<tool_result name=\"run_command\">")
+                || c.starts_with("<tool_result name=\"check_edits\">")
+        })
+        .any(|c| {
+            c.lines().any(|l| {
+                l.starts_with("killed by a signal")
+                    || l.strip_prefix("exit code ")
+                        .is_some_and(|rest| !rest.starts_with("0 ") && rest != "0")
+            })
+        })
 }
 
 fn round_effort(configured: &str, elevate: bool, cap_high: bool) -> &str {
@@ -3785,6 +3809,30 @@ mod tests {
             )
             .contains("65k tokens in (60k cached (92%)")
         );
+    }
+
+    #[test]
+    fn a_failed_check_in_the_newest_batch_raises_effort() {
+        let batch = |content: &str| {
+            vec![
+                json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": content}),
+            ]
+        };
+        let failed = "<tool_result name=\"run_command\">\n$ cargo test\nexit code 101 after 3.2s\ntest result: FAILED\n</tool_result>";
+        assert!(latest_check_failed(&batch(failed)));
+        let checked = "<tool_result name=\"check_edits\">\n$ cargo test\nexit code 1 after 2.0s\n</tool_result>";
+        assert!(latest_check_failed(&batch(checked)));
+        let passed = "<tool_result name=\"run_command\">\n$ cargo test\nexit code 0 after 3.2s\n</tool_result>";
+        assert!(!latest_check_failed(&batch(passed)));
+        let read = "<tool_result name=\"read_file\">\nexit code 1 after 2s\n</tool_result>";
+        assert!(
+            !latest_check_failed(&batch(read)),
+            "a file's text is not a result"
+        );
+        let mut older = batch(failed);
+        older.extend(batch(passed));
+        assert!(!latest_check_failed(&older), "only the newest batch counts");
     }
 
     #[test]

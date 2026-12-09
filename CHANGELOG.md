@@ -19,6 +19,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ### Changed
 - Chat messages and note fixes start with a 16,384-token output limit when `ai_max_output_tokens` is the default 4096, so a long reasoned edit is not cut off first and asked for again. Reviews and quicker tasks keep 4096; any other limit stays as set.
+- After a command or check the AI ran fails, its next round thinks harder: effort `low` becomes `medium` for that round.
 - The AI runs the test, build and lint commands your repository documents, such as in `AGENTS.md` or the README, instead of guessing another test runner.
 - Chat messages and note fixes can take up to 50 rounds of tool calls (`ai_max_steps` now defaults to 50); reviews take 15, explain and summary 8, commit drafts 4. The AI is reminded to wrap up at three quarters of a large budget instead of two fifths.
 - If the AI stops before a task is done, it ends with a progress note (`@@@ PROGRESS`). ezcode keeps it and sends it with your next message, such as `continue`.
