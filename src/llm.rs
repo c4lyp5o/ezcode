@@ -592,7 +592,7 @@ pub fn spawn(
         let tool_specs = tools::specs(cfg.run_commands);
         let cache_key = prompt_cache_key(&root, &cfg.model);
         let limits = Limits::for_context(cfg.context);
-        let mut max_tokens_cap = cfg.max_output_tokens;
+        let mut max_tokens_cap = work_output_cap(cfg.max_output_tokens, cfg.max_steps, cfg.context);
         let mut overflow_retries = 0usize;
         let mut saved = Baseline {
             memory: memory.clone(),
@@ -2519,6 +2519,23 @@ fn is_cut_off(msg: &Value) -> bool {
 /// Only ezcode's default grows (by four, at most to `MAX_RAISED_OUTPUT_TOKENS` and a
 /// quarter of the context): a limit the user set stays, and so does one lowered after a
 /// context overflow, which raising would only bring back.
+/// Output tokens a long task starts with. Chat and note fixes (more rounds than a
+/// review) often end in large edits after long reasoning, and starting at 4096 cost a
+/// whole cut-off reply first in 3 to 5 of 8 replay cases; they start at 16384 instead.
+/// Only the default limit changes: a limit the user set stays.
+const WORK_OUTPUT_TOKENS: usize = 16_384;
+
+fn work_output_cap(configured: Option<usize>, steps: usize, context: usize) -> Option<usize> {
+    match configured {
+        Some(DEFAULT_MAX_OUTPUT_TOKENS) if steps > REVIEW_STEPS => Some(
+            WORK_OUTPUT_TOKENS
+                .min(context / 4)
+                .max(DEFAULT_MAX_OUTPUT_TOKENS),
+        ),
+        other => other,
+    }
+}
+
 fn raised_output_cap(
     current: Option<usize>,
     configured: Option<usize>,
@@ -3277,6 +3294,17 @@ mod tests {
     fn only_the_default_output_limit_grows_when_a_reply_is_cut_off() {
         let d = Some(DEFAULT_MAX_OUTPUT_TOKENS);
         assert_eq!(raised_output_cap(d, d, 200_000), Some(16_384));
+        // long tasks start higher; reviews, a user's limit and small contexts do not
+        assert_eq!(work_output_cap(d, DEFAULT_MAX_STEPS, 200_000), Some(16_384));
+        assert_eq!(work_output_cap(d, REVIEW_STEPS, 200_000), d);
+        assert_eq!(
+            work_output_cap(Some(8_000), DEFAULT_MAX_STEPS, 200_000),
+            Some(8_000)
+        );
+        assert_eq!(work_output_cap(None, DEFAULT_MAX_STEPS, 200_000), None);
+        assert_eq!(work_output_cap(d, DEFAULT_MAX_STEPS, 32_000), Some(8_000));
+        assert_eq!(work_output_cap(d, DEFAULT_MAX_STEPS, 8_000), d);
+        assert_eq!(raised_output_cap(Some(16_384), d, 200_000), Some(32_768));
         assert_eq!(raised_output_cap(Some(16_384), d, 200_000), Some(32_768));
         assert_eq!(raised_output_cap(Some(32_768), d, 200_000), None, "ceiling");
         assert_eq!(

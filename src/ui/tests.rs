@@ -1855,12 +1855,13 @@ fn a_reply_cut_off_by_the_default_limit_is_asked_again_with_a_higher_one() {
         vec!["Fixed."],
         "the cut-off text is never the answer"
     );
+    // a chat starts at the work limit, not the default 4096 (llm::work_output_cap)
     assert!(
-        infos.iter().any(|i| i.contains("4096-token output limit")),
+        infos.iter().any(|i| i.contains("16384-token output limit")),
         "{infos:?}"
     );
-    assert_eq!(bodies[0]["max_completion_tokens"], 4096);
-    assert_eq!(bodies[1]["max_completion_tokens"], 16_384);
+    assert_eq!(bodies[0]["max_completion_tokens"], 16_384);
+    assert_eq!(bodies[1]["max_completion_tokens"], 32_768);
     assert_eq!(
         bodies[0]["messages"], bodies[1]["messages"],
         "the same round again"
