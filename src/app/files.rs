@@ -67,6 +67,7 @@ impl App {
         let Some(path) = self.cur_path() else {
             if !self.is_dirty() {
                 self.open = None;
+                self.picked_lines = None;
             }
             return;
         };
@@ -113,6 +114,15 @@ impl App {
             chunks,
             mtime,
         });
+        // keep mouse-picked lines only while the same file still holds them
+        let o = self.open.as_ref();
+        if !self.picked_lines.as_ref().is_some_and(|(p, start, lines)| {
+            o.is_some_and(|o| {
+                *p == o.path && o.buf.lines.get(*start..start + lines.len()) == Some(&lines[..])
+            })
+        }) {
+            self.picked_lines = None;
+        }
         if !keep_scroll {
             self.scroll = 0;
             self.hscroll = 0;
@@ -121,9 +131,14 @@ impl App {
     }
 
     pub(super) fn open_at_cursor(&mut self, start_edit: bool) {
+        self.open_at_row(self.scroll, start_edit);
+    }
+
+    /// Open the file of the current diff in Files, at the line shown on diff row `at`.
+    pub(super) fn open_at_row(&mut self, at: usize, start_edit: bool) {
         let Some(f) = self.cur_diff() else { return };
         let path = f.path.clone();
-        let at = self.scroll.min(self.rows.len().saturating_sub(1));
+        let at = at.min(self.rows.len().saturating_sub(1));
         let line_new = |r: &Row| match r {
             Row::Line(h, l) => f.hunks[*h].lines[*l].new,
             Row::Pair(_, Some((h, l))) | Row::Pair(Some((h, l)), _) => f.hunks[*h].lines[*l].new,

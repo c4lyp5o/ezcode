@@ -51,7 +51,7 @@ pub fn specs(run_commands: bool) -> Value {
     let mut all = json!([
         f(
             "read_file",
-            "Read a file with line numbers. Returns 40 lines by default (150 max); use 1-based start/end to page, or ranges such as [[10,40],[200,230]] to read several parts at once.",
+            "Read a file with line numbers. Returns 40 lines by default (150 max); use 1-based start/end to page, or ranges such as [[10,40],[200,230]] to read several parts at once. A path outside the repository (absolute or ~/...) asks the user first.",
             json!({"path":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},
                 "ranges":{"type":"array","items":{"type":"array","items":{"type":"integer"}}}}),
             json!(["path"])
@@ -64,13 +64,13 @@ pub fn specs(run_commands: bool) -> Value {
         ),
         f(
             "list_files",
-            "List repository files (tracked and untracked, gitignore respected), optionally filtered by a substring.",
-            json!({"contains":{"type":"string"}}),
+            "List repository files (tracked and untracked, gitignore respected), optionally filtered by a substring and limited to a folder. A path outside the repository (absolute or ~/...) lists that folder, asking the user first.",
+            json!({"contains":{"type":"string"},"path":{"type":"string"}}),
             json!([])
         ),
         f(
             "search",
-            "Search file contents with git grep (regex). Returns path:line:text matches.",
+            "Search file contents with git grep (regex). Returns path:line:text matches. A path outside the repository (absolute or ~/...) searches there, asking the user first.",
             json!({"pattern":{"type":"string"},"path":{"type":"string"},"ignore_case":{"type":"boolean"}}),
             json!(["pattern"])
         ),
@@ -99,6 +99,13 @@ pub fn specs(run_commands: bool) -> Value {
             "Run one program with plain args (no shell). User approves each run.",
             json!({"command":{"type":"string"}}),
             json!(["command"]),
+        ));
+        list.push(f(
+            "check_edits",
+            "Try @@@ EDIT blocks in a temporary copy of the repository and run one check command there (tests, build, linter). The user's files stay unchanged and nothing is kept: propose the same blocks in your answer. The user approves each run. Use it to confirm a fix before proposing it.",
+            json!({"edits":{"type":"string","description":"@@@ EDIT <path> / existing lines / @@@ WITH / new lines / @@@ END blocks, exactly as in your answer"},
+                "command":{"type":"string"}}),
+            json!(["edits", "command"]),
         ));
         list.push(f(
             "read_command_output",
@@ -219,6 +226,11 @@ pub fn label(name: &str, args: &Value) -> String {
         "git_show" => format!("show {}", s("rev")),
         "read_command_output" => format!("read command output {}", args["id"]),
         "run_command" => format!("run {}", s("command")),
+        "check_edits" => format!(
+            "check {} edit(s): {}",
+            crate::propose::parse(s("edits")).len(),
+            s("command")
+        ),
         _ => name.to_string(),
     }
 }
@@ -247,11 +259,230 @@ pub fn looks_secret(path: &str) -> bool {
         || ext.iter().any(|e| name.ends_with(e))
 }
 
+/// Files listed at most when a folder outside the repository is not a git repository.
+const WALK_MAX: usize = 5_000;
+
+/// Files under `root`, relative to it, without following links or entering `.git`,
+/// `node_modules` and build folders. For a folder outside the repository that git does
+/// not track.
+fn walk_files(root: &Path, max: usize) -> Vec<String> {
+    const SKIP: &[&str] = &[
+        ".git",
+        "node_modules",
+        "target",
+        ".venv",
+        "venv",
+        "__pycache__",
+    ];
+    let mut out = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            let path = e.path();
+            if kind.is_dir() {
+                if !SKIP.contains(&e.file_name().to_string_lossy().as_ref()) {
+                    stack.push(path);
+                }
+            } else if kind.is_file()
+                && let Ok(r) = path.strip_prefix(root)
+            {
+                out.push(r.to_string_lossy().replace('\\', "/"));
+                if out.len() >= max {
+                    out.sort();
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Files outside the repository that may hold a token even though their names are not
+/// [`looks_secret`]: `auth.json`, `cookies`, `access_token`, `bridge.token`, databases.
+/// The AI's own repository keeps the narrower rule, so `tokenizer.rs` still reads.
+pub fn looks_private(path: &str) -> bool {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase();
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
+    const WORDS: &[&str] = &[
+        "token",
+        "tokens",
+        "secret",
+        "secrets",
+        "credential",
+        "credentials",
+        "password",
+        "passwords",
+        "cookie",
+        "cookies",
+        "auth",
+    ];
+    const EXTS: &[&str] = &["token", "secret", "sqlite", "sqlite3", "db", "kdbx"];
+    WORDS.iter().any(|w| {
+        stem == *w
+            || stem
+                .strip_suffix(w)
+                .is_some_and(|rest| rest.ends_with(['_', '-', '.']))
+    }) || EXTS.contains(&ext)
+}
+
+/// Where the AI may read outside the repository, with the user's approval: inside the
+/// home folder or the temp folder, never one of them itself.
+pub fn read_bases() -> Vec<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    home.into_iter()
+        .chain([std::env::temp_dir()])
+        .filter_map(|p| p.canonicalize().ok())
+        .collect()
+}
+
+/// Folders the AI never reads, even with the user's approval, nor any folder that holds
+/// one: keys, tokens, browser data and ezcode's own config (which holds the API key).
+pub fn private_dirs() -> Vec<PathBuf> {
+    const UNDER_HOME: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker",
+        ".password-store",
+        ".config/gcloud",
+        ".config/gh",
+        ".config/google-chrome",
+        ".config/chromium",
+        ".local/share/keyrings",
+        ".mozilla",
+        "Library/Keychains",
+        "AppData",
+    ];
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    let mut out: Vec<PathBuf> = home
+        .iter()
+        .flat_map(|h| UNDER_HOME.iter().map(move |d| h.join(d)))
+        .chain(crate::config::config_dirs())
+        .collect();
+    // compare as the folders really are, when they exist
+    for p in &mut out {
+        if let Ok(c) = p.canonicalize() {
+            *p = c;
+        }
+    }
+    out
+}
+
+/// The folder outside the repository that path `p` asks the AI to read: the git
+/// repository that holds it, or the folder it is in, with the path relative to that
+/// folder. `Ok(None)` for a path inside the repository, or one that does not exist (the
+/// tool reports it). `Err` says why ezcode
+/// never reads there: outside `bases`, one of `bases` itself, or in or above one of
+/// `private`.
+pub fn outside_folder(
+    root: &Path,
+    p: &str,
+    bases: &[PathBuf],
+    private: &[PathBuf],
+) -> Result<Option<(PathBuf, String)>, String> {
+    let expanded = match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        Some(rest) => match bases.first() {
+            Some(home) => home.join(rest),
+            None => return Ok(None),
+        },
+        None if p == "~" => match bases.first() {
+            Some(home) => home.clone(),
+            None => return Ok(None),
+        },
+        None => root.join(p.trim_start_matches("./")),
+    };
+    let Ok(canon) = expanded.canonicalize() else {
+        return Ok(None);
+    };
+    let repo = root.canonicalize().map_err(|e| e.to_string())?;
+    if canon.starts_with(&repo) {
+        return Ok(None);
+    }
+    let dir = if canon.is_dir() {
+        canon.clone()
+    } else {
+        canon
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(canon.clone())
+    };
+    let inside = |f: &Path| bases.iter().any(|b| f.starts_with(b) && f != b);
+    // a base inside a private folder stays readable: on Windows the temp folder is in
+    // AppData, which is private as a whole
+    let in_exempt_base = |f: &Path| {
+        bases
+            .iter()
+            .any(|b| f.starts_with(b) && f != b && private.iter().any(|d| b.starts_with(d)))
+    };
+    let private_hit = |f: &Path| {
+        !in_exempt_base(f) && private.iter().any(|d| f.starts_with(d) || d.starts_with(f))
+    };
+    let top = git::git(&dir, &["rev-parse", "--show-toplevel"])
+        .map(|t| PathBuf::from(t.trim()))
+        .and_then(|t| t.canonicalize().ok());
+    let folder = match top {
+        Some(t) if inside(&t) && !private_hit(&t) => t,
+        _ => dir,
+    };
+    if !inside(&folder) {
+        return Err(
+            "ezcode reads outside the repository only in folders inside your home folder or the temp folder, never those folders themselves"
+                .into(),
+        );
+    }
+    if private_hit(&folder) {
+        return Err(
+            "this folder holds or contains keys or credentials (such as ~/.ssh or ezcode's config), so ezcode never reads it"
+                .into(),
+        );
+    }
+    let inner = canon
+        .strip_prefix(&folder)
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    Ok(Some((folder, inner)))
+}
+
+/// A folder as the user knows it: `~/workspace/acme` rather than the full home path.
+pub fn show_path(p: &Path) -> String {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|h| !h.is_empty())
+        .and_then(|h| PathBuf::from(h).canonicalize().ok());
+    match home.as_ref().and_then(|h| p.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.to_string_lossy().replace('\\', "/")),
+        None => p.to_string_lossy().into_owned(),
+    }
+}
+
 /// Read a repository text file for the AI: confined to the repository, and refused when
-/// it is ignored, secret-looking or binary. Returns (repo-relative path, text).
-fn open_text(root: &Path, path: &str, allow_secrets: bool) -> Result<(String, String), String> {
+/// it is ignored, secret-looking or binary. Returns (repo-relative path, text). In a
+/// folder outside the repository (`outside`), [`looks_private`] hides more.
+fn open_text(
+    root: &Path,
+    path: &str,
+    allow_secrets: bool,
+    outside: bool,
+) -> Result<(String, String), String> {
     let full = safe_path(root, path)?;
     let rel_path = rel(root, &full);
+    if outside && looks_private(&rel_path) {
+        return Err(format!("{rel_path} {HIDDEN}"));
+    }
     if !allow_secrets && (looks_secret(&rel_path) || is_ignored(root, &rel_path)) {
         return Err(format!("{rel_path} {HIDDEN}"));
     }
@@ -560,13 +791,54 @@ pub fn run_with_cached(
     reads: &ReadCache,
     msg_idx: usize,
 ) -> String {
+    run_in(
+        root,
+        name,
+        args_json,
+        default_base,
+        allow_secrets,
+        reads,
+        msg_idx,
+        false,
+    )
+}
+
+/// Run a read tool in a folder outside the repository the user let the AI read
+/// ([`outside_folder`]): `folder` is its root, `args_json` holds paths relative to it.
+/// Secret-looking and [`looks_private`] files stay hidden whatever `ai_read_secrets`
+/// says, and nothing is remembered as already read, so a path cannot pass for one of the
+/// repository's.
+pub fn run_outside(folder: &Path, name: &str, args_json: &Value) -> String {
+    run_in(
+        folder,
+        name,
+        args_json,
+        &Base::Worktree,
+        false,
+        &ReadCache::default(),
+        0,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_in(
+    root: &Path,
+    name: &str,
+    args_json: &Value,
+    default_base: &Base,
+    allow_secrets: bool,
+    reads: &ReadCache,
+    msg_idx: usize,
+    outside: bool,
+) -> String {
     let s = |k: &str| args_json.get(k).and_then(Value::as_str).map(str::to_string);
     let n = |k: &str| args_json.get(k).and_then(Value::as_u64);
     let out = (|| -> Result<String, String> {
         match name {
             "outline" => {
                 let path = s("path").ok_or("missing path")?;
-                let (rel_path, text) = open_text(root, &path, allow_secrets)?;
+                let (rel_path, text) = open_text(root, &path, allow_secrets, outside)?;
                 let found = outline(&rel_path, &text);
                 if found.is_empty() {
                     return Ok(format!(
@@ -585,7 +857,7 @@ pub fn run_with_cached(
             }
             "read_file" => {
                 let path = s("path").ok_or("missing path")?;
-                let (rel_path, text) = open_text(root, &path, allow_secrets)?;
+                let (rel_path, text) = open_text(root, &path, allow_secrets, outside)?;
                 let lines: Vec<&str> = text.lines().collect();
                 if let Some(rs) = args_json.get("ranges").and_then(Value::as_array) {
                     let request = json!({"path": rel_path, "ranges": rs});
@@ -667,9 +939,18 @@ pub fn run_with_cached(
             }
             "list_files" => {
                 let needle = s("contains").unwrap_or_default().to_lowercase();
-                let files: Vec<String> = git::all_files(root)
+                let mut all = git::all_files(root);
+                if outside && all.is_empty() {
+                    all = walk_files(root, WALK_MAX);
+                }
+                let under = s("path")
+                    .filter(|p| !p.is_empty() && p != ".")
+                    .map(|p| format!("{}/", p.trim_end_matches('/')));
+                let files: Vec<String> = all
                     .into_iter()
                     .filter(|p| p.to_lowercase().contains(&needle))
+                    .filter(|p| under.as_ref().is_none_or(|u| p.starts_with(u.as_str())))
+                    .filter(|p| !outside || (!looks_secret(p) && !looks_private(p)))
                     .collect();
                 let total = files.len();
                 let mut out = files.into_iter().take(300).collect::<Vec<_>>().join("\n");
@@ -683,16 +964,12 @@ pub fn run_with_cached(
                 if pat.is_empty() {
                     return Err("empty pattern".into());
                 }
-                let mut gargs = vec![
-                    "grep",
-                    "-z",
-                    "-n",
-                    "-I",
-                    "--no-color",
-                    "-E",
-                    "--max-count",
-                    "20",
-                ];
+                let mut gargs = vec!["grep"];
+                // a folder outside the repository may not be a git repository
+                if outside && !root.join(".git").exists() {
+                    gargs.push("--no-index");
+                }
+                gargs.extend(["-z", "-n", "-I", "--no-color", "-E", "--max-count", "20"]);
                 if args_get_bool(args_json, "ignore_case") {
                     gargs.push("-i");
                 }
@@ -718,7 +995,8 @@ pub fn run_with_cached(
                 let hits: Vec<String> = parsed
                     .into_iter()
                     .filter(|(file, _, _)| {
-                        allow_secrets || (!looks_secret(file) && !ignored.contains(*file))
+                        (!outside || !looks_private(file))
+                            && (allow_secrets || (!looks_secret(file) && !ignored.contains(*file)))
                     })
                     .map(|(file, lno, body)| format!("{file}:{lno}:{body}"))
                     .collect();
@@ -859,6 +1137,162 @@ fn filter_diff(raw: &str, path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git_init(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    }
+
+    #[test]
+    fn outside_reads_stay_in_allowed_folders_and_out_of_private_ones() {
+        let t = std::env::temp_dir().join(format!("ezcode-outside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let home = t.join("home");
+        let repo = home.join("work/repo");
+        let other = home.join("work/other");
+        git_init(&repo);
+        git_init(&other);
+        for (path, text) in [
+            (repo.join("main.rs"), "fn main() {}"),
+            (other.join("sub/file.rs"), "fn other() {}"),
+            (home.join("notes/a.md"), "# notes"),
+            (home.join(".ssh/id_test"), "key"),
+            (home.join(".config/ezcode/config"), "api_key = x"),
+            (home.join(".config/tool.toml"), "x = 1"),
+            (home.join("top.txt"), "in the home folder itself"),
+            (t.join("elsewhere/f.txt"), "outside home"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let c = |p: PathBuf| p.canonicalize().unwrap();
+        let bases = vec![c(home.clone())];
+        let private = vec![c(home.join(".ssh")), c(home.join(".config/ezcode"))];
+        let at = |p: &str| outside_folder(&repo, p, &bases, &private);
+
+        assert_eq!(at("main.rs"), Ok(None), "inside the repository");
+        assert_eq!(at("missing.rs"), Ok(None), "the tool reports it");
+        let file = other.join("sub/file.rs");
+        assert_eq!(
+            at(&file.to_string_lossy()),
+            Ok(Some((c(other.clone()), "sub/file.rs".into()))),
+            "the git repository that holds it"
+        );
+        assert_eq!(
+            at("../other/sub"),
+            Ok(Some((c(other.clone()), "sub".into())))
+        );
+        assert_eq!(
+            at("~/notes/a.md"),
+            Ok(Some((c(home.join("notes")), "a.md".into()))),
+            "a folder git does not track"
+        );
+        for refused in [
+            "~/.ssh/id_test",
+            "~/.config/ezcode/config",
+            "~/.config/tool.toml",
+            "~/top.txt",
+            "~",
+        ] {
+            assert!(at(refused).is_err(), "{refused}");
+        }
+        let elsewhere = t.join("elsewhere/f.txt");
+        assert!(
+            at(&elsewhere.to_string_lossy()).is_err(),
+            "outside the home folder"
+        );
+        // a base inside a private folder, like the temp folder in AppData on Windows,
+        // stays readable, and the rest of that private folder does not
+        for (path, text) in [
+            (home.join("AppData/Local/Temp/scratch/s.md"), "scratch"),
+            (home.join("AppData/Roaming/app/token.json"), "{}"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let bases = vec![c(home.clone()), c(home.join("AppData/Local/Temp"))];
+        let private = vec![c(home.join("AppData"))];
+        let at = |p: &str| outside_folder(&repo, p, &bases, &private);
+        assert_eq!(
+            at("~/AppData/Local/Temp/scratch/s.md"),
+            Ok(Some((
+                c(home.join("AppData/Local/Temp/scratch")),
+                "s.md".into()
+            )))
+        );
+        assert!(at("~/AppData/Roaming/app/token.json").is_err());
+        assert!(at("~/AppData/Local/Temp").is_err(), "the base itself");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn outside_folders_hide_files_that_may_hold_tokens() {
+        for yes in [
+            "auth.json",
+            "cookies",
+            "access_token",
+            "agy-bridge.token",
+            "ezllm.sqlite",
+            "data.db",
+            "my-secrets.yaml",
+            "credentials",
+            "vault.kdbx",
+        ] {
+            assert!(looks_private(yes), "{yes}");
+        }
+        for no in [
+            "tokenizer.rs",
+            "token_count.go",
+            "auth_test.go",
+            "README.md",
+            "authority.rs",
+        ] {
+            assert!(!looks_private(no), "{no}");
+        }
+
+        let t = std::env::temp_dir().join(format!("ezcode-outside-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("skills/ez")).unwrap();
+        for (name, text) in [
+            ("skills/ez/SKILL.md", "use the ez house style"),
+            ("skills/ez/auth.json", "{\"token\": \"ez house style\"}"),
+            ("skills/ez/tokenizer.rs", "// ez house style"),
+            (".env", "KEY=ez house style"),
+        ] {
+            std::fs::write(t.join(name), text).unwrap();
+        }
+        let root = t.canonicalize().unwrap();
+        let list = run_outside(&root, "list_files", &json!({}));
+        assert!(
+            list.contains("skills/ez/SKILL.md") && list.contains("tokenizer.rs"),
+            "{list}"
+        );
+        assert!(
+            !list.contains("auth.json") && !list.contains(".env"),
+            "{list}"
+        );
+        let found = run_outside(&root, "search", &json!({"pattern": "house style"}));
+        assert!(
+            found.contains("SKILL.md:1:") && found.contains("tokenizer.rs"),
+            "{found}"
+        );
+        assert!(
+            !found.contains("auth.json") && !found.contains(".env"),
+            "{found}"
+        );
+        let read = run_outside(&root, "read_file", &json!({"path": "skills/ez/auth.json"}));
+        assert!(read.contains(HIDDEN), "{read}");
+        let read = run_outside(&root, "read_file", &json!({"path": "skills/ez/SKILL.md"}));
+        assert!(read.contains("use the ez house style"), "{read}");
+        let _ = std::fs::remove_dir_all(&t);
+    }
 
     #[test]
     fn default_read_pages_preserve_continuation_and_explicit_ranges() {

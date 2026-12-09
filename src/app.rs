@@ -138,14 +138,20 @@ pub struct App {
     pub list_state: ListState,
     pub list_rect: Rect,
     pub content_rect: Rect,
+    /// outer content pane rect (for scrollbar hit testing)
+    pub content_area: Rect,
     /// the notes list or AI edit popup, as last drawn (for clicks)
     pub popup_rect: Rect,
     /// a mouse selection being dragged, or the last one, shown until the next key or click
     pub drag: Option<Drag>,
+    /// last left click (col, row, time), to spot a double-click
+    pub last_click: Option<(u16, u16, std::time::Instant)>,
     /// the screen as last drawn while a selection is active, to copy text from
     pub screen: Option<ratatui::buffer::Buffer>,
     /// the last text copied by a mouse selection
     pub copied: String,
+    /// lines picked by a mouse selection in Files, for AI context: (path, first line index, lines)
+    pub picked_lines: Option<(String, usize, Vec<String>)>,
     pub rows: Vec<Row>,
     pub scroll: usize,
     pub hscroll: usize,
@@ -167,6 +173,7 @@ pub struct App {
     shown_memory_notes: Option<Vec<String>>,
     last_check: Instant,
     /// target armed by `confirm_twice`, waiting for the same key again
+    /// (any other key, Esc included, disarms it — see `App::key`)
     confirm: Option<(String, String)>,
     /// active compare range (overrides `base_idx` while set)
     pub compare: Option<String>,
@@ -184,13 +191,17 @@ pub struct App {
     run_text: String,
     /// AI edits waiting for y / n; the first one is shown
     pub proposals: Vec<(Proposal, Option<Note>)>,
+    /// what became of each AI edit since the last request, told to the AI with the next one
+    pub edit_results: Vec<String>,
+    /// the AI's `@@@ PROGRESS` note from an unfinished task, sent with the next request
+    pub progress: Option<String>,
     /// a command the AI wants to run, waiting for y / n; the sender answers the AI thread
     pub run_ask: Option<llm::RunAsk>,
     pub proposal_scroll: u16,
     pub proposal_scrollable: bool,
     pub trust: Trust,
     pub commit_box: CommitBox,
-    /// active search in the content; while set, n / N move between matches
+    /// active search in the content; while set, N / P move between matches
     pub search: String,
     pub searching: bool,
     pub search_input: String,
@@ -211,6 +222,18 @@ enum Gate {
     Run,
     Ask(String),
     Skip,
+}
+
+/// `confirm` target armed by a first Ctrl-C while edits are unsaved
+const QUIT: &str = "\u{3}\0quit";
+
+/// Ctrl keys that have a job of their own in normal mode; any other is ignored.
+fn ctrl_key(c: char, view: View) -> bool {
+    match c {
+        'c' | 'd' | 'u' | 'e' | 't' | 'r' => true,
+        's' | 'f' | 'z' | 'y' => view == View::Files,
+        _ => false,
+    }
 }
 
 impl App {
@@ -246,10 +269,13 @@ impl App {
             list_state: ListState::default(),
             list_rect: Rect::default(),
             content_rect: Rect::default(),
+            content_area: Rect::default(),
             popup_rect: Rect::default(),
             drag: None,
             screen: None,
             copied: String::new(),
+            picked_lines: None,
+            last_click: None,
             rows: vec![],
             scroll: 0,
             hscroll: 0,
@@ -282,6 +308,8 @@ impl App {
             fixing: None,
             run_text: String::new(),
             proposals: vec![],
+            edit_results: vec![],
+            progress: None,
             run_ask: None,
             proposal_scroll: 0,
             proposal_scrollable: false,
@@ -719,10 +747,19 @@ impl App {
         self.msg.clear();
         self.drag = None;
         self.screen = None;
-        if !matches!(k.code, KeyCode::Char('x' | 'X' | 'M')) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // only the key that armed `confirm_twice` keeps it armed (Ctrl-C arms as '\u{3}')
+        let rearm = match k.code {
+            KeyCode::Char('c') if ctrl => self.confirm.as_ref().is_some_and(|(t, _)| t == QUIT),
+            KeyCode::Char(c) => self
+                .confirm
+                .as_ref()
+                .is_some_and(|(t, _)| t.strip_prefix(c).is_some_and(|r| r.starts_with('\0'))),
+            _ => false,
+        };
+        if !rearm {
             self.confirm = None;
         }
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         // a command the AI asked to run waits for y / n before anything else
         if self.run_ask.is_some() {
             self.run_ask_key(k);
@@ -810,7 +847,21 @@ impl App {
         }
         let page = self.view_h.max(2) as isize;
         match k.code {
-            KeyCode::Char('c') if ctrl => self.quit = true,
+            // Ctrl-C stops a running AI answer first, as the thinking line says
+            KeyCode::Char('c') if ctrl && self.chat.busy => self.cancel_ai(),
+            // Ctrl-C quits at once unless edits are unsaved; then it asks for a second press
+            KeyCode::Char('c') if ctrl => {
+                if self.is_dirty() && self.confirm.as_ref().is_none_or(|(t, _)| t != QUIT) {
+                    self.confirm = Some((QUIT.into(), String::new()));
+                    self.msg =
+                        "unsaved changes — Ctrl-S to save, Ctrl-C again or Q to quit without saving"
+                            .into();
+                } else {
+                    self.quit = true;
+                }
+            }
+            // a Ctrl key with no job of its own does nothing, never its plain letter's job
+            KeyCode::Char(c) if ctrl && !ctrl_key(c, self.view) => {}
             KeyCode::Char('Q') => self.quit = true,
             KeyCode::Char('q') => {
                 if self.is_dirty() {
@@ -840,9 +891,6 @@ impl App {
                 }
             }
             KeyCode::Char('i') => self.enter_edit(),
-            KeyCode::Char('F') if self.view == View::Files => {
-                self.format_open();
-            }
             KeyCode::Esc if !self.search.is_empty() => {
                 self.search.clear();
                 self.msg = "search cleared — n / p move between hunks again".into();
@@ -855,6 +903,10 @@ impl App {
                 self.filter.clear();
                 self.select(0);
             }
+            KeyCode::Esc if self.chat.open && !self.chat.busy => {
+                self.chat.open = false;
+                self.chat.typing = false;
+            }
             KeyCode::Char('?') => {
                 self.help = true;
                 self.help_scroll = 0;
@@ -864,10 +916,6 @@ impl App {
                 self.chat.open = true;
                 self.chat.typing = true;
             }
-            KeyCode::Char('A') => {
-                self.chat.open = !self.chat.open;
-                self.chat.typing = false;
-            }
             KeyCode::Char('E') => {
                 self.chat.open = true;
                 self.cycle_effort();
@@ -876,8 +924,10 @@ impl App {
                 self.chat.open = true;
                 self.cycle_effort();
             }
-            KeyCode::Char('e') if self.view == View::Diff => self.chat_send("/explain".into()),
             KeyCode::Char('R') => self.chat_send("/review".into()),
+            KeyCode::Char('e') if self.view == View::Diff || self.view == View::Files => {
+                self.chat_send("/explain".into())
+            }
             KeyCode::Char(c @ '1'..='9') if self.chat.open && !self.chat.refs.is_empty() => {
                 self.open_ref(c as usize - '1' as usize)
             }
@@ -897,7 +947,7 @@ impl App {
                 }
             }
             KeyCode::Char('f') => self.switch_view(),
-            KeyCode::Char('t') => self.toggle_theme(),
+            KeyCode::Char('t') if ctrl => self.toggle_theme(),
             KeyCode::Char('b') => self.set_base(self.base_idx + 1),
             KeyCode::Char('B') => self.set_base(self.base_idx + Base::ALL.len() - 1),
             KeyCode::Char('s') if self.view == View::Diff => {
@@ -918,7 +968,7 @@ impl App {
                     "unified".into()
                 };
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') if ctrl => {
                 let old_theme = self.theme;
                 let prev_cfg_theme = self.cfg.theme;
                 let cur_effort = self
@@ -1005,14 +1055,14 @@ impl App {
                     self.msg = format!("discarded unsaved edits in {path}");
                 }
             }
-            KeyCode::Char(']') | KeyCode::Char('J') => self.select_delta(1),
-            KeyCode::Char('[') | KeyCode::Char('K') => self.select_delta(-1),
+            KeyCode::Char(']') => self.select_delta(1),
+            KeyCode::Char('[') => self.select_delta(-1),
             KeyCode::Char('}') if self.view == View::Diff => self.jump_unreviewed(true),
             KeyCode::Char('{') if self.view == View::Diff => self.jump_unreviewed(false),
-            KeyCode::Char('n') if !self.search.is_empty() => self.jump_match(true, false),
-            KeyCode::Char('N') if !self.search.is_empty() => self.jump_match(false, false),
+            KeyCode::Char('N') if !self.search.is_empty() => self.jump_match(true, false),
+            KeyCode::Char('P') if !self.search.is_empty() => self.jump_match(false, false),
             KeyCode::Char('n') => self.jump_change(true),
-            KeyCode::Char('p') | KeyCode::Char('N') => self.jump_change(false),
+            KeyCode::Char('p') => self.jump_change(false),
             KeyCode::Enter => {
                 if self.view == View::Diff && self.focus == Focus::Content {
                     self.open_at_cursor(false);
@@ -1026,7 +1076,6 @@ impl App {
             KeyCode::PageUp => self.scroll_by(-(page - 2)),
             KeyCode::Char('h') | KeyCode::Left => self.hscroll = self.hscroll.saturating_sub(8),
             KeyCode::Char('l') | KeyCode::Right => self.hscroll += 8,
-            KeyCode::Char('0') => self.hscroll = 0,
             KeyCode::Char('g') | KeyCode::Home => {
                 if self.focus == Focus::List {
                     self.select(0)

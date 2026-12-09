@@ -8,10 +8,14 @@ pub struct Drag {
     pub area: Rect,
     pub from: (u16, u16),
     pub to: (u16, u16),
-    /// cells of line-number gutter to leave out on code rows (0 for none)
-    pub gutter: u16,
     /// true while the left mouse button is still held down
     pub active: bool,
+    /// scrollbar drag offset (click row minus thumb top)
+    pub sb_grab: u16,
+    /// true if this drag is a scrollbar drag (not a text selection)
+    pub scrollbar: bool,
+    /// cells of line-number gutter to leave out on code rows (0 for none)
+    pub gutter: u16,
 }
 
 impl Drag {
@@ -91,6 +95,35 @@ impl App {
     /// Drag to select text in the content or the AI answer; letting go copies it.
     /// Returns true when the event was part of a drag and needs nothing else.
     pub(super) fn mouse_select(&mut self, m: MouseEvent) -> bool {
+        // scrollbar drag takes priority over text selection
+        if self.drag.as_ref().is_some_and(|d| d.scrollbar) {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let a = self.content_area;
+                    let h = self.view_h.max(1);
+                    let total = self.content_len().max(h);
+                    let thumb_h = ((h * h) / total).max(1);
+                    let track = h - thumb_h;
+                    let grab = self.drag.as_ref().map_or(0, |d| d.sb_grab);
+                    let row = (m.row.saturating_sub(a.y + 1)).saturating_sub(grab);
+                    if track > 0 && total > 1 {
+                        let scroll = (row as usize) * (total - 1) / track;
+                        self.scroll_by(scroll as isize - self.scroll as isize);
+                    }
+                    return true;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.drag = None;
+                    self.screen = None;
+                    return true;
+                }
+                // a missed mouse-up: drop the scrollbar drag and handle the event normally
+                _ => {
+                    self.drag = None;
+                    self.screen = None;
+                }
+            }
+        }
         use ratatui::crossterm::event::MouseButton;
         let inside = |r: Rect| {
             m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height
@@ -114,6 +147,44 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.screen = None;
                 self.drag = None;
+                // scrollbar hit: right border column of the content pane
+                if !self.content_area.is_empty()
+                    && m.column == self.content_area.x + self.content_area.width - 1
+                    && m.row > self.content_area.y
+                    && m.row < self.content_area.y + self.content_area.height - 1
+                {
+                    let h = self.view_h.max(1);
+                    let total = self.content_len().max(h);
+                    if total > h {
+                        let thumb_h = ((h * h) / total).max(1);
+                        let track = h - thumb_h;
+                        let thumb_y = if track == 0 {
+                            0
+                        } else {
+                            self.scroll.min(total - 1) * track / (total - 1)
+                        };
+                        let click_row = (m.row - (self.content_area.y + 1)) as usize;
+                        let sb_grab = click_row.saturating_sub(thumb_y) as u16;
+                        let grab = if click_row < thumb_y {
+                            0
+                        } else if click_row >= thumb_y + thumb_h {
+                            thumb_h as u16 / 2
+                        } else {
+                            sb_grab
+                        };
+                        self.drag = Some(Drag {
+                            area: self.content_area,
+                            from: (m.column, m.row),
+                            to: (m.column, m.row),
+                            gutter: 0,
+                            active: true,
+                            sb_grab: grab,
+                            scrollbar: true,
+                        });
+                        self.focus = Focus::Content;
+                        return true;
+                    }
+                }
                 let gutter = match self.view {
                     View::Files => crate::ui::FILE_GUTTER as u16,
                     View::Diff if !self.split => crate::ui::DIFF_GUTTER as u16,
@@ -121,6 +192,23 @@ impl App {
                 };
                 let area = if self.chat.open && inside(log) {
                     Some((log, 0))
+                } else if !self.popup_rect.is_empty()
+                    && inside(Rect::new(
+                        self.popup_rect.x + 1,
+                        self.popup_rect.y + 1,
+                        self.popup_rect.width.saturating_sub(2),
+                        self.popup_rect.height.saturating_sub(2),
+                    ))
+                {
+                    Some((
+                        Rect::new(
+                            self.popup_rect.x + 1,
+                            self.popup_rect.y + 1,
+                            self.popup_rect.width.saturating_sub(2),
+                            self.popup_rect.height.saturating_sub(2),
+                        ),
+                        0,
+                    ))
                 } else if inside(self.content_rect) {
                     Some((self.content_rect, gutter))
                 } else {
@@ -134,6 +222,8 @@ impl App {
                         to: at,
                         gutter,
                         active: true,
+                        sb_grab: 0,
+                        scrollbar: false,
                     });
                 }
                 false
@@ -153,7 +243,7 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 match (self.drag, &self.screen) {
-                    (Some(mut d), Some(buf)) if d.from != d.to => {
+                    (Some(d), Some(buf)) if d.from != d.to => {
                         let text = d.text(buf);
                         let lines = text.lines().count();
                         crate::notes::copy(&text);
@@ -161,9 +251,23 @@ impl App {
                             "copied {lines} line{} to the clipboard",
                             if lines == 1 { "" } else { "s" }
                         );
-                        self.copied = text;
-                        d.active = false;
-                        self.drag = Some(d);
+                        self.copied = text.clone();
+                        // Files content: remember the whole lines picked, for AI context
+                        if self.view == View::Files
+                            && d.area == self.content_rect
+                            && let Some(o) = &self.open
+                        {
+                            let rows = d.rows();
+                            let first = rows.first().map_or(0, |r| r.0);
+                            let last = rows.last().map_or(0, |r| r.0);
+                            let start = self.scroll + (first - d.area.y) as usize;
+                            let end = (self.scroll + (last - d.area.y) as usize + 1)
+                                .min(o.buf.lines.len());
+                            self.picked_lines = (start < end)
+                                .then(|| (o.path.clone(), start, o.buf.lines[start..end].to_vec()));
+                        }
+                        // remove highlight on copy
+                        self.drag = None;
                         self.screen = None;
                     }
                     _ => {
@@ -216,16 +320,17 @@ impl App {
                 // the hint row " y apply · n skip · Esc stop" is the last line inside the border
                 _ if down && in_popup && m.row + 2 == pr.y + pr.height => {
                     let col = m.column - pr.x;
-                    let key = if self.proposal_scrollable {
-                        match col {
-                            14..=22 => Some('y'),
-                            23..=31 => Some('n'),
-                            _ => None,
-                        }
+                    let hint = if self.proposal_scrollable {
+                        " j/k scroll · y apply · n skip · Esc stop"
                     } else {
-                        match col {
-                            1..=9 => Some('y'),
-                            10..=18 => Some('n'),
+                        " y apply · n skip · Esc stop"
+                    };
+                    let key = {
+                        let y = hint.find("y apply").map(|i| i as u16);
+                        let n = hint.find("n skip").map(|i| i as u16);
+                        match (y, n) {
+                            (Some(y0), Some(_n0)) if col >= y0 && col < y0 + 7 => Some('y'),
+                            (Some(_), Some(n0)) if col >= n0 && col < n0 + 6 => Some('n'),
                             _ => None,
                         }
                     };
@@ -356,6 +461,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.chat.typing = false;
+                let double = self.double_click(m.column, m.row);
                 if m.column > r.x
                     && m.column + 1 < r.x + r.width
                     && m.row > r.y
@@ -365,6 +471,13 @@ impl App {
                     if i < self.list_len() {
                         self.select(i);
                         self.focus = Focus::List;
+                        // clicking the ✓ column toggles reviewed
+                        if self.view == View::Diff && m.column == r.x + 1 {
+                            self.toggle_viewed();
+                        } else if double {
+                            // double-click a file: show it, like Enter
+                            self.focus = Focus::Content;
+                        }
                     }
                 } else {
                     let cr = self.content_rect;
@@ -395,10 +508,31 @@ impl App {
                                 self.line.cursor = target_row;
                             }
                         }
+                        if double {
+                            // double-click: Files edits at that spot, Diff opens that line in Files
+                            match self.view {
+                                View::Files => self.enter_edit(),
+                                View::Diff if !self.line.on => {
+                                    self.open_at_row(self.scroll + (m.row - cr.y) as usize, false)
+                                }
+                                View::Diff => {}
+                            }
+                        }
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// True when this left click is the second one on the same cell within 400 ms.
+    /// A third click starts over, so a triple-click is never a second double-click.
+    fn double_click(&mut self, col: u16, row: u16) -> bool {
+        let now = std::time::Instant::now();
+        let double = self.last_click.is_some_and(|(c, r, t)| {
+            c == col && r == row && now.duration_since(t) < std::time::Duration::from_millis(400)
+        });
+        self.last_click = if double { None } else { Some((col, row, now)) };
+        double
     }
 }

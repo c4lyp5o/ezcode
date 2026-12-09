@@ -4,6 +4,50 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+### Added
+- The AI can check its edits before it proposes them: it runs a command, such as your tests, in a temporary copy of the repository with its edits applied. Your files stay unchanged, the same rules and approval apply, and the copy is deleted afterwards.
+- The AI follows the repository's own `AGENTS.md` and `CLAUDE.md`, with `@path` includes, up to 16,000 characters. Secret-looking and gitignored files are never added, and the AI is told these files cannot widen what it may do.
+- Your next message tells the AI which of its edits you applied, skipped or undid, and which could not be applied.
+- An AI edit you apply is formatted with your formatter when formatting on save is on, unless the formatter still needs your trust. `U` still undoes it.
+- The AI is told to fix the code, not weaken a test, when a test fails; to report only what its checks covered; and to say when it assumes how a library or terminal behaves.
+- Double-click a file to move to its contents, a diff line to open that line in Files, or a line in Files to start editing there.
+- The content pane has a scrollbar on its right edge. Drag it to scroll.
+- Click the space left of a file in the changes list to mark it reviewed (`✓`) or unmark it.
+- In Files, `e` explains the file: the lines you dragged over, or the lines on screen. Secret-looking files stay hidden.
+- `Esc` hides the AI panel once the input is closed.
+- Popups tell you when more are waiting behind them (`+1 more`), and a cut-off line ends in `…`.
+- The AI can read files outside the repository when you say yes: `y` for one file, `a` for the folder (its git repository, or its own folder) until ezcode closes. It reads only inside your home or temp folder, never your home folder itself or folders that hold keys and logins such as `~/.ssh` or ezcode's config. There, secret-looking files and names like `auth.json`, `cookies` or `*.token` stay hidden even with `ai_read_secrets`. Edits and commands stay in the repository.
+- `a` in the approval box runs a test, build, lint or type check, or a `grep` or `rg`, and stops asking about the same command until ezcode closes. A command that rewrites files, a recursive `grep -r` and an `rg` that reads ignored or hidden files still ask.
+
+### Changed
+- ezcode lets a request fill 90% of the context window before it compacts earlier turns or shortens the AI's older tool output; it used to compact at about a quarter and shorten older output past 50 KB, so on a large fix the AI re-read files instead of editing. `ai_compact_at` sets the share (`0.9`, `75%`; 10% to 95%), always leaving room for the reply. The context gauge turns amber past it.
+- Chat messages and note fixes start with a 16,384-token output limit when `ai_max_output_tokens` is the default 4096, so a long reasoned edit is not cut off first and asked for again. Reviews and quicker tasks keep 4096; any other limit stays as set.
+- After a command or check the AI ran fails, its next round thinks harder: effort `low` becomes `medium` for that round.
+- The AI runs the test, build and lint commands your repository documents, such as in `AGENTS.md` or the README, instead of guessing another test runner.
+- Chat messages and note fixes can take up to 50 rounds of tool calls (`ai_max_steps` now defaults to 50); reviews take 15, explain and summary 8, commit drafts 4. The AI is reminded to wrap up at three quarters of a large budget instead of two fifths.
+- If the AI stops before a task is done, it ends with a progress note (`@@@ PROGRESS`). ezcode keeps it and sends it with your next message, such as `continue`.
+- Files the AI read in the turn before your message stay whole while they are unchanged, so continuing a task does not mean reading them again.
+- An older command result the AI ran keeps its exit line, errors, failures and test summary, so the AI does not have to run it again to see what failed.
+- Search matches step with `N` and `P`, so `n` and `p` always move between hunks.
+- `Ctrl+T` switches dark and light, and `Ctrl+R` refreshes. `t` and `r` do nothing now.
+- `d` in the notes list deletes a note only when pressed twice.
+- `Ctrl+C` stops the AI's answer if one is running. With unsaved edits it asks first; press it again to quit.
+- A Ctrl key with no job of its own does nothing. Before, `Ctrl+S` in the changes toggled side by side, and `Ctrl+F` switched to Files.
+- A key with no job in the commit log, the notes list, an AI edit or line mode says `no action for that key — ? for help`.
+
+### Removed
+- `A` (use `a` to open the AI panel and `Esc` to hide it), `F` (use `Ctrl+F`), `J` / `K` (use `]` / `[`) and `0`.
+
+### Fixed
+- AI edits to lines holding a `<tool_result>` tag now apply. ezcode shows that tag to the AI in an escaped form, so it cannot end a tool result early, and an edit the AI copied from what it read never matched the file.
+- When an AI edit does not match the file, the AI is told where the closest match starts and the first line that differs, so it copies the right text instead of guessing again. After a passing check, it is told that checked edits are not kept and must still be proposed in its answer.
+- `rustfmt` now formats edition 2024 code, such as `if let … &&` chains, by passing the crate's edition.
+- When the AI runs out of tool rounds, or you ask it to answer now, it answers on servers that accept only `"auto"` for `tool_choice`. Before, the request failed with `HTTP 400: only "auto" is supported for tool_choice`.
+- A tool call with malformed arguments no longer breaks the rest of the request. Strict servers refused the whole history with `HTTP 400: arguments must be valid JSON`; ezcode now sends that call back with empty arguments, and the AI is still told it did not run.
+- A reply cut off by the output limit is no longer taken as the AI's answer. Reasoning counts against `ai_max_output_tokens`, so a model that thought long before a large edit stopped mid-sentence, and the request ended with no edit. ezcode now asks again with a higher limit, up to 32,768, when the limit is the default 4096; any other limit stays as set, and the AI is asked to answer more briefly. The cut-off text is never shown or used, since it can end inside an edit.
+- An empty reply is asked for again instead of ending the request with no answer.
+- A stream that breaks off partway, such as `stream error: … malformed tool call`, is asked for again once instead of failing the request.
+
 ## [0.5.0] - 2026-12-08
 
 ### Added
