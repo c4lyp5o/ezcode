@@ -395,11 +395,11 @@ pub fn snapshot(chat: &Chat, msgs: &[Value], preserve_turns: bool) -> String {
     if preserve_turns {
         crate::llm::trim_prior_turns(&mut msgs);
     } else {
-        let context = chat
-            .cfg
-            .as_ref()
-            .map_or(crate::llm::DEFAULT_CONTEXT, |c| c.context);
-        crate::llm::compact_for_save(&mut msgs, crate::llm::Limits::for_context(context));
+        let limits = chat.cfg.as_ref().map_or(
+            crate::llm::Limits::new(crate::llm::DEFAULT_CONTEXT, crate::llm::DEFAULT_COMPACT_AT),
+            crate::llm::Limits::of,
+        );
+        crate::llm::compact_for_save(&mut msgs, limits);
     }
     let refs: Vec<Value> = chat
         .refs

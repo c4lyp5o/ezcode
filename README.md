@@ -325,7 +325,8 @@ ezcode reads settings in this order. The first one that is set wins:
 | `ai_commands` | `EZCODE_AI_COMMANDS` | none: commands the AI may run without asking, separated by commas. See [Let the AI run commands](#let-the-ai-run-commands) |
 | `ai_run_commands` | `EZCODE_AI_RUN_COMMANDS` | `true`: `false` stops the AI from asking to run commands at all |
 | `ai_timeout` | `EZCODE_AI_TIMEOUT` | `600`: seconds the model may stay silent before ezcode stops waiting (30 to 3600). Reasoning models can think for minutes before they write |
-| `ai_context` | `EZCODE_AI_CONTEXT` | `200k`: your model's context window, such as `32k`, `128k` or `1m` (16k to 2m). ezcode keeps each request to about half of it and compacts the chat before it gets there. Set it lower for a smaller model, or it will hit the limit and recover more often. You can also change it for this session with `/context` |
+| `ai_context` | `EZCODE_AI_CONTEXT` | `200k`: your model's context window, such as `32k`, `128k` or `1m` (16k to 2m). Set it lower for a smaller model, or it will hit the limit and recover more often. You can also change it for this session with `/context` |
+| `ai_compact_at` | `EZCODE_AI_COMPACT_AT` | `0.9`: how full the context window may get before ezcode compacts earlier turns, such as `0.8` or `75%` (10% to 95%). It always leaves room for the reply. Lower it to send less per request |
 
 To try a model once without a file:
 
@@ -335,7 +336,7 @@ EZCODE_MODEL=gpt-4o-mini EZCODE_API_KEY=sk-your-key ezcode
 
 A repository's `.ezcode` cannot set `base_url`, `api_key`, `ai_read_secrets`, `ai_commands`,
 `ai_run_commands`, `ai_timeout`, `ai_prompt_cache`, `ai_max_output_tokens`,
-`ai_reasoning_effort` or `ai_context`, so cloning a repository cannot redirect your key, expose ignored files,
+`ai_reasoning_effort`, `ai_context` or `ai_compact_at`, so cloning a repository cannot redirect your key, expose ignored files,
 change provider request controls or let itself run commands.
 
 ### How it works
@@ -359,8 +360,8 @@ chat and its summary of earlier turns, and keeps your saved notes.
 
 The gauge on the panel's bottom border, such as `context ━━────── 42k/200k`, shows how much of
 the model's context window your last question used. `~` means ezcode estimated it. It turns
-amber past half, the most ezcode aims to use, and red when full. Set the window with
-`ai_context` or `/context`.
+amber past `ai_compact_at` (90% by default), where ezcode compacts, and red when full. Set
+the window with `ai_context` or `/context`.
 
 ezcode keeps folder memory in your config directory and shares it across worktrees of the
 same repository. Start a line in your message with `Project fact:` or `Preference:` to save
@@ -535,6 +536,7 @@ ai_max_steps = 50
 ai_prompt_cache = true
 ai_max_output_tokens = 4096
 ai_context = 200k
+ai_compact_at = 0.9
 
 format.ts,tsx,js,jsx,json = biome
 format.css,html,md,yaml = prettier

@@ -82,40 +82,72 @@ const RUN_STUB_KEEP: usize = 1_200;
 const IDE_CONTEXT_TRIMMED: &str = "\n\n[IDE context trimmed]";
 /// The model context window, in tokens, ezcode plans for when `ai_context` is not set.
 pub const DEFAULT_CONTEXT: usize = 200_000;
-/// The window the byte limits below are tuned for; [`Limits`] scales them to `ai_context`.
+/// The window the tool-batch limits are tuned for; [`Limits`] scales them to `ai_context`.
 const BASE_CONTEXT: usize = 64_000;
 const MIN_CONTEXT: usize = 16_000;
 const MAX_CONTEXT: usize = 2_000_000;
-/// Auto-compact triggers once the serialized history crosses this size, compacting older
-/// turns down to [`COMPACT_TARGET`] so prompt caching stays stable across subsequent turns.
-const HISTORY_MAX: usize = 60_000;
-const COMPACT_TARGET: usize = 24_000;
-/// Cap for `.git/ezcode-chat.json` so uncompacted turns survive a restart for AI compaction.
-const SAVED_HISTORY_MAX: usize = 120_000;
+/// Percent of the window a request may fill before ezcode compacts earlier turns
+/// (`ai_compact_at`). It used to compact at about a quarter of the window.
+pub const DEFAULT_COMPACT_AT: usize = 90;
+const MIN_COMPACT_AT: usize = 10;
+const MAX_COMPACT_AT: usize = 95;
+/// Serialized request bytes per token, on the safe side: ezllm's ledger counted about 3.3
+/// for ezcode's requests (JSON-escaped code and prose), so dividing by 3 overestimates the
+/// tokens a little and a request stays under the share it aims for.
+const BYTES_PER_TOKEN: usize = 3;
 
-/// Byte limits for the history and tool output, scaled from the model's context window
-/// so a request stays near half of it, leaving room for the answer and its reasoning.
+/// Byte limits for the history and tool output, sized from the model's context window and
+/// `ai_compact_at`, always leaving room for the reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
+    /// a request this big compacts earlier turns, at the start of a request
     history: usize,
+    /// what compaction drops earlier turns down to, so the cache stays stable for a while
     compact_target: usize,
+    /// cap for `.git/ezcode-chat.json`, so uncompacted turns survive a restart
     saved_history: usize,
+    /// cap for the newest batch of tool results
     batch: usize,
     batch_target: usize,
 }
 
 impl Limits {
-    pub fn for_context(tokens: usize) -> Self {
-        let tokens = tokens.clamp(MIN_CONTEXT, MAX_CONTEXT) as u64;
-        let scale = |base: usize| (base as u64 * tokens / BASE_CONTEXT as u64) as usize;
+    pub fn new(tokens: usize, compact_at: usize) -> Self {
+        let tokens = tokens.clamp(MIN_CONTEXT, MAX_CONTEXT);
+        let scale = |base: usize| (base as u64 * tokens as u64 / BASE_CONTEXT as u64) as usize;
+        // room for the reply: the long-task output limit, or a quarter of a small window
+        let reply = WORK_OUTPUT_TOKENS.min(tokens / 4);
+        let at =
+            (tokens * compact_at.clamp(MIN_COMPACT_AT, MAX_COMPACT_AT) / 100).min(tokens - reply);
+        let history = at * BYTES_PER_TOKEN;
         Self {
-            history: scale(HISTORY_MAX),
-            compact_target: scale(COMPACT_TARGET),
-            saved_history: scale(SAVED_HISTORY_MAX),
+            history,
+            compact_target: history * 2 / 5,
+            saved_history: history * 2,
             batch: scale(TRIM_TRIGGER),
             batch_target: scale(TRIM_TARGET),
         }
     }
+
+    /// The limits for this configuration.
+    pub fn of(cfg: &AiConfig) -> Self {
+        Self::new(cfg.context, cfg.compact_at)
+    }
+}
+
+/// Read `ai_compact_at`: a share such as `0.9`, or a percent such as `90%` or `90`, from
+/// 10% to 95%. Anything else is ignored, so the default stays.
+pub fn parse_compact_at(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    let (num, percent) = match s.strip_suffix('%') {
+        Some(n) => (n.trim(), true),
+        None => (s, false),
+    };
+    let v: f64 = num.parse().ok().filter(|v: &f64| v.is_finite())?;
+    let pct = if percent || v > 1.0 { v } else { v * 100.0 }.round();
+    (MIN_COMPACT_AT as f64..=MAX_COMPACT_AT as f64)
+        .contains(&pct)
+        .then_some(pct as usize)
 }
 
 /// Read a context window such as `200000`, `200k` or `1m`, kept within what ezcode supports.
@@ -302,7 +334,11 @@ pub fn compact_with_memory(
     memory: Option<&mut crate::memory::Memory>,
 ) -> bool {
     trim_prior_turns(msgs);
-    drop_turns_over(msgs, HISTORY_MAX, memory)
+    drop_turns_over(
+        msgs,
+        Limits::new(BASE_CONTEXT, DEFAULT_COMPACT_AT).history,
+        memory,
+    )
 }
 
 fn drop_turns_over(
@@ -594,7 +630,7 @@ pub fn spawn(
         let url = format!("{}/chat/completions", cfg.base_url);
         let tool_specs = tools::specs(cfg.run_commands);
         let cache_key = prompt_cache_key(&root, &cfg.model);
-        let limits = Limits::for_context(cfg.context);
+        let limits = Limits::of(&cfg);
         let mut max_tokens_cap = work_output_cap(cfg.max_output_tokens, cfg.max_steps, cfg.context);
         let mut overflow_retries = 0usize;
         let mut saved = Baseline {
@@ -1337,7 +1373,7 @@ fn auto_compact_if_needed(
 ) -> bool {
     let sizes: Vec<usize> = msgs.iter().map(|m| m.to_string().len()).collect();
     let total: usize = sizes.iter().sum();
-    let limits = Limits::for_context(cfg.context);
+    let limits = Limits::of(cfg);
     if total <= limits.history {
         return true;
     }
@@ -3186,7 +3222,7 @@ mod tests {
     }
 
     fn base() -> Limits {
-        Limits::for_context(BASE_CONTEXT)
+        Limits::new(BASE_CONTEXT, DEFAULT_COMPACT_AT)
     }
 
     #[test]
@@ -3517,7 +3553,7 @@ mod tests {
         assert!(compact_with_memory(&mut many, Some(&mut mem)));
         assert!(mem.summary.contains("q") && mem.summary.contains("-> ans"));
         let total: usize = many.iter().map(|m| m.to_string().len()).sum();
-        assert!(total <= HISTORY_MAX, "{total}");
+        assert!(total <= base().history, "{total}");
         assert_eq!(many[0]["role"], "system");
         assert_eq!(many[1]["role"], "user", "starts on a whole turn");
         assert!(
@@ -3613,17 +3649,43 @@ mod tests {
 
     #[test]
     fn limits_scale_with_the_context_window() {
-        let at_base = base();
-        assert_eq!(at_base.history, HISTORY_MAX);
-        assert_eq!(at_base.batch, TRIM_TRIGGER);
-        let default = Limits::for_context(DEFAULT_CONTEXT);
-        assert_eq!(default.history, HISTORY_MAX * 200 / 64);
+        // 90% of 200k tokens, at 3 bytes a token
+        let default = Limits::new(DEFAULT_CONTEXT, DEFAULT_COMPACT_AT);
+        assert_eq!(default.history, 180_000 * 3);
+        assert_eq!(default.compact_target, default.history * 2 / 5);
+        assert_eq!(default.batch, TRIM_TRIGGER * 200 / 64);
         assert_eq!(default.batch_target, TRIM_TARGET * 200 / 64);
-        assert_eq!(Limits::for_context(1), Limits::for_context(MIN_CONTEXT));
+        // a small window keeps a quarter for the reply: 64k - 16k, not 90% of 64k
+        assert_eq!(base().history, (64_000 - 16_000) * 3);
+        assert_eq!(base().batch, TRIM_TRIGGER);
+        // the tiniest keeps a quarter for the reply
+        assert_eq!(Limits::new(1, 90).history, 12_000 * 3);
+        assert_eq!(Limits::new(1, 90), Limits::new(MIN_CONTEXT, 90));
+        assert_eq!(Limits::new(usize::MAX, 90), Limits::new(MAX_CONTEXT, 90));
+        // ai_compact_at moves it, within 10% to 95%
+        assert_eq!(Limits::new(DEFAULT_CONTEXT, 50).history, 100_000 * 3);
         assert_eq!(
-            Limits::for_context(usize::MAX),
-            Limits::for_context(MAX_CONTEXT)
+            Limits::new(DEFAULT_CONTEXT, 1),
+            Limits::new(DEFAULT_CONTEXT, 10)
         );
+        assert_eq!(Limits::new(1_000_000, 99).history, 950_000 * 3);
+
+        for (raw, want) in [
+            ("0.9", Some(90)),
+            ("0.75", Some(75)),
+            ("90%", Some(90)),
+            (" 85 % ", Some(85)),
+            ("80", Some(80)),
+            ("0.1", Some(10)),
+            ("0.95", Some(95)),
+            ("1", None),
+            ("0.05", None),
+            ("96%", None),
+            ("nan", None),
+            ("half", None),
+        ] {
+            assert_eq!(parse_compact_at(raw), want, "{raw}");
+        }
 
         for (raw, want) in [
             ("200000", Some(200_000)),

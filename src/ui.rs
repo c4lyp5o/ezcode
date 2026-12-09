@@ -1658,7 +1658,8 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         block = block.title_top(et.right_aligned());
     }
     // context gauge: how full the model's window was on the newest request (`~` estimates
-    // it from the history). Past half, the share ezcode aims for, it turns to a warning.
+    // it from the history). Past `ai_compact_at`, where ezcode compacts, it turns to a
+    // warning.
     if let Some(cfg) = &c.cfg
         && area.width >= 30
     {
@@ -1668,7 +1669,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         let filled = used.saturating_mul(CELLS).div_ceil(window).min(CELLS) as usize;
         let color = if used >= window {
             p.bad
-        } else if used.saturating_mul(2) > window {
+        } else if used.saturating_mul(100) > window.saturating_mul(cfg.compact_at as u64) {
             p.warn
         } else {
             p.accent

@@ -19,6 +19,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - `a` in the approval box runs a test, build, lint or type check, or a `grep` or `rg`, and stops asking about the same command until ezcode closes. A command that rewrites files, a recursive `grep -r` and an `rg` that reads ignored or hidden files still ask.
 
 ### Changed
+- ezcode lets the chat fill 90% of the context window before it compacts earlier turns; it used to compact at about a quarter. `ai_compact_at` sets the share (`0.9`, `75%`; 10% to 95%), always leaving room for the reply. The context gauge turns amber past it.
 - Chat messages and note fixes start with a 16,384-token output limit when `ai_max_output_tokens` is the default 4096, so a long reasoned edit is not cut off first and asked for again. Reviews and quicker tasks keep 4096; any other limit stays as set.
 - After a command or check the AI ran fails, its next round thinks harder: effort `low` becomes `medium` for that round.
 - The AI runs the test, build and lint commands your repository documents, such as in `AGENTS.md` or the README, instead of guessing another test runner.

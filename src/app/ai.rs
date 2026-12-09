@@ -159,8 +159,9 @@ impl App {
             }
         }
         self.msg = format!(
-            "context window {}: ezcode keeps each request to about half (ai_context keeps it)",
-            llm::context_label(cfg.context)
+            "context window {}: ezcode compacts at {}% of it (ai_context and ai_compact_at keep it)",
+            llm::context_label(cfg.context),
+            cfg.compact_at
         );
     }
 
