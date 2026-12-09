@@ -1228,11 +1228,24 @@ fn draw_run_ask(f: &mut Frame, ask: &mut crate::llm::RunAsk, p: &Palette) -> Rec
         "Runs as you, with access to your files and network. Tests and builds run repository code.",
         room,
     ).into_iter().map(|s| Line::styled(s, Style::new().fg(p.dim))));
+    if let Some(prefix) = &ask.allow_all {
+        body.extend(
+            crate::chat::wrap(
+                &format!(
+                    "a also runs every `{prefix}` command without asking until ezcode closes."
+                ),
+                room,
+            )
+            .into_iter()
+            .map(|s| Line::styled(s, Style::new().fg(p.dim))),
+        );
+    }
 
-    let footer = if room >= 32 {
-        "↑/↓ scroll · n decline · y run"
-    } else {
-        "↑/↓ · n · y"
+    let footer = match (room >= 32, ask.allow_all.is_some()) {
+        (true, true) => "↑/↓ scroll · n decline · y run · a allow all",
+        (true, false) => "↑/↓ scroll · n decline · y run",
+        (false, true) => "↑/↓ · n · y · a",
+        (false, false) => "↑/↓ · n · y",
     };
     let pending = if room >= 32 {
         "↓ more · n decline · Ctrl-C stop"

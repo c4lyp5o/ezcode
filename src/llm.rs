@@ -445,6 +445,8 @@ pub struct Controls {
     pub wrap: Arc<AtomicBool>,
     /// containers the AI started this session; it may change only these
     pub owned: Arc<Mutex<HashSet<String>>>,
+    /// commands the user allowed with `a` this session (`run::allow_all_prefix`)
+    pub allowed: Arc<Mutex<Vec<String>>>,
     pub active_commands: Arc<crate::run::ActiveCommands>,
     /// current branch name for refreshing the system prompt after compaction
     pub branch: String,
@@ -577,6 +579,7 @@ pub fn spawn(
         cancel,
         wrap,
         owned,
+        allowed,
         active_commands,
         branch,
         mut memory,
@@ -889,6 +892,7 @@ call, or give your answer.",
                 &tx,
                 &cancel,
                 &owned,
+                &allowed,
                 &active_commands,
                 &mut previews,
                 &reads,
@@ -1713,6 +1717,7 @@ fn execute_calls(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
+    allowed: &Mutex<Vec<String>>,
     active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
     reads: &tools::ReadCache,
@@ -1758,6 +1763,7 @@ fn execute_calls(
                     tx,
                     cancel,
                     owned,
+                    allowed,
                     active_commands,
                     previews,
                 )
@@ -1769,6 +1775,7 @@ fn execute_calls(
                     tx,
                     cancel,
                     owned,
+                    allowed,
                     active_commands,
                     previews,
                 )
@@ -1980,6 +1987,9 @@ pub struct RunAsk {
     pub place: Option<String>,
     /// reasons to read it twice (`run::warnings`), worked out from the parsed words
     pub warnings: Vec<&'static str>,
+    /// what `a` would allow for the rest of the session (`run::allow_all_prefix`); `None`
+    /// offers only `y` and `n`
+    pub allow_all: Option<String>,
     pub reply: Sender<bool>,
     pub scroll: usize,
     pub max_scroll: usize,
@@ -2061,6 +2071,7 @@ fn run_command(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
+    allowed: &Mutex<Vec<String>>,
     active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
 ) -> String {
@@ -2081,7 +2092,7 @@ fn run_command(
             return format!("$ {shown}\nnot run: {why}");
         }
     };
-    if let Err(why) = approve(&words, &shown, None, cfg, tx, cancel) {
+    if let Err(why) = approve(&words, &shown, None, cfg, allowed, tx, cancel) {
         return why;
     }
     if cancel.load(Ordering::Relaxed) {
@@ -2134,17 +2145,21 @@ fn command_words(v: &Value) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// Ask the user to run `words` unless their own `ai_commands` allow it. `Err` holds the
-/// tool result when it will not run.
+/// Ask the user to run `words` unless their own `ai_commands`, or an `a` earlier this
+/// session, allow it. `Err` holds the tool result when it will not run.
 fn approve(
     words: &[String],
     shown: &str,
     place: Option<String>,
     cfg: &AiConfig,
+    allowed: &Mutex<Vec<String>>,
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    if crate::run::allowed(words, &cfg.commands) {
+    let session = allowed.lock().map(|a| a.clone()).unwrap_or_default();
+    if crate::run::allowed(words, &cfg.commands)
+        || crate::run::allowed_this_session(words, &session)
+    {
         return Ok(());
     }
     let (reply, answer) = std::sync::mpsc::channel();
@@ -2152,6 +2167,7 @@ fn approve(
         cmd: shown.to_string(),
         place,
         warnings: crate::run::warnings(words),
+        allow_all: crate::run::allow_all_prefix(words),
         reply,
         scroll: 0,
         max_scroll: 0,
@@ -2188,6 +2204,7 @@ fn check_edits(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
+    allowed: &Mutex<Vec<String>>,
     active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
 ) -> String {
@@ -2243,7 +2260,7 @@ fn check_edits(
         edits.len(),
         files.join(", ")
     );
-    if let Err(why) = approve(&words, &shown, Some(place), cfg, tx, cancel) {
+    if let Err(why) = approve(&words, &shown, Some(place), cfg, allowed, tx, cancel) {
         return why;
     }
     if cancel.load(Ordering::Relaxed) {

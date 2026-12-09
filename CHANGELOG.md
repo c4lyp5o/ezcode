@@ -16,6 +16,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - In Files, `e` explains the file: the lines you dragged over, or the lines on screen. Secret-looking files stay hidden.
 - `Esc` hides the AI panel once the input is closed.
 - Popups tell you when more are waiting behind them (`+1 more`), and a cut-off line ends in `…`.
+- `a` in the approval box runs a test, build, lint or type check, or a `grep` or `rg`, and stops asking about the same command until ezcode closes. A command that rewrites files, a recursive `grep -r` and an `rg` that reads ignored or hidden files still ask.
 
 ### Changed
 - Chat messages and note fixes start with a 16,384-token output limit when `ai_max_output_tokens` is the default 4096, so a long reasoned edit is not cut off first and asked for again. Reviews and quicker tasks keep 4096; any other limit stays as set.

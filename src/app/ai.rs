@@ -598,6 +598,7 @@ impl App {
                 cancel: self.chat.cancel.clone(),
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
+                allowed: self.chat.allowed.clone(),
                 active_commands: self.chat.active_commands.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
@@ -657,6 +658,7 @@ impl App {
                 cancel: self.chat.cancel.clone(),
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
+                allowed: self.chat.allowed.clone(),
                 active_commands: self.chat.active_commands.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
@@ -819,8 +821,9 @@ impl App {
         }
     }
 
-    /// `y` runs the command the AI asked for, `n` or `Esc` declines it (the AI is told),
-    /// and `Ctrl-C` declines and cancels the whole AI run.
+    /// `y` runs the command the AI asked for, `a` runs it and allows the same check or
+    /// search without asking until ezcode closes, `n` or `Esc` declines it (the AI is
+    /// told), and `Ctrl-C` declines and cancels the whole AI run.
     pub(super) fn run_ask_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(ask) = &mut self.run_ask {
@@ -840,13 +843,24 @@ impl App {
                 }
                 return;
             }
-            if k.code == KeyCode::Char('y') && !ctrl && !ask.can_approve {
+            if matches!(k.code, KeyCode::Char('y' | 'a')) && !ctrl && !ask.can_approve {
                 self.msg = "scroll to the end before approving the command".into();
                 return;
             }
         }
+        let mut all = None;
         let yes = match k.code {
             KeyCode::Char('y') if !ctrl => true,
+            KeyCode::Char('a') if !ctrl => {
+                let Some(prefix) = self.run_ask.as_ref().and_then(|a| a.allow_all.clone()) else {
+                    return;
+                };
+                if let Ok(mut allowed) = self.chat.allowed.lock() {
+                    allowed.push(prefix.clone());
+                }
+                all = Some(prefix);
+                true
+            }
             KeyCode::Char('n') | KeyCode::Esc => false,
             KeyCode::Char('c') if ctrl => {
                 self.cancel_ai();
@@ -856,7 +870,9 @@ impl App {
         };
         if let Some(llm::RunAsk { cmd, reply, .. }) = self.run_ask.take() {
             let _ = reply.send(yes);
-            self.msg = if yes {
+            self.msg = if let Some(prefix) = all {
+                format!("running {cmd} · `{prefix}` now runs without asking until ezcode closes")
+            } else if yes {
                 format!("running {cmd}")
             } else {
                 format!("did not run {cmd}")

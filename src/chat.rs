@@ -273,6 +273,8 @@ pub struct Chat {
     pub wrap: Arc<AtomicBool>,
     /// containers the AI started this session (by engine and full ID): the only ones it may stop or change
     pub owned: Arc<Mutex<HashSet<String>>>,
+    /// commands the user allowed with `a` in the approval box; kept until ezcode closes
+    pub allowed: Arc<Mutex<Vec<String>>>,
     pub active_commands: Arc<crate::run::ActiveCommands>,
     /// lines scrolled up from the bottom
     pub scroll: usize,
@@ -312,6 +314,7 @@ impl Chat {
             cancel: Arc::new(AtomicBool::new(false)),
             wrap: Arc::new(AtomicBool::new(false)),
             owned: Default::default(),
+            allowed: Default::default(),
             active_commands: Default::default(),
             scroll: 0,
             refs: vec![],

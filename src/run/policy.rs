@@ -1082,7 +1082,7 @@ fn secret_word(s: &str) -> bool {
 
 /// Does the single-dash option `a` hold one of `letters`, first (`-cprint(1)`) or in a
 /// group of letters (`-lc`, `-ne`)?
-fn short_opt_has(a: &str, letters: &[char]) -> bool {
+pub(crate) fn short_opt_has(a: &str, letters: &[char]) -> bool {
     let Some(rest) = a.strip_prefix('-') else {
         return false;
     };

@@ -385,9 +385,13 @@ The AI can ask to run one command, such as your tests, and read the result. Noth
 until you say yes.
 
 When it asks, review the command in the approval box. If it spans several pages,
-scroll to the end before pressing `y`.
+scroll to the end before pressing `y` or `a`.
 
 - `y` runs it in the repository's top folder. The AI gets the exit code. For a long successful run, it sees the last few lines and can read the retained log during the same answer without running the command again. Failed runs include diagnostics immediately.
+- `a` runs it too, and stops asking about commands that start the same way until you close
+  ezcode. It is offered for tests, builds, lints and type checks, such as `cargo test` or
+  `npm run lint`, and for `grep` and `rg`. The box says what it allows, for example
+  "a also runs every `cargo test` command without asking until ezcode closes."
 - `n` or `Esc` skips it. The AI is told, and carries on without it.
 - `Ctrl+C` skips it and stops the AI.
 
@@ -455,7 +459,11 @@ then starts with `Run in a temporary copy of the repository with 2 proposed edit
 You should see a line in the chat such as `checked edits: cargo test → exit code 0 after 9.1s`.
 The edits still reach you as proposals: nothing is written until you press `y`.
 
-To stop being asked about commands you trust, list them in your global config file. A
+Some commands still ask after `a`, because they reach further: one that rewrites files, such
+as `--fix`, a recursive `grep -r`, which reads gitignored files such as `.env`, and an `rg`
+that reads ignored or hidden files (`--no-ignore`, `--hidden`, `-u`).
+
+To stop being asked for good, list the commands you trust in your global config file. A
 command matches when it starts with the words of one entry, so `bun test` also allows
 `bun test tests/qr.test.js`. An entry must name the program: `npx` on its own allows nothing,
 while `npx vitest` allows `npx vitest run`:

@@ -3012,6 +3012,7 @@ fn long_command_cannot_be_approved_until_the_last_page_is_visible() {
         cmd: format!("cargo test {} last-argument", "many-tests ".repeat(100)),
         place: None,
         warnings: vec!["READ THIS LAST WARNING"],
+        allow_all: None,
         reply,
         scroll: 0,
         max_scroll: 0,
@@ -3034,6 +3035,86 @@ fn long_command_cannot_be_approved_until_the_last_page_is_visible() {
     assert!(app.run_ask.as_ref().unwrap().can_approve);
     app.key(KeyCode::Char('y').into());
     assert_eq!(answer.try_recv(), Ok(true));
+}
+
+#[test]
+fn a_allows_the_same_search_for_the_session_but_a_recursive_one_still_asks() {
+    use ratatui::crossterm::event::KeyCode;
+    use serde_json::json;
+    let d = TempDir(std::env::temp_dir().join(format!("ezcode-allow-all-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*d);
+    std::fs::create_dir_all(&*d).unwrap();
+    sh(&d, &["init", "-q"]);
+    std::fs::write(d.join("notes.txt"), "hello\n").unwrap();
+    let mut app = App::new(d.to_path_buf());
+    app.chat_send("/clear".into());
+    // one AI run in the same app: the model asks to run `command`, then answers. Returns
+    // the popup text when it was asked, after pressing `key`.
+    let run = |app: &mut App, command: &str, key: KeyCode| -> Option<String> {
+        let call = json!({"tool_calls": [{"index": 0, "id": "r1", "type": "function",
+            "function": {"name": "run_command", "arguments": json!({"command": command}).to_string()}}]});
+        let (url, _) = fake_llm_rec(vec![
+            sse(&[json!({"role": "assistant", "content": ""}), call]),
+            sse(&[json!({"content": "Done."})]),
+        ]);
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: url,
+            api_key: String::new(),
+            model: "test".into(),
+            read_secrets: false,
+            max_steps: crate::llm::DEFAULT_MAX_STEPS,
+            prompt_cache: false,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            run_commands: true,
+            commands: vec![],
+            timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+            context: 64_000,
+        });
+        app.chat_send("search the notes".into());
+        let start = std::time::Instant::now();
+        let mut popup = None;
+        while app.chat.busy && start.elapsed().as_secs() < 15 {
+            app.chat_poll();
+            if app.run_ask.is_some() {
+                let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+                t.draw(|f| draw(f, app)).unwrap();
+                popup = Some(screen(&t));
+                app.key(key.into());
+                assert!(app.run_ask.is_none());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!app.chat.busy, "AI run did not finish");
+        popup
+    };
+
+    let popup = run(&mut app, "grep -n hello notes.txt", KeyCode::Char('a')).expect("asked");
+    assert!(popup.contains("a allow all"), "{popup}");
+    assert!(
+        popup.contains("every `grep` command without asking"),
+        "{popup}"
+    );
+    assert!(
+        app.msg.contains("`grep` now runs without asking"),
+        "{}",
+        app.msg
+    );
+    // the same search with other options runs without asking
+    assert_eq!(
+        run(&mut app, "grep -c hello notes.txt", KeyCode::Char('n')),
+        None
+    );
+    // a recursive one reads gitignored files, so it asks, and offers only y and n
+    let popup = run(&mut app, "grep -rn hello .", KeyCode::Char('n')).expect("asked");
+    assert!(!popup.contains("a allow all"), "{popup}");
+    // and a command that is neither a check nor a search ignores `a`
+    let popup = run(&mut app, "git --version", KeyCode::Char('n')).expect("asked");
+    assert!(!popup.contains("a allow all"), "{popup}");
+    assert_eq!(
+        app.chat.allowed.lock().unwrap().clone(),
+        vec!["grep".to_string()]
+    );
 }
 
 #[test]
