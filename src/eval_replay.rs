@@ -19,7 +19,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Commands the AI may run, directly or with `check_edits`.
-const ALLOWED: &[&str] = &["cargo test", "cargo check", "cargo build", "cargo clippy"];
+const ALLOWED: &[&str] = &[
+    "cargo test",
+    "cargo check",
+    "cargo build",
+    "cargo clippy",
+    "cargo fmt --check",
+];
 
 struct Case {
     /// the fix commit
@@ -60,6 +66,30 @@ const CASES: &[Case] = &[
     Case {
         fix: "943f994",
         about: "the end of command output survives a cut tool batch",
+    },
+    Case {
+        fix: "e46121b",
+        about: "every tool call is answered when a read-only tool panics",
+    },
+    Case {
+        fix: "879003f",
+        about: "response usage is counted once",
+    },
+    Case {
+        fix: "1766f8d",
+        about: "compaction is committed as a recoverable checkpoint",
+    },
+    Case {
+        fix: "e63f825",
+        about: "confirmed notes are followed and the summary is fenced as data",
+    },
+    Case {
+        fix: "3bc2539",
+        about: "the review diff survives trimming a turn's tool output",
+    },
+    Case {
+        fix: "0294a1b",
+        about: "edits copied from an escaped read apply",
     },
 ];
 
@@ -337,7 +367,11 @@ fn eval_replay() {
                 if show.status.success() {
                     let text = String::from_utf8_lossy(&show.stdout)
                         .replace(OLD_POLICY_REPO, NEW_POLICY_REPO);
-                    std::fs::write(d.join(path), text).unwrap();
+                    let full = d.join(path);
+                    if let Some(p) = full.parent() {
+                        std::fs::create_dir_all(p).unwrap();
+                    }
+                    std::fs::write(full, text).unwrap();
                 }
             }
             let (fixed, after) = cargo_test(&d);
@@ -412,7 +446,10 @@ fn eval_replay() {
             (None, false) => "tests still fail".into(),
         };
         if !missing.is_empty() {
-            v = format!("{v}, but changed the fix's tests in {}", missing.join(", "));
+            v = format!(
+                "not solved: {v}, but changed the fix's tests in {}",
+                missing.join(", ")
+            );
         }
         wins += usize::from(win);
         rounds += o.rounds;
