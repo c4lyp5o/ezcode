@@ -490,6 +490,8 @@ pub struct Controls {
     pub owned: Arc<Mutex<HashSet<String>>>,
     /// commands the user allowed with `a` this session (`run::allow_all_prefix`)
     pub allowed: Arc<Mutex<Vec<String>>>,
+    /// folders outside the repository the user let the AI read this session
+    pub read_folders: Arc<Mutex<Vec<PathBuf>>>,
     pub active_commands: Arc<crate::run::ActiveCommands>,
     /// current branch name for refreshing the system prompt after compaction
     pub branch: String,
@@ -623,6 +625,7 @@ pub fn spawn(
         wrap,
         owned,
         allowed,
+        read_folders,
         active_commands,
         branch,
         mut memory,
@@ -936,6 +939,7 @@ call, or give your answer.",
                 &cancel,
                 &owned,
                 &allowed,
+                &read_folders,
                 &active_commands,
                 &mut previews,
                 &reads,
@@ -1761,6 +1765,7 @@ fn execute_calls(
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
     allowed: &Mutex<Vec<String>>,
+    read_folders: &Mutex<Vec<PathBuf>>,
     active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
     reads: &tools::ReadCache,
@@ -1854,23 +1859,46 @@ fn execute_calls(
             ) {
                 return false;
             }
-            prepared.push((c["id"].clone(), name, args));
+            // a read outside the repository is asked about here, one at a time, before
+            // the batch runs in parallel
+            let route = match args.as_ref() {
+                Some(a) if READ_TOOLS.contains(&name.as_str()) => {
+                    read_route(root, a, read_folders, tx, cancel)
+                }
+                _ => ReadRoute::Repo,
+            };
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(Ev::Err("cancelled".into()));
+                return false;
+            }
+            prepared.push((c["id"].clone(), name, args, route));
         }
         let base_msg_idx = msgs.len();
         let run = |k: usize| {
-            let (id, name, args) = &prepared[k];
-            run_readonly_call(
-                id,
-                name,
-                args.as_ref(),
-                root,
-                base,
-                cfg.read_secrets,
-                reads,
-                base_msg_idx + k,
-            )
+            let (id, name, args, route) = &prepared[k];
+            match route {
+                ReadRoute::Repo => run_readonly_call(
+                    id,
+                    name,
+                    args.as_ref(),
+                    root,
+                    base,
+                    cfg.read_secrets,
+                    reads,
+                    base_msg_idx + k,
+                ),
+                ReadRoute::Outside(folder, args) => {
+                    let out = format!(
+                        "From {} (outside the repository; paths below are relative to it):\n{}",
+                        tools::show_path(folder),
+                        tools::run_outside(folder, name, args)
+                    );
+                    wrap_tool_msg(id, name, &out)
+                }
+                ReadRoute::Refused(why) => wrap_tool_msg(id, name, why),
+            }
         };
-        let ids: Vec<&Value> = prepared.iter().map(|(id, _, _)| id).collect();
+        let ids: Vec<&Value> = prepared.iter().map(|(id, ..)| id).collect();
         let (results, failures) = run_readonly_batch(&ids, cancel, run);
         if cancel.load(Ordering::Relaxed) {
             let _ = tx.send(Ev::Err("cancelled".into()));
@@ -1889,6 +1917,100 @@ fn execute_calls(
         idx = end;
     }
     true
+}
+
+/// Read tools that take a path the AI may point outside the repository.
+const READ_TOOLS: &[&str] = &["read_file", "outline", "list_files", "search"];
+
+/// Where a read tool runs: in the repository, in a folder outside it the user allowed
+/// (its root, and the arguments with the path made relative to it), or nowhere.
+enum ReadRoute {
+    Repo,
+    Outside(PathBuf, Value),
+    Refused(String),
+}
+
+/// Route a read call. A path outside the repository must be in a folder ezcode allows
+/// (`tools::outside_folder`), and the user must say yes to that folder: once with `y`,
+/// or for the session with `a`.
+fn read_route(
+    root: &std::path::Path,
+    args: &Value,
+    read_folders: &Mutex<Vec<PathBuf>>,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> ReadRoute {
+    let Some(p) = args["path"].as_str().filter(|p| !p.is_empty()) else {
+        return ReadRoute::Repo;
+    };
+    let (folder, inner) =
+        match tools::outside_folder(root, p, &tools::read_bases(), &tools::private_dirs()) {
+            Ok(None) => return ReadRoute::Repo,
+            Ok(Some(found)) => found,
+            Err(why) => {
+                let _ = send_event(tx, cancel, Ev::Info(format!("refused: read {p} ({why})")));
+                return ReadRoute::Refused(format!("not read: {why}"));
+            }
+        };
+    if !approve_read(&folder, p, read_folders, tx, cancel) {
+        return ReadRoute::Refused(
+            "not read: the user declined. Carry on without it, and do not ask to read that folder again unless the user asks."
+                .into(),
+        );
+    }
+    let mut args = args.clone();
+    if inner.is_empty() {
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("path");
+        }
+    } else {
+        args["path"] = json!(inner);
+    }
+    ReadRoute::Outside(folder, args)
+}
+
+/// Ask the user before the AI reads `path` in `folder`, outside the repository, unless
+/// they allowed that folder (or one holding it) with `a` earlier this session.
+fn approve_read(
+    folder: &std::path::Path,
+    path: &str,
+    read_folders: &Mutex<Vec<PathBuf>>,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> bool {
+    if read_folders
+        .lock()
+        .is_ok_and(|f| f.iter().any(|ok| folder.starts_with(ok)))
+    {
+        return true;
+    }
+    let (reply, answer) = std::sync::mpsc::channel();
+    let ask = RunAsk {
+        cmd: path.to_string(),
+        place: None,
+        warnings: vec![],
+        allow_all: Some(tools::show_path(folder)),
+        read: Some(folder.to_path_buf()),
+        reply,
+        scroll: 0,
+        max_scroll: 0,
+        page_rows: 0,
+        can_approve: false,
+    };
+    if !send_event(tx, cancel, Ev::Ask(ask)) {
+        return false;
+    }
+    let yes = loop {
+        match answer.recv_timeout(Duration::from_millis(100)) {
+            Ok(yes) => break yes,
+            Err(RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
+            Err(_) => break false,
+        }
+    };
+    if !yes {
+        let _ = send_event(tx, cancel, Ev::Info(format!("declined: read {path}")));
+    }
+    yes
 }
 
 /// Name of the threads that run read-only tools. The panic hook leaves the terminal alone
@@ -2030,9 +2152,12 @@ pub struct RunAsk {
     pub place: Option<String>,
     /// reasons to read it twice (`run::warnings`), worked out from the parsed words
     pub warnings: Vec<&'static str>,
-    /// what `a` would allow for the rest of the session (`run::allow_all_prefix`); `None`
-    /// offers only `y` and `n`
+    /// what `a` would allow for the rest of the session (`run::allow_all_prefix`, or the
+    /// folder to read); `None` offers only `y` and `n`
     pub allow_all: Option<String>,
+    /// set when the AI asks to read outside the repository: the folder `a` allows, and
+    /// `cmd` is the path it asked for
+    pub read: Option<PathBuf>,
     pub reply: Sender<bool>,
     pub scroll: usize,
     pub max_scroll: usize,
@@ -2211,6 +2336,7 @@ fn approve(
         place,
         warnings: crate::run::warnings(words),
         allow_all: crate::run::allow_all_prefix(words),
+        read: None,
         reply,
         scroll: 0,
         max_scroll: 0,

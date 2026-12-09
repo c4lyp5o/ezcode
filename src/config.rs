@@ -72,6 +72,15 @@ pub fn fnv64(bytes: &[u8]) -> u64 {
     fnv64_step(FNV_OFFSET, bytes)
 }
 
+/// The folders that can hold ezcode's global config (and with it the API key and the
+/// memory notes). The AI never reads them, even with the user's approval.
+pub fn config_dirs() -> Vec<PathBuf> {
+    global_config_paths()
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect()
+}
+
 /// Where trusted repositories are listed: next to the global config file.
 pub fn trust_file() -> Option<PathBuf> {
     global_config_paths()

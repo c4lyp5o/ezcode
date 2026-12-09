@@ -3029,6 +3029,7 @@ fn long_command_cannot_be_approved_until_the_last_page_is_visible() {
         place: None,
         warnings: vec!["READ THIS LAST WARNING"],
         allow_all: None,
+        read: None,
         reply,
         scroll: 0,
         max_scroll: 0,
@@ -3131,6 +3132,97 @@ fn a_allows_the_same_search_for_the_session_but_a_recursive_one_still_asks() {
     assert_eq!(
         app.chat.allowed.lock().unwrap().clone(),
         vec!["grep".to_string()]
+    );
+}
+
+#[test]
+fn reading_outside_the_repository_asks_once_per_folder() {
+    use ratatui::crossterm::event::KeyCode;
+    use serde_json::json;
+    let t = TempDir(std::env::temp_dir().join(format!("ezcode-read-out-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&*t);
+    let repo = t.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    sh(&repo, &["init", "-q"]);
+    for (name, text) in [
+        ("skills/a.md", "skill A says hello"),
+        ("skills/b.md", "skill B says hi"),
+        ("other/c.md", "never read"),
+    ] {
+        std::fs::create_dir_all(t.join(name).parent().unwrap()).unwrap();
+        std::fs::write(t.join(name), text).unwrap();
+    }
+    let mut app = App::new(repo.clone());
+    app.chat_send("/clear".into());
+    // one AI run: the model reads `path`, then answers. Returns the popup (if asked, after
+    // pressing `key`) and the tool result the model got back.
+    let run = |app: &mut App, path: &std::path::Path, key: KeyCode| -> (Option<String>, String) {
+        let call = json!({"tool_calls": [{"index": 0, "id": "r1", "type": "function",
+            "function": {"name": "read_file", "arguments": json!({"path": path}).to_string()}}]});
+        let (url, seen) = fake_llm_rec(vec![
+            sse(&[json!({"role": "assistant", "content": ""}), call]),
+            sse(&[json!({"content": "Done."})]),
+        ]);
+        app.chat.cfg = Some(crate::config::AiConfig {
+            base_url: url,
+            api_key: String::new(),
+            model: "test".into(),
+            read_secrets: false,
+            max_steps: crate::llm::DEFAULT_MAX_STEPS,
+            prompt_cache: false,
+            max_output_tokens: None,
+            reasoning_effort: None,
+            run_commands: false,
+            commands: vec![],
+            timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+            context: 64_000,
+            compact_at: crate::llm::DEFAULT_COMPACT_AT,
+        });
+        app.chat_send("read the skill".into());
+        let start = std::time::Instant::now();
+        let mut popup = None;
+        while app.chat.busy && start.elapsed().as_secs() < 15 {
+            app.chat_poll();
+            if app.run_ask.is_some() {
+                let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+                term.draw(|f| draw(f, app)).unwrap();
+                popup = Some(screen(&term));
+                app.key(key.into());
+                assert!(app.run_ask.is_none());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!app.chat.busy, "AI run did not finish");
+        let bodies = seen.lock().unwrap().clone();
+        let req: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        let result = req["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        (popup, result)
+    };
+
+    let (popup, result) = run(&mut app, &t.join("skills/a.md"), KeyCode::Char('a'));
+    let popup = popup.expect("asked before reading outside the repository");
+    assert!(
+        popup.contains("Read this file?") && popup.contains("a allow folder"),
+        "{popup}"
+    );
+    assert!(popup.contains("goes to your AI provider"), "{popup}");
+    assert!(
+        result.contains("skill A says hello") && result.contains("outside the repository"),
+        "{result}"
+    );
+    // the same folder reads without asking for the rest of the session
+    let (popup, result) = run(&mut app, &t.join("skills/b.md"), KeyCode::Char('n'));
+    assert_eq!(popup, None);
+    assert!(result.contains("skill B says hi"), "{result}");
+    // another folder asks again, and n keeps it unread
+    let (popup, result) = run(&mut app, &t.join("other/c.md"), KeyCode::Char('n'));
+    assert!(popup.is_some());
+    assert!(
+        result.contains("the user declined") && !result.contains("never read"),
+        "{result}"
     );
 }
 

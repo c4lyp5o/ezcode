@@ -479,6 +479,34 @@ A repository's own `.ezcode` cannot set this. To turn the feature off:
 ai_run_commands = false
 ```
 
+### Let the AI read other folders
+
+The AI can read files outside the repository when you say yes, such as a method in another
+project (`~/workspace/acme-api`) or a folder of notes or instructions it should follow.
+Ask for it in the chat, naming the folder.
+
+When it asks, the box says `Read this file?` and names the folder.
+
+- `y` lets it read that file.
+- `a` lets it read anything in that folder until you close ezcode. The folder is the git
+  repository the file is in, or else the file's own folder.
+- `n` or `Esc` skips it. The AI is told, and carries on without it.
+
+What it reads goes to your AI provider, as your repository's files do. It can only read
+there: its edits and commands stay in your repository.
+
+Some folders are never read, even if you say yes:
+
+- your home folder itself, and anything outside your home folder and the temp folder
+- folders that hold keys or logins, such as `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`,
+  `~/.docker`, browser profiles and ezcode's own config folder, and any folder that holds
+  one, such as `~/.config`
+
+In the folders it may read, secret-looking files stay hidden even with
+`ai_read_secrets = true`, and so do files whose names suggest a token or login, such as
+`auth.json`, `cookies`, `bridge.token` or a database. The chat shows a refusal as a line
+such as `refused: read ~/.ssh/config (…)`.
+
 ## Edit and format a file
 
 `Enter` opens the file at the line on screen. `i` opens it and starts editing there.

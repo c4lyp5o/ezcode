@@ -600,6 +600,7 @@ impl App {
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
                 allowed: self.chat.allowed.clone(),
+                read_folders: self.chat.read_folders.clone(),
                 active_commands: self.chat.active_commands.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
@@ -660,6 +661,7 @@ impl App {
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
                 allowed: self.chat.allowed.clone(),
+                read_folders: self.chat.read_folders.clone(),
                 active_commands: self.chat.active_commands.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
@@ -853,10 +855,17 @@ impl App {
         let yes = match k.code {
             KeyCode::Char('y') if !ctrl => true,
             KeyCode::Char('a') if !ctrl => {
-                let Some(prefix) = self.run_ask.as_ref().and_then(|a| a.allow_all.clone()) else {
+                let Some(ask) = self.run_ask.as_ref() else {
                     return;
                 };
-                if let Ok(mut allowed) = self.chat.allowed.lock() {
+                let Some(prefix) = ask.allow_all.clone() else {
+                    return;
+                };
+                if let Some(folder) = ask.read.clone() {
+                    if let Ok(mut folders) = self.chat.read_folders.lock() {
+                        folders.push(folder);
+                    }
+                } else if let Ok(mut allowed) = self.chat.allowed.lock() {
                     allowed.push(prefix.clone());
                 }
                 all = Some(prefix);
@@ -869,14 +878,24 @@ impl App {
             }
             _ => return,
         };
-        if let Some(llm::RunAsk { cmd, reply, .. }) = self.run_ask.take() {
+        if let Some(llm::RunAsk {
+            cmd, reply, read, ..
+        }) = self.run_ask.take()
+        {
             let _ = reply.send(yes);
-            self.msg = if let Some(prefix) = all {
-                format!("running {cmd} · `{prefix}` now runs without asking until ezcode closes")
-            } else if yes {
-                format!("running {cmd}")
-            } else {
-                format!("did not run {cmd}")
+            self.msg = match (read.is_some(), all, yes) {
+                (true, Some(folder), _) => {
+                    format!("reading {cmd} · the AI may read {folder} until ezcode closes")
+                }
+                (true, None, true) => format!("reading {cmd}"),
+                (true, None, false) => format!("did not read {cmd}"),
+                (false, Some(prefix), _) => {
+                    format!(
+                        "running {cmd} · `{prefix}` now runs without asking until ezcode closes"
+                    )
+                }
+                (false, None, true) => format!("running {cmd}"),
+                (false, None, false) => format!("did not run {cmd}"),
             };
         }
     }

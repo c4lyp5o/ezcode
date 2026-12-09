@@ -16,6 +16,7 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 - In Files, `e` explains the file: the lines you dragged over, or the lines on screen. Secret-looking files stay hidden.
 - `Esc` hides the AI panel once the input is closed.
 - Popups tell you when more are waiting behind them (`+1 more`), and a cut-off line ends in `…`.
+- The AI can read files outside the repository when you say yes: `y` for one file, `a` for the folder (its git repository, or its own folder) until ezcode closes. It reads only inside your home or temp folder, never your home folder itself or folders that hold keys and logins such as `~/.ssh` or ezcode's config. There, secret-looking files and names like `auth.json`, `cookies` or `*.token` stay hidden even with `ai_read_secrets`. Edits and commands stay in the repository.
 - `a` in the approval box runs a test, build, lint or type check, or a `grep` or `rg`, and stops asking about the same command until ezcode closes. A command that rewrites files, a recursive `grep -r` and an `rg` that reads ignored or hidden files still ask.
 
 ### Changed

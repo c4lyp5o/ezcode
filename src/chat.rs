@@ -275,6 +275,9 @@ pub struct Chat {
     pub owned: Arc<Mutex<HashSet<String>>>,
     /// commands the user allowed with `a` in the approval box; kept until ezcode closes
     pub allowed: Arc<Mutex<Vec<String>>>,
+    /// folders outside the repository the user let the AI read with `a`; kept until
+    /// ezcode closes
+    pub read_folders: Arc<Mutex<Vec<std::path::PathBuf>>>,
     pub active_commands: Arc<crate::run::ActiveCommands>,
     /// lines scrolled up from the bottom
     pub scroll: usize,
@@ -315,6 +318,7 @@ impl Chat {
             wrap: Arc::new(AtomicBool::new(false)),
             owned: Default::default(),
             allowed: Default::default(),
+            read_folders: Default::default(),
             active_commands: Default::default(),
             scroll: 0,
             refs: vec![],
