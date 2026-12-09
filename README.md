@@ -326,7 +326,7 @@ ezcode reads settings in this order. The first one that is set wins:
 | `ai_run_commands` | `EZCODE_AI_RUN_COMMANDS` | `true`: `false` stops the AI from asking to run commands at all |
 | `ai_timeout` | `EZCODE_AI_TIMEOUT` | `600`: seconds the model may stay silent before ezcode stops waiting (30 to 3600). Reasoning models can think for minutes before they write |
 | `ai_context` | `EZCODE_AI_CONTEXT` | `200k`: your model's context window, such as `32k`, `128k` or `1m` (16k to 2m). Set it lower for a smaller model, or it will hit the limit and recover more often. You can also change it for this session with `/context` |
-| `ai_compact_at` | `EZCODE_AI_COMPACT_AT` | `0.9`: how full the context window may get before ezcode compacts earlier turns, such as `0.8` or `75%` (10% to 95%). It always leaves room for the reply. Lower it to send less per request |
+| `ai_compact_at` | `EZCODE_AI_COMPACT_AT` | `0.9`: how full the context window may get before ezcode compacts earlier turns and shortens the AI's older tool output, such as `0.8` or `75%` (10% to 95%). It always leaves room for the reply. Lower it to send less per request |
 
 To try a model once without a file:
 

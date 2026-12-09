@@ -25,8 +25,8 @@ pub struct AiConfig {
     pub timeout_secs: u64,
     /// the model's context window in tokens
     pub context: usize,
-    /// percent of the window a request may fill before ezcode compacts earlier turns
-    /// (`ai_compact_at`, such as `0.9`)
+    /// percent of the window a request may fill before ezcode compacts earlier turns and
+    /// shortens older tool output (`ai_compact_at`, such as `0.9`)
     pub compact_at: usize,
 }
 

@@ -86,8 +86,11 @@ pub const DEFAULT_CONTEXT: usize = 200_000;
 const BASE_CONTEXT: usize = 64_000;
 const MIN_CONTEXT: usize = 16_000;
 const MAX_CONTEXT: usize = 2_000_000;
-/// Percent of the window a request may fill before ezcode compacts earlier turns
-/// (`ai_compact_at`). It used to compact at about a quarter of the window.
+/// Percent of the window a request may fill before ezcode compacts earlier turns and
+/// shortens the current request's older tool output (`ai_compact_at`). Trimming at a
+/// fixed 16 KB per 64k of window made a model re-read files it had read: in a replay case
+/// it read for 137 rounds and wrote no edit; with room for its reads it wrote 35 in 37
+/// rounds, and the suite passed.
 pub const DEFAULT_COMPACT_AT: usize = 90;
 const MIN_COMPACT_AT: usize = 10;
 const MAX_COMPACT_AT: usize = 95;
@@ -100,12 +103,15 @@ const BYTES_PER_TOKEN: usize = 3;
 /// `ai_compact_at`, always leaving room for the reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// a request this big compacts earlier turns, at the start of a request
+    /// a request this big compacts earlier turns first (at the start of a request) and
+    /// shortens the current request's older tool output (between rounds)
     history: usize,
     /// what compaction drops earlier turns down to, so the cache stays stable for a while
     compact_target: usize,
     /// cap for `.git/ezcode-chat.json`, so uncompacted turns survive a restart
     saved_history: usize,
+    /// what shortening older tool output brings the request down to
+    run_target: usize,
     /// cap for the newest batch of tool results
     batch: usize,
     batch_target: usize,
@@ -124,6 +130,7 @@ impl Limits {
             history,
             compact_target: history * 2 / 5,
             saved_history: history * 2,
+            run_target: history * 3 / 4,
             batch: scale(TRIM_TRIGGER),
             batch_target: scale(TRIM_TARGET),
         }
@@ -2759,7 +2766,9 @@ fn cut_middle(text: &str, budget: usize) -> String {
     format!("{}{MARK}{}{close}", &body[..head], &body[tail..])
 }
 
-/// Cap the latest batch, then shorten older results once they reach 16 KB on their own.
+/// Cap the latest batch. Then, once the whole request reaches the compaction point,
+/// shorten this request's older results, oldest first, until it is down to
+/// `run_target`: rarely, so the model keeps what it read and the prompt cache holds.
 /// The turn's first `git_diff` result stays whole: a review cites it until the end.
 /// Return the changed indices so a read whose result was cut can be requested again.
 fn trim_run(msgs: &mut [Value], limits: Limits) -> Vec<usize> {
@@ -2776,13 +2785,8 @@ fn trim_run(msgs: &mut [Value], limits: Limits) -> Vec<usize> {
                 .as_str()
                 .is_some_and(|t| t.starts_with("<tool_result name=\"git_diff\">"))
     });
-    let older = |i: usize| Some(i) != pinned && msgs[i]["role"] == "tool";
-    let mut bytes: usize = (start..recent)
-        .filter(|&i| older(i))
-        .filter_map(|i| msgs[i]["content"].as_str())
-        .map(str::len)
-        .sum();
-    if bytes < limits.batch {
+    let mut bytes = msgs_bytes(msgs);
+    if bytes < limits.history {
         return stubbed;
     }
     for (idx, m) in msgs
@@ -2792,7 +2796,7 @@ fn trim_run(msgs: &mut [Value], limits: Limits) -> Vec<usize> {
         .skip(start)
         .filter(|(i, m)| Some(*i) != pinned && m["role"] == "tool")
     {
-        if bytes <= limits.batch_target {
+        if bytes <= limits.run_target {
             break;
         }
         let Some(text) = m["content"].as_str() else {
@@ -3611,27 +3615,29 @@ mod tests {
             msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": big}));
         }
         let stubbed = trim_run(&mut msgs, base());
-        assert_eq!(stubbed.len(), 12);
         let lens: Vec<usize> = msgs
             .iter()
             .filter(|m| m["role"] == "tool")
             .map(|m| m["content"].as_str().unwrap().len())
             .collect();
-        let stub_chars: Vec<usize> = msgs
+        // 12 results of 24 KB pass the 144 KB compaction point: the oldest are shortened
+        // until the request is under `run_target`, the newer ones stay whole
+        let short = lens
             .iter()
-            .filter(|m| m["role"] == "tool")
-            .take(11)
-            .filter_map(|m| m["content"].as_str())
-            .map(|s| s.chars().count())
-            .collect();
-        assert!(
-            stub_chars.iter().all(|&n| n <= TOOL_STUB_MAX_CHARS),
-            "{stub_chars:?}"
+            .take_while(|&&n| n <= TOOL_STUB_MAX_CHARS * 3)
+            .count();
+        assert!((1..11).contains(&short), "{lens:?}");
+        assert_eq!(
+            stubbed.len(),
+            short + 1,
+            "the shortened ones and the newest batch"
         );
+        assert!(lens[short..11].iter().all(|&n| n == 24_000), "{lens:?}");
+        assert!(msgs_bytes(&msgs) <= base().run_target);
         assert!(
             msgs.iter()
                 .filter(|m| m["role"] == "tool")
-                .take(11)
+                .take(short)
                 .all(|m| m["content"]
                     .as_str()
                     .is_some_and(|s| s.ends_with("already seen; rerun if needed]")))
@@ -3645,6 +3651,18 @@ mod tests {
             26,
             "nothing removed, so every call keeps its answer"
         );
+        // under the compaction point, older results stay whole, even past `run_target`:
+        // the model keeps its reads
+        let mut few = msgs[..2].to_vec();
+        for i in 0..5 {
+            few.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}")}]}));
+            few.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "猫".repeat(8_000)}));
+        }
+        few.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "last"}]}));
+        few.push(json!({"role": "tool", "tool_call_id": "last", "content": "ok"}));
+        let size = msgs_bytes(&few);
+        assert!(size > base().run_target && size < base().history, "{size}");
+        assert!(trim_run(&mut few, base()).is_empty());
     }
 
     #[test]
@@ -3653,6 +3671,7 @@ mod tests {
         let default = Limits::new(DEFAULT_CONTEXT, DEFAULT_COMPACT_AT);
         assert_eq!(default.history, 180_000 * 3);
         assert_eq!(default.compact_target, default.history * 2 / 5);
+        assert_eq!(default.run_target, default.history * 3 / 4);
         assert_eq!(default.batch, TRIM_TRIGGER * 200 / 64);
         assert_eq!(default.batch_target, TRIM_TARGET * 200 / 64);
         // a small window keeps a quarter for the reply: 64k - 16k, not 90% of 64k
@@ -3758,7 +3777,7 @@ mod tests {
         let mut msgs = vec![
             json!({"role": "user", "content": "review"}),
             call(),
-            wrap("git_diff", 12_000),
+            wrap("git_diff", 60_000),
             call(),
             wrap("read_file", 3_000),
             wrap("read_file", 3_000),
@@ -3767,13 +3786,17 @@ mod tests {
         // Diff plus one batch of reads used to cross 16 KB and stub the diff.
         assert!(trim_run(&mut msgs, base()).is_empty());
 
-        msgs.extend([call(), wrap("read_file", 6_000), wrap("read_file", 6_000)]);
-        msgs.extend([call(), wrap("read_file", 6_000)]);
+        // six more reads take the request past the 144 KB compaction point
+        for _ in 0..6 {
+            msgs.extend([call(), wrap("read_file", 15_000)]);
+        }
         let diff = msgs[2].clone();
-        assert_eq!(trim_run(&mut msgs, base()), vec![4, 5, 6, 8]);
+        assert_eq!(trim_run(&mut msgs, base()), vec![4, 5, 6, 8, 10, 12]);
         assert_eq!(msgs[2], diff, "the turn's first diff stays whole");
-        assert!(msgs[9]["content"].as_str().unwrap().len() > 6_000);
-        assert!(msgs[11]["content"].as_str().unwrap().len() > 6_000);
+        assert!(msgs_bytes(&msgs) <= base().run_target);
+        for kept in [14, 16, 18] {
+            assert!(msgs[kept]["content"].as_str().unwrap().len() > 15_000);
+        }
         assert!(trim_run(&mut msgs, base()).is_empty());
     }
 
