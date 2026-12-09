@@ -4241,6 +4241,7 @@ fn esc_hides_ai_panel_and_disarms_confirm_and_h_opens_log() {
     use ratatui::crossterm::event::KeyCode;
     let d = TempDir::new("escs");
     sh(&d, &["init", "-q"]);
+    sh(&d, &["config", "core.autocrlf", "false"]);
     std::fs::write(d.join("a.txt"), "a1\n").unwrap();
     sh(&d, &["add", "."]);
     sh(&d, &["commit", "-qm", "init"]);
