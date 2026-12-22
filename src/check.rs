@@ -138,7 +138,9 @@ impl Copy {
                 Ok(()) => lines.push(format!("applied edit to {}", p.path)),
                 Err(e) => {
                     ok = false;
-                    lines.push(format!("could not apply the edit to {}: {e}", p.path));
+                    // apply_to's reasons already start with the path
+                    let why = e.strip_prefix(&format!("{}: ", p.path)).unwrap_or(&e);
+                    lines.push(format!("could not apply the edit to {}: {why}", p.path));
                 }
             }
         }

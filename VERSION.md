@@ -1,6 +1,6 @@
 # Version
 
-Current: v0.5.0
+Current: v0.6.0-dev
 
 `Cargo.toml` is the single source of truth for the crate version. A unit test checks that `VERSION.md` matches `Cargo.toml`, and the publish workflow checks both against the git tag.
 

@@ -82,40 +82,81 @@ const RUN_STUB_KEEP: usize = 1_200;
 const IDE_CONTEXT_TRIMMED: &str = "\n\n[IDE context trimmed]";
 /// The model context window, in tokens, ezcode plans for when `ai_context` is not set.
 pub const DEFAULT_CONTEXT: usize = 200_000;
-/// The window the byte limits below are tuned for; [`Limits`] scales them to `ai_context`.
+/// The window the tool-batch limits are tuned for; [`Limits`] scales them to `ai_context`.
 const BASE_CONTEXT: usize = 64_000;
 pub const MIN_CONTEXT: usize = 16_000;
 pub const MAX_CONTEXT: usize = 2_000_000;
-/// Auto-compact triggers once the serialized history crosses this size, compacting older
-/// turns down to [`COMPACT_TARGET`] so prompt caching stays stable across subsequent turns.
-const HISTORY_MAX: usize = 60_000;
-const COMPACT_TARGET: usize = 24_000;
-/// Cap for `.git/ezcode-chat.json` so uncompacted turns survive a restart for AI compaction.
-const SAVED_HISTORY_MAX: usize = 120_000;
+/// Percent of the window a request may fill before ezcode compacts earlier turns and
+/// shortens the current request's older tool output (`ai_compact_at`). Trimming at a
+/// fixed 16 KB per 64k of window made a model re-read files it had read: in a replay case
+/// it read for 137 rounds and wrote no edit; with room for its reads it wrote 35 in 37
+/// rounds, and the suite passed.
+pub const DEFAULT_COMPACT_AT: usize = 90;
+const MIN_COMPACT_AT: usize = 10;
+const MAX_COMPACT_AT: usize = 95;
+/// Serialized request bytes per token, on the safe side: ezllm's ledger counted about 3.3
+/// for ezcode's requests (JSON-escaped code and prose), so dividing by 3 overestimates the
+/// tokens a little and a request stays under the share it aims for.
+const BYTES_PER_TOKEN: usize = 3;
 
-/// Byte limits for the history and tool output, scaled from the model's context window
-/// so a request stays near half of it, leaving room for the answer and its reasoning.
+/// Byte limits for the history and tool output, sized from the model's context window and
+/// `ai_compact_at`, always leaving room for the reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
+    /// a request this big compacts earlier turns first (at the start of a request) and
+    /// shortens the current request's older tool output (between rounds)
     history: usize,
+    /// what compaction drops earlier turns down to, so the cache stays stable for a while
     compact_target: usize,
+    /// cap for `.git/ezcode-chat.json`, so uncompacted turns survive a restart
     saved_history: usize,
+    /// what shortening older tool output brings the request down to
+    run_target: usize,
+    /// cap for the newest batch of tool results
     batch: usize,
     batch_target: usize,
 }
 
 impl Limits {
-    pub fn for_context(tokens: usize) -> Self {
-        let tokens = tokens.clamp(MIN_CONTEXT, MAX_CONTEXT) as u64;
-        let scale = |base: usize| (base as u64 * tokens / BASE_CONTEXT as u64) as usize;
+    pub fn new(tokens: usize, compact_at: usize) -> Self {
+        let tokens = tokens.clamp(MIN_CONTEXT, MAX_CONTEXT);
+        let scale = |base: usize| (base as u64 * tokens as u64 / BASE_CONTEXT as u64) as usize;
+        // room for the reply: the long-task output limit, or a quarter of a small window
+        let reply = WORK_OUTPUT_TOKENS.min(tokens / 4);
+        let at =
+            (tokens * compact_at.clamp(MIN_COMPACT_AT, MAX_COMPACT_AT) / 100).min(tokens - reply);
+        let history = at * BYTES_PER_TOKEN;
         Self {
-            history: scale(HISTORY_MAX),
-            compact_target: scale(COMPACT_TARGET),
-            saved_history: scale(SAVED_HISTORY_MAX),
+            history,
+            compact_target: history * 2 / 5,
+            saved_history: history * 2,
+            run_target: history * 3 / 4,
             batch: scale(TRIM_TRIGGER),
             batch_target: scale(TRIM_TARGET),
         }
     }
+
+    /// The limits for this configuration.
+    /// The configured window, or the one an ezllm gateway declares for the model when the
+    /// user set none.
+    pub fn of(cfg: &AiConfig) -> Self {
+        Self::new(crate::ezllm::context(cfg), cfg.compact_at)
+    }
+}
+
+/// Read `ai_compact_at`: a share such as `0.9`, or a percent such as `90%` or `90`, from
+/// 10% to 95%. Anything else is ignored, so the default stays.
+pub fn parse_compact_at(raw: &str) -> Option<usize> {
+    let s = raw.trim();
+    let (num, percent) = match s.strip_suffix('%') {
+        Some(n) => (n.trim(), true),
+        None => (s, false),
+    };
+    let v: f64 = num.parse().ok().filter(|v: &f64| v.is_finite())?;
+    let pct = if percent || v > 1.0 { v } else { v * 100.0 }.round();
+    (MIN_COMPACT_AT as f64..=MAX_COMPACT_AT as f64)
+        .contains(&pct)
+        .then_some(pct as usize)
 }
 
 /// Read a context window such as `200000`, `200k` or `1m`, kept within what ezcode supports.
@@ -302,7 +343,11 @@ pub fn compact_with_memory(
     memory: Option<&mut crate::memory::Memory>,
 ) -> bool {
     trim_prior_turns(msgs);
-    drop_turns_over(msgs, HISTORY_MAX, memory)
+    drop_turns_over(
+        msgs,
+        Limits::new(BASE_CONTEXT, DEFAULT_COMPACT_AT).history,
+        memory,
+    )
 }
 
 fn drop_turns_over(
@@ -445,6 +490,10 @@ pub struct Controls {
     pub wrap: Arc<AtomicBool>,
     /// containers the AI started this session; it may change only these
     pub owned: Arc<Mutex<HashSet<String>>>,
+    /// commands the user allowed with `a` this session (`run::allow_all_prefix`)
+    pub allowed: Arc<Mutex<Vec<String>>>,
+    /// folders outside the repository the user let the AI read this session
+    pub read_folders: Arc<Mutex<Vec<PathBuf>>>,
     pub active_commands: Arc<crate::run::ActiveCommands>,
     /// current branch name for refreshing the system prompt after compaction
     pub branch: String,
@@ -577,6 +626,8 @@ pub fn spawn(
         cancel,
         wrap,
         owned,
+        allowed,
+        read_folders,
         active_commands,
         branch,
         mut memory,
@@ -593,8 +644,12 @@ pub fn spawn(
         let cache_key = prompt_cache_key(&root, &cfg.model);
         // on ezllm, the model's context window and effort levels come from it
         crate::ezllm::found(&cfg);
-        let limits = Limits::for_context(crate::ezllm::context(&cfg));
-        let mut max_tokens_cap = cfg.max_output_tokens;
+        let limits = Limits::of(&cfg);
+        let mut max_tokens_cap = work_output_cap(
+            cfg.max_output_tokens,
+            cfg.max_steps,
+            crate::ezllm::context(&cfg),
+        );
         let mut overflow_retries = 0usize;
         let mut saved = Baseline {
             memory: memory.clone(),
@@ -649,7 +704,7 @@ pub fn spawn(
             };
             let stubbed = trim_run(&mut msgs, limits);
             reads.evict_messages(&stubbed);
-            let elevate_effort = last || (step > 0 && step >= nudge);
+            let elevate_effort = last || (step > 0 && step >= nudge) || latest_check_failed(&msgs);
             // shortening the newest batch is cheap, so it is tried first and does not
             // use up one of the two compaction retries
             let mut batch_trimmed = false;
@@ -892,6 +947,8 @@ call, or give your answer.",
                 &tx,
                 &cancel,
                 &owned,
+                &allowed,
+                &read_folders,
                 &active_commands,
                 &mut previews,
                 &reads,
@@ -914,6 +971,30 @@ fn prompt_cache_key(root: &std::path::Path, model: &str) -> String {
     } else {
         format!("ezcode:{repo}:{model}")
     }
+}
+
+/// Whether a command or check in the newest tool batch failed. The next round then
+/// thinks harder (low becomes medium): at low effort a model often gave up on a fix after
+/// a failing test, with almost no reasoning.
+fn latest_check_failed(msgs: &[Value]) -> bool {
+    let Some(batch) = msgs.iter().rposition(|m| m["role"] == "assistant") else {
+        return false;
+    };
+    msgs[batch + 1..]
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|c| {
+            c.starts_with("<tool_result name=\"run_command\">")
+                || c.starts_with("<tool_result name=\"check_edits\">")
+        })
+        .any(|c| {
+            c.lines().any(|l| {
+                l.starts_with("killed by a signal")
+                    || l.strip_prefix("exit code ")
+                        .is_some_and(|rest| !rest.starts_with("0 ") && rest != "0")
+            })
+        })
 }
 
 fn round_effort(configured: &str, elevate: bool, cap_high: bool) -> &str {
@@ -1314,7 +1395,7 @@ fn auto_compact_if_needed(
 ) -> bool {
     let sizes: Vec<usize> = msgs.iter().map(|m| m.to_string().len()).collect();
     let total: usize = sizes.iter().sum();
-    let limits = Limits::for_context(crate::ezllm::context(cfg));
+    let limits = Limits::of(cfg);
     if total <= limits.history {
         return true;
     }
@@ -1694,6 +1775,8 @@ fn execute_calls(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
+    allowed: &Mutex<Vec<String>>,
+    read_folders: &Mutex<Vec<PathBuf>>,
     active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
     reads: &tools::ReadCache,
@@ -1739,6 +1822,7 @@ fn execute_calls(
                     tx,
                     cancel,
                     owned,
+                    allowed,
                     active_commands,
                     previews,
                 )
@@ -1750,6 +1834,7 @@ fn execute_calls(
                     tx,
                     cancel,
                     owned,
+                    allowed,
                     active_commands,
                     previews,
                 )
@@ -1785,23 +1870,46 @@ fn execute_calls(
             ) {
                 return false;
             }
-            prepared.push((c["id"].clone(), name, args));
+            // a read outside the repository is asked about here, one at a time, before
+            // the batch runs in parallel
+            let route = match args.as_ref() {
+                Some(a) if READ_TOOLS.contains(&name.as_str()) => {
+                    read_route(root, a, read_folders, tx, cancel)
+                }
+                _ => ReadRoute::Repo,
+            };
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(Ev::Err("cancelled".into()));
+                return false;
+            }
+            prepared.push((c["id"].clone(), name, args, route));
         }
         let base_msg_idx = msgs.len();
         let run = |k: usize| {
-            let (id, name, args) = &prepared[k];
-            run_readonly_call(
-                id,
-                name,
-                args.as_ref(),
-                root,
-                base,
-                cfg.read_secrets,
-                reads,
-                base_msg_idx + k,
-            )
+            let (id, name, args, route) = &prepared[k];
+            match route {
+                ReadRoute::Repo => run_readonly_call(
+                    id,
+                    name,
+                    args.as_ref(),
+                    root,
+                    base,
+                    cfg.read_secrets,
+                    reads,
+                    base_msg_idx + k,
+                ),
+                ReadRoute::Outside(folder, args) => {
+                    let out = format!(
+                        "From {} (outside the repository; paths below are relative to it):\n{}",
+                        tools::show_path(folder),
+                        tools::run_outside(folder, name, args)
+                    );
+                    wrap_tool_msg(id, name, &out)
+                }
+                ReadRoute::Refused(why) => wrap_tool_msg(id, name, why),
+            }
         };
-        let ids: Vec<&Value> = prepared.iter().map(|(id, _, _)| id).collect();
+        let ids: Vec<&Value> = prepared.iter().map(|(id, ..)| id).collect();
         let (results, failures) = run_readonly_batch(&ids, cancel, run);
         if cancel.load(Ordering::Relaxed) {
             let _ = tx.send(Ev::Err("cancelled".into()));
@@ -1820,6 +1928,100 @@ fn execute_calls(
         idx = end;
     }
     true
+}
+
+/// Read tools that take a path the AI may point outside the repository.
+const READ_TOOLS: &[&str] = &["read_file", "outline", "list_files", "search"];
+
+/// Where a read tool runs: in the repository, in a folder outside it the user allowed
+/// (its root, and the arguments with the path made relative to it), or nowhere.
+enum ReadRoute {
+    Repo,
+    Outside(PathBuf, Value),
+    Refused(String),
+}
+
+/// Route a read call. A path outside the repository must be in a folder ezcode allows
+/// (`tools::outside_folder`), and the user must say yes to that folder: once with `y`,
+/// or for the session with `a`.
+fn read_route(
+    root: &std::path::Path,
+    args: &Value,
+    read_folders: &Mutex<Vec<PathBuf>>,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> ReadRoute {
+    let Some(p) = args["path"].as_str().filter(|p| !p.is_empty()) else {
+        return ReadRoute::Repo;
+    };
+    let (folder, inner) =
+        match tools::outside_folder(root, p, &tools::read_bases(), &tools::private_dirs()) {
+            Ok(None) => return ReadRoute::Repo,
+            Ok(Some(found)) => found,
+            Err(why) => {
+                let _ = send_event(tx, cancel, Ev::Info(format!("refused: read {p} ({why})")));
+                return ReadRoute::Refused(format!("not read: {why}"));
+            }
+        };
+    if !approve_read(&folder, p, read_folders, tx, cancel) {
+        return ReadRoute::Refused(
+            "not read: the user declined. Carry on without it, and do not ask to read that folder again unless the user asks."
+                .into(),
+        );
+    }
+    let mut args = args.clone();
+    if inner.is_empty() {
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("path");
+        }
+    } else {
+        args["path"] = json!(inner);
+    }
+    ReadRoute::Outside(folder, args)
+}
+
+/// Ask the user before the AI reads `path` in `folder`, outside the repository, unless
+/// they allowed that folder (or one holding it) with `a` earlier this session.
+fn approve_read(
+    folder: &std::path::Path,
+    path: &str,
+    read_folders: &Mutex<Vec<PathBuf>>,
+    tx: &Sender<Ev>,
+    cancel: &AtomicBool,
+) -> bool {
+    if read_folders
+        .lock()
+        .is_ok_and(|f| f.iter().any(|ok| folder.starts_with(ok)))
+    {
+        return true;
+    }
+    let (reply, answer) = std::sync::mpsc::channel();
+    let ask = RunAsk {
+        cmd: path.to_string(),
+        place: None,
+        warnings: vec![],
+        allow_all: Some(tools::show_path(folder)),
+        read: Some(folder.to_path_buf()),
+        reply,
+        scroll: 0,
+        max_scroll: 0,
+        page_rows: 0,
+        can_approve: false,
+    };
+    if !send_event(tx, cancel, Ev::Ask(ask)) {
+        return false;
+    }
+    let yes = loop {
+        match answer.recv_timeout(Duration::from_millis(100)) {
+            Ok(yes) => break yes,
+            Err(RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
+            Err(_) => break false,
+        }
+    };
+    if !yes {
+        let _ = send_event(tx, cancel, Ev::Info(format!("declined: read {path}")));
+    }
+    yes
 }
 
 /// Name of the threads that run read-only tools. The panic hook leaves the terminal alone
@@ -1961,6 +2163,12 @@ pub struct RunAsk {
     pub place: Option<String>,
     /// reasons to read it twice (`run::warnings`), worked out from the parsed words
     pub warnings: Vec<&'static str>,
+    /// what `a` would allow for the rest of the session (`run::allow_all_prefix`, or the
+    /// folder to read); `None` offers only `y` and `n`
+    pub allow_all: Option<String>,
+    /// set when the AI asks to read outside the repository: the folder `a` allows, and
+    /// `cmd` is the path it asked for
+    pub read: Option<PathBuf>,
     pub reply: Sender<bool>,
     pub scroll: usize,
     pub max_scroll: usize,
@@ -2042,6 +2250,7 @@ fn run_command(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
+    allowed: &Mutex<Vec<String>>,
     active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
 ) -> String {
@@ -2062,7 +2271,7 @@ fn run_command(
             return format!("$ {shown}\nnot run: {why}");
         }
     };
-    if let Err(why) = approve(&words, &shown, None, cfg, tx, cancel) {
+    if let Err(why) = approve(&words, &shown, None, cfg, allowed, tx, cancel) {
         return why;
     }
     if cancel.load(Ordering::Relaxed) {
@@ -2115,17 +2324,21 @@ fn command_words(v: &Value) -> Result<Vec<String>, String> {
     Ok(words)
 }
 
-/// Ask the user to run `words` unless their own `ai_commands` allow it. `Err` holds the
-/// tool result when it will not run.
+/// Ask the user to run `words` unless their own `ai_commands`, or an `a` earlier this
+/// session, allow it. `Err` holds the tool result when it will not run.
 fn approve(
     words: &[String],
     shown: &str,
     place: Option<String>,
     cfg: &AiConfig,
+    allowed: &Mutex<Vec<String>>,
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    if crate::run::allowed(words, &cfg.commands) {
+    let session = allowed.lock().map(|a| a.clone()).unwrap_or_default();
+    if crate::run::allowed(words, &cfg.commands)
+        || crate::run::allowed_this_session(words, &session)
+    {
         return Ok(());
     }
     let (reply, answer) = std::sync::mpsc::channel();
@@ -2133,6 +2346,8 @@ fn approve(
         cmd: shown.to_string(),
         place,
         warnings: crate::run::warnings(words),
+        allow_all: crate::run::allow_all_prefix(words),
+        read: None,
         reply,
         scroll: 0,
         max_scroll: 0,
@@ -2169,6 +2384,7 @@ fn check_edits(
     tx: &Sender<Ev>,
     cancel: &AtomicBool,
     owned: &Mutex<HashSet<String>>,
+    allowed: &Mutex<Vec<String>>,
     active_commands: &crate::run::ActiveCommands,
     previews: &mut CommandPreviews,
 ) -> String {
@@ -2224,7 +2440,7 @@ fn check_edits(
         edits.len(),
         files.join(", ")
     );
-    if let Err(why) = approve(&words, &shown, Some(place), cfg, tx, cancel) {
+    if let Err(why) = approve(&words, &shown, Some(place), cfg, allowed, tx, cancel) {
         return why;
     }
     if cancel.load(Ordering::Relaxed) {
@@ -2255,7 +2471,7 @@ fn check_edits(
         lacks.push_str(&format!("\nnote: {n}"));
     }
     format!(
-        "{report}\n[ran in a temporary copy with these edits applied; the user's files are unchanged]\n{applied}{lacks}"
+        "{report}\n[ran in a temporary copy with these edits applied; the user's files are unchanged]\n{applied}{lacks}\nThese edits are not applied anywhere: to propose them, put the same @@@ EDIT blocks in your answer."
     )
 }
 
@@ -2526,6 +2742,23 @@ fn is_cut_off(msg: &Value) -> bool {
 /// Only ezcode's default grows (by four, at most to `MAX_RAISED_OUTPUT_TOKENS` and a
 /// quarter of the context): a limit the user set stays, and so does one lowered after a
 /// context overflow, which raising would only bring back.
+/// Output tokens a long task starts with. Chat and note fixes (more rounds than a
+/// review) often end in large edits after long reasoning, and starting at 4096 cost a
+/// whole cut-off reply first in 3 to 5 of 8 replay cases; they start at 16384 instead.
+/// Only the default limit changes: a limit the user set stays.
+const WORK_OUTPUT_TOKENS: usize = 16_384;
+
+fn work_output_cap(configured: Option<usize>, steps: usize, context: usize) -> Option<usize> {
+    match configured {
+        Some(DEFAULT_MAX_OUTPUT_TOKENS) if steps > REVIEW_STEPS => Some(
+            WORK_OUTPUT_TOKENS
+                .min(context / 4)
+                .max(DEFAULT_MAX_OUTPUT_TOKENS),
+        ),
+        other => other,
+    }
+}
+
 fn raised_output_cap(
     current: Option<usize>,
     configured: Option<usize>,
@@ -2672,7 +2905,9 @@ fn cut_middle(text: &str, budget: usize) -> String {
     format!("{}{MARK}{}{close}", &body[..head], &body[tail..])
 }
 
-/// Cap the latest batch, then shorten older results once they reach 16 KB on their own.
+/// Cap the latest batch. Then, once the whole request reaches the compaction point,
+/// shorten this request's older results, oldest first, until it is down to
+/// `run_target`: rarely, so the model keeps what it read and the prompt cache holds.
 /// The turn's first `git_diff` result stays whole: a review cites it until the end.
 /// Return the changed indices so a read whose result was cut can be requested again.
 fn trim_run(msgs: &mut [Value], limits: Limits) -> Vec<usize> {
@@ -2689,13 +2924,8 @@ fn trim_run(msgs: &mut [Value], limits: Limits) -> Vec<usize> {
                 .as_str()
                 .is_some_and(|t| t.starts_with("<tool_result name=\"git_diff\">"))
     });
-    let older = |i: usize| Some(i) != pinned && msgs[i]["role"] == "tool";
-    let mut bytes: usize = (start..recent)
-        .filter(|&i| older(i))
-        .filter_map(|i| msgs[i]["content"].as_str())
-        .map(str::len)
-        .sum();
-    if bytes < limits.batch {
+    let mut bytes = msgs_bytes(msgs);
+    if bytes < limits.history {
         return stubbed;
     }
     for (idx, m) in msgs
@@ -2705,7 +2935,7 @@ fn trim_run(msgs: &mut [Value], limits: Limits) -> Vec<usize> {
         .skip(start)
         .filter(|(i, m)| Some(*i) != pinned && m["role"] == "tool")
     {
-        if bytes <= limits.batch_target {
+        if bytes <= limits.run_target {
             break;
         }
         let Some(text) = m["content"].as_str() else {
@@ -3135,7 +3365,7 @@ mod tests {
     }
 
     fn base() -> Limits {
-        Limits::for_context(BASE_CONTEXT)
+        Limits::new(BASE_CONTEXT, DEFAULT_COMPACT_AT)
     }
 
     #[test]
@@ -3284,6 +3514,17 @@ mod tests {
     fn only_the_default_output_limit_grows_when_a_reply_is_cut_off() {
         let d = Some(DEFAULT_MAX_OUTPUT_TOKENS);
         assert_eq!(raised_output_cap(d, d, 200_000), Some(16_384));
+        // long tasks start higher; reviews, a user's limit and small contexts do not
+        assert_eq!(work_output_cap(d, DEFAULT_MAX_STEPS, 200_000), Some(16_384));
+        assert_eq!(work_output_cap(d, REVIEW_STEPS, 200_000), d);
+        assert_eq!(
+            work_output_cap(Some(8_000), DEFAULT_MAX_STEPS, 200_000),
+            Some(8_000)
+        );
+        assert_eq!(work_output_cap(None, DEFAULT_MAX_STEPS, 200_000), None);
+        assert_eq!(work_output_cap(d, DEFAULT_MAX_STEPS, 32_000), Some(8_000));
+        assert_eq!(work_output_cap(d, DEFAULT_MAX_STEPS, 8_000), d);
+        assert_eq!(raised_output_cap(Some(16_384), d, 200_000), Some(32_768));
         assert_eq!(raised_output_cap(Some(16_384), d, 200_000), Some(32_768));
         assert_eq!(raised_output_cap(Some(32_768), d, 200_000), None, "ceiling");
         assert_eq!(
@@ -3455,7 +3696,7 @@ mod tests {
         assert!(compact_with_memory(&mut many, Some(&mut mem)));
         assert!(mem.summary.contains("q") && mem.summary.contains("-> ans"));
         let total: usize = many.iter().map(|m| m.to_string().len()).sum();
-        assert!(total <= HISTORY_MAX, "{total}");
+        assert!(total <= base().history, "{total}");
         assert_eq!(many[0]["role"], "system");
         assert_eq!(many[1]["role"], "user", "starts on a whole turn");
         assert!(
@@ -3513,27 +3754,29 @@ mod tests {
             msgs.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": big}));
         }
         let stubbed = trim_run(&mut msgs, base());
-        assert_eq!(stubbed.len(), 12);
         let lens: Vec<usize> = msgs
             .iter()
             .filter(|m| m["role"] == "tool")
             .map(|m| m["content"].as_str().unwrap().len())
             .collect();
-        let stub_chars: Vec<usize> = msgs
+        // 12 results of 24 KB pass the 144 KB compaction point: the oldest are shortened
+        // until the request is under `run_target`, the newer ones stay whole
+        let short = lens
             .iter()
-            .filter(|m| m["role"] == "tool")
-            .take(11)
-            .filter_map(|m| m["content"].as_str())
-            .map(|s| s.chars().count())
-            .collect();
-        assert!(
-            stub_chars.iter().all(|&n| n <= TOOL_STUB_MAX_CHARS),
-            "{stub_chars:?}"
+            .take_while(|&&n| n <= TOOL_STUB_MAX_CHARS * 3)
+            .count();
+        assert!((1..11).contains(&short), "{lens:?}");
+        assert_eq!(
+            stubbed.len(),
+            short + 1,
+            "the shortened ones and the newest batch"
         );
+        assert!(lens[short..11].iter().all(|&n| n == 24_000), "{lens:?}");
+        assert!(msgs_bytes(&msgs) <= base().run_target);
         assert!(
             msgs.iter()
                 .filter(|m| m["role"] == "tool")
-                .take(11)
+                .take(short)
                 .all(|m| m["content"]
                     .as_str()
                     .is_some_and(|s| s.ends_with("already seen; rerun if needed]")))
@@ -3547,21 +3790,60 @@ mod tests {
             26,
             "nothing removed, so every call keeps its answer"
         );
+        // under the compaction point, older results stay whole, even past `run_target`:
+        // the model keeps its reads
+        let mut few = msgs[..2].to_vec();
+        for i in 0..5 {
+            few.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("c{i}")}]}));
+            few.push(json!({"role": "tool", "tool_call_id": format!("c{i}"), "content": "猫".repeat(8_000)}));
+        }
+        few.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "last"}]}));
+        few.push(json!({"role": "tool", "tool_call_id": "last", "content": "ok"}));
+        let size = msgs_bytes(&few);
+        assert!(size > base().run_target && size < base().history, "{size}");
+        assert!(trim_run(&mut few, base()).is_empty());
     }
 
     #[test]
     fn limits_scale_with_the_context_window() {
-        let at_base = base();
-        assert_eq!(at_base.history, HISTORY_MAX);
-        assert_eq!(at_base.batch, TRIM_TRIGGER);
-        let default = Limits::for_context(DEFAULT_CONTEXT);
-        assert_eq!(default.history, HISTORY_MAX * 200 / 64);
+        // 90% of 200k tokens, at 3 bytes a token
+        let default = Limits::new(DEFAULT_CONTEXT, DEFAULT_COMPACT_AT);
+        assert_eq!(default.history, 180_000 * 3);
+        assert_eq!(default.compact_target, default.history * 2 / 5);
+        assert_eq!(default.run_target, default.history * 3 / 4);
+        assert_eq!(default.batch, TRIM_TRIGGER * 200 / 64);
         assert_eq!(default.batch_target, TRIM_TARGET * 200 / 64);
-        assert_eq!(Limits::for_context(1), Limits::for_context(MIN_CONTEXT));
+        // a small window keeps a quarter for the reply: 64k - 16k, not 90% of 64k
+        assert_eq!(base().history, (64_000 - 16_000) * 3);
+        assert_eq!(base().batch, TRIM_TRIGGER);
+        // the tiniest keeps a quarter for the reply
+        assert_eq!(Limits::new(1, 90).history, 12_000 * 3);
+        assert_eq!(Limits::new(1, 90), Limits::new(MIN_CONTEXT, 90));
+        assert_eq!(Limits::new(usize::MAX, 90), Limits::new(MAX_CONTEXT, 90));
+        // ai_compact_at moves it, within 10% to 95%
+        assert_eq!(Limits::new(DEFAULT_CONTEXT, 50).history, 100_000 * 3);
         assert_eq!(
-            Limits::for_context(usize::MAX),
-            Limits::for_context(MAX_CONTEXT)
+            Limits::new(DEFAULT_CONTEXT, 1),
+            Limits::new(DEFAULT_CONTEXT, 10)
         );
+        assert_eq!(Limits::new(1_000_000, 99).history, 950_000 * 3);
+
+        for (raw, want) in [
+            ("0.9", Some(90)),
+            ("0.75", Some(75)),
+            ("90%", Some(90)),
+            (" 85 % ", Some(85)),
+            ("80", Some(80)),
+            ("0.1", Some(10)),
+            ("0.95", Some(95)),
+            ("1", None),
+            ("0.05", None),
+            ("96%", None),
+            ("nan", None),
+            ("half", None),
+        ] {
+            assert_eq!(parse_compact_at(raw), want, "{raw}");
+        }
 
         for (raw, want) in [
             ("200000", Some(200_000)),
@@ -3634,7 +3916,7 @@ mod tests {
         let mut msgs = vec![
             json!({"role": "user", "content": "review"}),
             call(),
-            wrap("git_diff", 12_000),
+            wrap("git_diff", 60_000),
             call(),
             wrap("read_file", 3_000),
             wrap("read_file", 3_000),
@@ -3643,13 +3925,17 @@ mod tests {
         // Diff plus one batch of reads used to cross 16 KB and stub the diff.
         assert!(trim_run(&mut msgs, base()).is_empty());
 
-        msgs.extend([call(), wrap("read_file", 6_000), wrap("read_file", 6_000)]);
-        msgs.extend([call(), wrap("read_file", 6_000)]);
+        // six more reads take the request past the 144 KB compaction point
+        for _ in 0..6 {
+            msgs.extend([call(), wrap("read_file", 15_000)]);
+        }
         let diff = msgs[2].clone();
-        assert_eq!(trim_run(&mut msgs, base()), vec![4, 5, 6, 8]);
+        assert_eq!(trim_run(&mut msgs, base()), vec![4, 5, 6, 8, 10, 12]);
         assert_eq!(msgs[2], diff, "the turn's first diff stays whole");
-        assert!(msgs[9]["content"].as_str().unwrap().len() > 6_000);
-        assert!(msgs[11]["content"].as_str().unwrap().len() > 6_000);
+        assert!(msgs_bytes(&msgs) <= base().run_target);
+        for kept in [14, 16, 18] {
+            assert!(msgs[kept]["content"].as_str().unwrap().len() > 15_000);
+        }
         assert!(trim_run(&mut msgs, base()).is_empty());
     }
 
@@ -3764,6 +4050,30 @@ mod tests {
             )
             .contains("65k tokens in (60k cached (92%)")
         );
+    }
+
+    #[test]
+    fn a_failed_check_in_the_newest_batch_raises_effort() {
+        let batch = |content: &str| {
+            vec![
+                json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": content}),
+            ]
+        };
+        let failed = "<tool_result name=\"run_command\">\n$ cargo test\nexit code 101 after 3.2s\ntest result: FAILED\n</tool_result>";
+        assert!(latest_check_failed(&batch(failed)));
+        let checked = "<tool_result name=\"check_edits\">\n$ cargo test\nexit code 1 after 2.0s\n</tool_result>";
+        assert!(latest_check_failed(&batch(checked)));
+        let passed = "<tool_result name=\"run_command\">\n$ cargo test\nexit code 0 after 3.2s\n</tool_result>";
+        assert!(!latest_check_failed(&batch(passed)));
+        let read = "<tool_result name=\"read_file\">\nexit code 1 after 2s\n</tool_result>";
+        assert!(
+            !latest_check_failed(&batch(read)),
+            "a file's text is not a result"
+        );
+        let mut older = batch(failed);
+        older.extend(batch(passed));
+        assert!(!latest_check_failed(&older), "only the newest batch counts");
     }
 
     #[test]

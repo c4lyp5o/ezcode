@@ -150,7 +150,7 @@ tests skip themselves when it is set, so a replayed fix can pass before the AI d
 | `src/eval.rs` | Live eval of the AI review (ignored by default) |
 | `src/eval_work.rs` | Live eval of the AI fixing failing tests over several requests (ignored by default) |
 | `src/eval_replay.rs` | Live eval that replays ezcode's past fixes: the fix's tests without the fix (ignored by default) |
-| `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (50) tool rounds, then an answer round; replies cut off, empty or broken are asked for again, with history and tool-output limits sized to `ai_context` |
+| `src/llm.rs` | The AI loop over `/chat/completions`: up to `ai_max_steps` (50) tool rounds, then an answer round; replies cut off, empty or broken are asked for again, with history and tool-output limits sized to `ai_context` and `ai_compact_at` |
 | `src/tools.rs` | The AI's read-only tools, kept inside the repository |
 
 ## Branches

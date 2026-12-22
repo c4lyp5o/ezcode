@@ -320,12 +320,13 @@ ezcode reads settings in this order. The first one that is set wins:
 | `ai_read_secrets` | `EZCODE_AI_READ_SECRETS` | `false`: `true` lets the AI read ignored and secret files, and gives its commands secret-looking variables |
 | `ai_max_steps` | `EZCODE_AI_MAX_STEPS` | `50`: the most rounds of tool calls before the AI must answer (1 to 200). Chat and note fixes get all of it; a review gets 15, explain and summary 8, a commit draft 4 |
 | `ai_prompt_cache` | `EZCODE_AI_PROMPT_CACHE` | `true`: sends a stable `prompt_cache_key`; set it to `false` if your server rejects that field |
-| `ai_max_output_tokens` | `EZCODE_AI_MAX_OUTPUT_TOKENS` | `4096`: sends `max_completion_tokens`; set it to `0` if your server rejects that field. A reply cut off by the default is asked for again with up to 32768; a value you set is never raised |
-| `ai_reasoning_effort` | `EZCODE_AI_REASONING_EFFORT` | `low`: low effort for tool rounds and medium for the final answer. Set `medium`, `high` or `xhigh` for more thought, or `off` to send none. Models that cannot reason are asked again without it. You can also switch it live with `E`, `Ctrl+E`, clicking `effort` on the AI header, or `/effort` |
+| `ai_max_output_tokens` | `EZCODE_AI_MAX_OUTPUT_TOKENS` | `4096`: sends `max_completion_tokens`; set it to `0` if your server rejects that field. At 4096, chat messages and note fixes start at 16384 (less when `ai_context` is small), and a cut-off reply is asked for again with up to 32768. Any other value is used as set and never raised |
+| `ai_reasoning_effort` | `EZCODE_AI_REASONING_EFFORT` | `low`: low effort for tool rounds; medium for the final answer, for the rounds after the AI is told to wrap up, and for the round after a command or check fails. Set `medium`, `high` or `xhigh` for more thought, or `off` to send none. Models that cannot reason are asked again without it. You can also switch it live with `E`, `Ctrl+E`, clicking `effort` on the AI header, or `/effort` |
 | `ai_commands` | `EZCODE_AI_COMMANDS` | none: commands the AI may run without asking, separated by commas. See [Let the AI run commands](#let-the-ai-run-commands) |
 | `ai_run_commands` | `EZCODE_AI_RUN_COMMANDS` | `true`: `false` stops the AI from asking to run commands at all |
 | `ai_timeout` | `EZCODE_AI_TIMEOUT` | `600`: seconds the model may stay silent before ezcode stops waiting (30 to 3600). Reasoning models can think for minutes before they write |
-| `ai_context` | `EZCODE_AI_CONTEXT` | `200k`: your model's context window, such as `32k`, `128k` or `1m` (16k to 2m). ezcode keeps each request to about half of it and compacts the chat before it gets there. Set it lower for a smaller model, or it will hit the limit and recover more often. You can also change it for this session with `/context`. Unset on an ezllm gateway, it is the one ezllm has for the model |
+| `ai_context` | `EZCODE_AI_CONTEXT` | `200k`: your model's context window, such as `32k`, `128k` or `1m` (16k to 2m). Set it lower for a smaller model, or it will hit the limit and recover more often. You can also change it for this session with `/context`. Unset on an ezllm gateway, it is the one ezllm has for the model |
+| `ai_compact_at` | `EZCODE_AI_COMPACT_AT` | `0.9`: how full the context window may get before ezcode compacts earlier turns and shortens the AI's older tool output, such as `0.8` or `75%` (10% to 95%). It always leaves room for the reply. Lower it to send less per request |
 
 To try a model once without a file:
 
@@ -335,7 +336,7 @@ EZCODE_MODEL=gpt-4o-mini EZCODE_API_KEY=sk-your-key ezcode
 
 A repository's `.ezcode` cannot set `base_url`, `api_key`, `ai_read_secrets`, `ai_commands`,
 `ai_run_commands`, `ai_timeout`, `ai_prompt_cache`, `ai_max_output_tokens`,
-`ai_reasoning_effort` or `ai_context`, so cloning a repository cannot redirect your key, expose ignored files,
+`ai_reasoning_effort`, `ai_context` or `ai_compact_at`, so cloning a repository cannot redirect your key, expose ignored files,
 change provider request controls or let itself run commands.
 
 ### How it works
@@ -359,8 +360,8 @@ chat and its summary of earlier turns, and keeps your saved notes.
 
 The gauge on the panel's bottom border, such as `context ━━────── 42k/200k`, shows how much of
 the model's context window your last question used. `~` means ezcode estimated it. It turns
-amber past half, the most ezcode aims to use, and red when full. Set the window with
-`ai_context` or `/context`.
+amber past `ai_compact_at` (90% by default), where ezcode compacts, and red when full. Set
+the window with `ai_context` or `/context`.
 
 When `base_url` points at [ezllm](https://github.com/c4lyp5o/ezllm) 2.7 or newer, ezcode asks it
 about your model once at startup. You set nothing for this. The panel's top border shows
@@ -393,9 +394,13 @@ The AI can ask to run one command, such as your tests, and read the result. Noth
 until you say yes.
 
 When it asks, review the command in the approval box. If it spans several pages,
-scroll to the end before pressing `y`.
+scroll to the end before pressing `y` or `a`.
 
 - `y` runs it in the repository's top folder. The AI gets the exit code. For a long successful run, it sees the last few lines and can read the retained log during the same answer without running the command again. Failed runs include diagnostics immediately.
+- `a` runs it too, and stops asking about commands that start the same way until you close
+  ezcode. It is offered for tests, builds, lints and type checks, such as `cargo test` or
+  `npm run lint`, and for `grep` and `rg`. The box says what it allows, for example
+  "a also runs every `cargo test` command without asking until ezcode closes."
 - `n` or `Esc` skips it. The AI is told, and carries on without it.
 - `Ctrl+C` skips it and stops the AI.
 
@@ -463,7 +468,11 @@ then starts with `Run in a temporary copy of the repository with 2 proposed edit
 You should see a line in the chat such as `checked edits: cargo test → exit code 0 after 9.1s`.
 The edits still reach you as proposals: nothing is written until you press `y`.
 
-To stop being asked about commands you trust, list them in your global config file. A
+Some commands still ask after `a`, because they reach further: one that rewrites files, such
+as `--fix`, a recursive `grep -r`, which reads gitignored files such as `.env`, and an `rg`
+that reads ignored or hidden files (`--no-ignore`, `--hidden`, `-u`).
+
+To stop being asked for good, list the commands you trust in your global config file. A
 command matches when it starts with the words of one entry, so `bun test` also allows
 `bun test tests/qr.test.js`. An entry must name the program: `npx` on its own allows nothing,
 while `npx vitest` allows `npx vitest run`:
@@ -477,6 +486,34 @@ A repository's own `.ezcode` cannot set this. To turn the feature off:
 ```ini
 ai_run_commands = false
 ```
+
+### Let the AI read other folders
+
+The AI can read files outside the repository when you say yes, such as a method in another
+project (`~/workspace/acme-api`) or a folder of notes or instructions it should follow.
+Ask for it in the chat, naming the folder.
+
+When it asks, the box says `Read this file?` and names the folder.
+
+- `y` lets it read that file.
+- `a` lets it read anything in that folder until you close ezcode. The folder is the git
+  repository the file is in, or else the file's own folder.
+- `n` or `Esc` skips it. The AI is told, and carries on without it.
+
+What it reads goes to your AI provider, as your repository's files do. It can only read
+there: its edits and commands stay in your repository.
+
+Some folders are never read, even if you say yes:
+
+- your home folder itself, and anything outside your home folder and the temp folder
+- folders that hold keys or logins, such as `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`,
+  `~/.docker`, browser profiles and ezcode's own config folder, and any folder that holds
+  one, such as `~/.config`
+
+In the folders it may read, secret-looking files stay hidden even with
+`ai_read_secrets = true`, and so do files whose names suggest a token or login, such as
+`auth.json`, `cookies`, `bridge.token` or a database. The chat shows a refusal as a line
+such as `refused: read ~/.ssh/config (…)`.
 
 ## Edit and format a file
 
@@ -535,6 +572,7 @@ ai_max_steps = 50
 ai_prompt_cache = true
 ai_max_output_tokens = 4096
 ai_context = 200k
+ai_compact_at = 0.9
 
 format.ts,tsx,js,jsx,json = biome
 format.css,html,md,yaml = prettier

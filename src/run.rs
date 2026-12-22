@@ -265,6 +265,67 @@ pub fn is_check(words: &[String]) -> bool {
     }
 }
 
+/// What `a` in the approval box allows for the rest of the session, as an `ai_commands`
+/// entry: the check or search the command is, with its wrappers, such as `cargo test`,
+/// `uv run pytest` or `grep`. Any options may follow it. `None` for any other command, and
+/// for a search that reaches files the AI's own `search` hides (see [`plain_search`]).
+pub fn allow_all_prefix(words: &[String]) -> Option<String> {
+    let w = policy::unwrap(words).ok()?;
+    let prog = policy::base(w.first()?);
+    let n = if is_check(words) {
+        match prog.as_str() {
+            "npm" | "pnpm" | "yarn" | "bun" if w.get(1).is_some_and(|s| s == "run") => 3,
+            "npm" | "pnpm" | "yarn" | "bun" | "make" => 2,
+            _ => CHECKS
+                .iter()
+                .find(|c| {
+                    c[0] == prog
+                        && w.len() >= c.len()
+                        && c[1..].iter().zip(&w[1..]).all(|(a, b)| a == b)
+                })?
+                .len(),
+        }
+    } else if plain_search(&prog, &w[1..]) {
+        1
+    } else {
+        return None;
+    };
+    let wrappers = words.len() - w.len();
+    Some(display(&words[..wrappers + n]))
+}
+
+/// A `grep` or `rg` that reads only what the AI's own `search` could: recursive grep reads
+/// gitignored files such as `.env`, and so does rg with `--no-ignore`, `--hidden` or `-u`;
+/// `-L` follows links out of the repository, and `-z` runs decompressors. Those ask every
+/// time, even after `a`.
+fn plain_search(prog: &str, args: &[String]) -> bool {
+    match prog {
+        "grep" | "egrep" | "fgrep" => !args.iter().any(|a| {
+            a == "--recursive"
+                || a == "--dereference-recursive"
+                || a.starts_with("--directories")
+                || policy::short_opt_has(a, &['r', 'R', 'd'])
+        }),
+        "rg" => !args.iter().any(|a| {
+            a.starts_with("--no-ignore")
+                || a.starts_with("--pre")
+                || matches!(
+                    a.as_str(),
+                    "--hidden" | "--unrestricted" | "--follow" | "--search-zip"
+                )
+                || policy::short_opt_has(a, &['u', '.', 'L', 'z'])
+        }),
+        _ => false,
+    }
+}
+
+/// True when `a` allowed this command earlier in the session: it starts with one of
+/// `session`'s entries and is still a check or a plain search, so `cargo test --fix` or
+/// `grep -r` asks again.
+pub fn allowed_this_session(words: &[String], session: &[String]) -> bool {
+    allow_all_prefix(words).is_some() && allowed(words, session)
+}
+
 /// Find the program. A bare name is looked up on `PATH` (on Windows also as `.exe`,
 /// `.cmd` and `.bat`, which npm-style tools use). A name with a slash is a path inside
 /// the repository.
@@ -776,6 +837,69 @@ fn stdout_container_id(stdout: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allow_all_covers_checks_and_plain_searches_only() {
+        let w = |s: &str| parse(s).unwrap();
+        for (cmd, prefix) in [
+            ("cargo test -p acme --lib", "cargo test"),
+            ("cargo fmt --check", "cargo fmt --check"),
+            ("npm test", "npm test"),
+            ("pnpm run lint --quiet", "pnpm run lint"),
+            ("uv run pytest -q tests", "uv run pytest"),
+            ("go test ./...", "go test"),
+            ("dotnet test", "dotnet test"),
+            ("make test", "make test"),
+            ("grep -n needle src/main.rs", "grep"),
+            ("rg -n needle src", "rg"),
+            ("rg --type rust -g '*.rs' needle", "rg"),
+        ] {
+            assert_eq!(allow_all_prefix(&w(cmd)).as_deref(), Some(prefix), "{cmd}");
+        }
+        for cmd in [
+            "eslint --fix src",
+            "python script.py",
+            "git status",
+            "docker ps",
+            "grep -r needle .",
+            // a pattern spelled like an option is read as one: asking is the safe side
+            "grep -in -e -r notes.txt",
+            "grep -Rn needle .",
+            "grep -rn needle .",
+            "grep --recursive needle .",
+            "grep -d recurse needle .",
+            "grep --directories=recurse needle .",
+            "rg --no-ignore needle",
+            "rg --hidden needle",
+            "rg -uu needle",
+            "rg -. needle",
+            "rg -L needle",
+            "rg -z needle",
+            "rg --search-zip needle",
+        ] {
+            assert_eq!(allow_all_prefix(&w(cmd)), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_session_allowance_still_asks_for_a_fix_or_a_recursive_search() {
+        let w = |s: &str| parse(s).unwrap();
+        let session = vec![
+            "cargo test".to_string(),
+            "grep".to_string(),
+            "npx eslint".to_string(),
+        ];
+        assert!(allowed_this_session(&w("cargo test --release"), &session));
+        assert!(allowed_this_session(
+            &w("grep -c needle notes.txt"),
+            &session
+        ));
+        assert!(allowed_this_session(&w("npx eslint src"), &session));
+        assert!(!allowed_this_session(&w("npx eslint --fix src"), &session));
+        assert!(!allowed_this_session(&w("grep -rn needle ."), &session));
+        assert!(!allowed_this_session(&w("cargo build"), &session));
+        assert!(!allowed_this_session(&w("timeout 60 cargo test"), &session));
+    }
 
     #[test]
     fn standard_checks_are_recognised_and_fixes_are_not() {

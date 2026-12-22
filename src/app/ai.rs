@@ -159,8 +159,9 @@ impl App {
             }
         }
         self.msg = format!(
-            "context window {}: ezcode keeps each request to about half (ai_context keeps it)",
-            llm::context_label(crate::ezllm::context(cfg))
+            "context window {}: ezcode compacts at {}% of it (ai_context and ai_compact_at keep it)",
+            llm::context_label(crate::ezllm::context(cfg)),
+            cfg.compact_at
         );
     }
 
@@ -598,6 +599,8 @@ impl App {
                 cancel: self.chat.cancel.clone(),
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
+                allowed: self.chat.allowed.clone(),
+                read_folders: self.chat.read_folders.clone(),
                 active_commands: self.chat.active_commands.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
@@ -657,6 +660,8 @@ impl App {
                 cancel: self.chat.cancel.clone(),
                 wrap: self.chat.wrap.clone(),
                 owned: self.chat.owned.clone(),
+                allowed: self.chat.allowed.clone(),
+                read_folders: self.chat.read_folders.clone(),
                 active_commands: self.chat.active_commands.clone(),
                 branch: self.branch.clone(),
                 memory: self.memory.clone(),
@@ -819,8 +824,9 @@ impl App {
         }
     }
 
-    /// `y` runs the command the AI asked for, `n` or `Esc` declines it (the AI is told),
-    /// and `Ctrl-C` declines and cancels the whole AI run.
+    /// `y` runs the command the AI asked for, `a` runs it and allows the same check or
+    /// search without asking until ezcode closes, `n` or `Esc` declines it (the AI is
+    /// told), and `Ctrl-C` declines and cancels the whole AI run.
     pub(super) fn run_ask_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(ask) = &mut self.run_ask {
@@ -840,13 +846,31 @@ impl App {
                 }
                 return;
             }
-            if k.code == KeyCode::Char('y') && !ctrl && !ask.can_approve {
+            if matches!(k.code, KeyCode::Char('y' | 'a')) && !ctrl && !ask.can_approve {
                 self.msg = "scroll to the end before approving the command".into();
                 return;
             }
         }
+        let mut all = None;
         let yes = match k.code {
             KeyCode::Char('y') if !ctrl => true,
+            KeyCode::Char('a') if !ctrl => {
+                let Some(ask) = self.run_ask.as_ref() else {
+                    return;
+                };
+                let Some(prefix) = ask.allow_all.clone() else {
+                    return;
+                };
+                if let Some(folder) = ask.read.clone() {
+                    if let Ok(mut folders) = self.chat.read_folders.lock() {
+                        folders.push(folder);
+                    }
+                } else if let Ok(mut allowed) = self.chat.allowed.lock() {
+                    allowed.push(prefix.clone());
+                }
+                all = Some(prefix);
+                true
+            }
             KeyCode::Char('n') | KeyCode::Esc => false,
             KeyCode::Char('c') if ctrl => {
                 self.cancel_ai();
@@ -854,12 +878,24 @@ impl App {
             }
             _ => return,
         };
-        if let Some(llm::RunAsk { cmd, reply, .. }) = self.run_ask.take() {
+        if let Some(llm::RunAsk {
+            cmd, reply, read, ..
+        }) = self.run_ask.take()
+        {
             let _ = reply.send(yes);
-            self.msg = if yes {
-                format!("running {cmd}")
-            } else {
-                format!("did not run {cmd}")
+            self.msg = match (read.is_some(), all, yes) {
+                (true, Some(folder), _) => {
+                    format!("reading {cmd} · the AI may read {folder} until ezcode closes")
+                }
+                (true, None, true) => format!("reading {cmd}"),
+                (true, None, false) => format!("did not read {cmd}"),
+                (false, Some(prefix), _) => {
+                    format!(
+                        "running {cmd} · `{prefix}` now runs without asking until ezcode closes"
+                    )
+                }
+                (false, None, true) => format!("running {cmd}"),
+                (false, None, false) => format!("did not run {cmd}"),
             };
         }
     }

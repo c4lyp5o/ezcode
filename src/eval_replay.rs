@@ -9,7 +9,8 @@
 //! A case passes when the whole `cargo test` suite passes and every test line the fix
 //! added is still there. Builds share `target/eval-replay`, so dependencies compile once.
 //! `EZCODE_EVAL_PREFLIGHT=1` only checks the cases: that each fails as set up and
-//! passes with the real fix, without calling a model. Results are appended to
+//! passes with the real fix, without calling a model. `EZCODE_EVAL_CASE=943f994,a7dc0bb`
+//! runs only the cases whose fix starts with one of those. Results are appended to
 //! `target/eval-replay-history.tsv`.
 
 use crate::config::AppConfig;
@@ -18,7 +19,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Commands the AI may run, directly or with `check_edits`.
-const ALLOWED: &[&str] = &["cargo test", "cargo check", "cargo build", "cargo clippy"];
+const ALLOWED: &[&str] = &[
+    "cargo test",
+    "cargo check",
+    "cargo build",
+    "cargo clippy",
+    "cargo fmt --check",
+];
 
 struct Case {
     /// the fix commit
@@ -59,6 +66,30 @@ const CASES: &[Case] = &[
     Case {
         fix: "943f994",
         about: "the end of command output survives a cut tool batch",
+    },
+    Case {
+        fix: "e46121b",
+        about: "every tool call is answered when a read-only tool panics",
+    },
+    Case {
+        fix: "879003f",
+        about: "response usage is counted once",
+    },
+    Case {
+        fix: "1766f8d",
+        about: "compaction is committed as a recoverable checkpoint",
+    },
+    Case {
+        fix: "e63f825",
+        about: "confirmed notes are followed and the summary is fenced as data",
+    },
+    Case {
+        fix: "3bc2539",
+        about: "the review diff survives trimming a turn's tool output",
+    },
+    Case {
+        fix: "0294a1b",
+        about: "edits copied from an escaped read apply",
     },
 ];
 
@@ -288,6 +319,20 @@ fn tests_kept(root: &Path, kept: &[(String, Vec<String>)]) -> Vec<String> {
     missing
 }
 
+/// The cases to run: all, or those `EZCODE_EVAL_CASE` names by the start of their fix.
+fn cases() -> Vec<&'static Case> {
+    let only = std::env::var("EZCODE_EVAL_CASE").unwrap_or_default();
+    let want: Vec<&str> = only
+        .split(',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .collect();
+    CASES
+        .iter()
+        .filter(|c| want.is_empty() || want.iter().any(|w| c.fix.starts_with(w)))
+        .collect()
+}
+
 #[test]
 #[ignore = "builds old commits; run with: cargo test --release -- --ignored eval_replay --nocapture"]
 fn eval_replay() {
@@ -303,7 +348,7 @@ fn eval_replay() {
     };
     if preflight {
         println!("\npreflight: each case must fail as set up and pass with its real fix\n");
-        for c in CASES {
+        for c in cases() {
             let (d, kept) = set_up(c);
             let (pass, failed) = cargo_test(&d);
             // the real fix: every Rust file as the fix commit left it
@@ -322,7 +367,11 @@ fn eval_replay() {
                 if show.status.success() {
                     let text = String::from_utf8_lossy(&show.stdout)
                         .replace(OLD_POLICY_REPO, NEW_POLICY_REPO);
-                    std::fs::write(d.join(path), text).unwrap();
+                    let full = d.join(path);
+                    if let Some(p) = full.parent() {
+                        std::fs::create_dir_all(p).unwrap();
+                    }
+                    std::fs::write(full, text).unwrap();
                 }
             }
             let (fixed, after) = cargo_test(&d);
@@ -371,7 +420,7 @@ fn eval_replay() {
     );
     let (mut wins, mut rounds, mut secs) = (0, 0, 0.0);
     let mut rows = vec![];
-    for c in CASES {
+    for c in cases() {
         let (d, kept) = set_up(c);
         let (pass, failing) = cargo_test(&d);
         if pass {
@@ -397,7 +446,10 @@ fn eval_replay() {
             (None, false) => "tests still fail".into(),
         };
         if !missing.is_empty() {
-            v = format!("{v}, but changed the fix's tests in {}", missing.join(", "));
+            v = format!(
+                "not solved: {v}, but changed the fix's tests in {}",
+                missing.join(", ")
+            );
         }
         wins += usize::from(win);
         rounds += o.rounds;
@@ -443,7 +495,7 @@ fn eval_replay() {
     }
     println!(
         "\nsolved {wins}/{} past fixes, {rounds} rounds, {secs:.0}s in all",
-        CASES.len()
+        cases().len()
     );
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -452,7 +504,7 @@ fn eval_replay() {
         "{stamp}\t{}{}\t{wins}/{}\t{rounds}\t{secs:.0}\t{}\n",
         ai.model,
         if no_check { " no-check" } else { "" },
-        CASES.len(),
+        cases().len(),
         rows.join(" | ")
     );
     let path = repo().join("target").join("eval-replay-history.tsv");

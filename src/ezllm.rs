@@ -343,6 +343,7 @@ mod tests {
             timeout_secs: 30,
             context: crate::llm::DEFAULT_CONTEXT,
             context_set: false,
+            compact_at: crate::llm::DEFAULT_COMPACT_AT,
         };
         assert!(found(&cfg).is_none());
         assert!(

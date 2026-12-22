@@ -473,6 +473,18 @@ fn tests_pass(root: &Path) -> bool {
 }
 
 /// Apply each edit block as the app does on `y`; returns one result line per edit.
+/// The edits `check_edits` could not apply in its copy, from the tool results in `msgs`:
+/// one line each, with the reason.
+fn check_failures(msgs: &[Value]) -> Vec<String> {
+    msgs.iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["content"].as_str())
+        .flat_map(|c| c.lines())
+        .filter_map(|l| l.strip_prefix("- could not apply the edit to "))
+        .map(str::to_string)
+        .collect()
+}
+
 pub(crate) fn apply_edits(root: &Path, text: &str) -> (Vec<String>, usize, usize) {
     let mut lines = vec![];
     let (mut applied, mut failed) = (0, 0);
@@ -528,6 +540,9 @@ pub(crate) struct Outcome {
     pub error: Option<String>,
     /// replies ezcode asked for again (cut off, empty, or a broken stream)
     pub asked_again: usize,
+    /// edits `check_edits` could not apply in its copy: refused before any approval, so
+    /// they show in neither `failed` nor `checks`
+    pub check_failed: usize,
 }
 
 fn run_case(ai: &crate::config::AiConfig, c: &Case) -> Outcome {
@@ -687,6 +702,8 @@ pub(crate) fn drive(d: &Drive) -> Outcome {
             format!(", asked again {} ({})", again.len(), again.join("; "))
         };
         let Some(history) = done else { break };
+        let not_applied = check_failures(&history[msgs.len().min(history.len())..]);
+        o.check_failed += not_applied.len();
         msgs = history;
         o.last_answer = text.trim().to_string();
         if turn == 0
@@ -701,11 +718,16 @@ pub(crate) fn drive(d: &Drive) -> Outcome {
         o.progress_notes += usize::from(progress.is_some());
         o.pass = (d.passes)(root);
         o.log.push(format!(
-            "request {}: {turn_rounds} rounds, {applied} edits applied, {failed} failed, progress note {}, tests {}{again_note}",
+            "request {}: {turn_rounds} rounds, {applied} edits applied, {failed} failed, {} did not apply in check_edits, progress note {}, tests {}{again_note}",
             turn + 1,
+            not_applied.len(),
             if progress.is_some() { "yes" } else { "no" },
             if o.pass { "pass" } else { "fail" },
         ));
+        for why in not_applied.iter().take(3) {
+            o.log
+                .push(format!("  check_edits could not apply the edit to {why}"));
+        }
         if let Some(p) = &progress {
             o.log
                 .push(format!("  progress: {}", p.replace('\n', " | ")));
@@ -919,4 +941,27 @@ fn the_stale_edit_no_longer_applies() {
     assert_eq!((applied, failed), (0, 1), "{lines:?}");
     assert!(!tests_pass(&root), "the tidy keeps the bug");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // an edit check_edits refused in its copy never reaches the approval popup, so the
+    // replay finds it in the tool results
+    #[test]
+    fn check_edits_failures_are_counted_from_tool_results() {
+        let msgs = vec![
+            json!({"role": "assistant", "content": "- could not apply the edit to src/a.rs: not counted"}),
+            json!({"role": "tool", "content": "Edits tried in a temporary copy (the user's files are unchanged):\n- applied edit to src/b.rs\n- could not apply the edit to src/llm.rs: the old text is not in the file\n$ cargo test\nnot run: fix the edits that did not apply"}),
+            json!({"role": "tool", "content": "- could not apply the edit to src/c.rs: file not found"}),
+        ];
+        assert_eq!(
+            check_failures(&msgs),
+            [
+                "src/llm.rs: the old text is not in the file",
+                "src/c.rs: file not found"
+            ]
+        );
+    }
 }

@@ -1196,7 +1196,13 @@ fn draw_trust(f: &mut Frame, what: &str, p: &Palette) -> Rect {
 fn draw_run_ask(f: &mut Frame, ask: &mut crate::llm::RunAsk, p: &Palette) -> Rect {
     let width = popup_width(f.area()).saturating_sub(2) as usize;
     let room = width.saturating_sub(2).max(1);
-    let place = ask.place.as_deref().unwrap_or("Run in the repository root");
+    let folder = ask.read.as_deref().map(crate::tools::show_path);
+    let place = match (&folder, ask.place.as_deref()) {
+        (Some(f), _) => format!("Read outside the repository, in {f}"),
+        (None, Some(place)) => place.to_string(),
+        (None, None) => "Run in the repository root".to_string(),
+    };
+    let place = place.as_str();
     let mut body: Vec<_> = crate::chat::wrap(place, room)
         .into_iter()
         .map(|s| Line::styled(s, Style::new().fg(p.ink)))
@@ -1224,15 +1230,35 @@ fn draw_run_ask(f: &mut Frame, ask: &mut crate::llm::RunAsk, p: &Palette) -> Rec
                 .map(|s| Line::styled(s, Style::new().fg(p.bad))),
         );
     }
-    body.extend(crate::chat::wrap(
-        "Runs as you, with access to your files and network. Tests and builds run repository code.",
-        room,
-    ).into_iter().map(|s| Line::styled(s, Style::new().fg(p.dim))));
-
-    let footer = if room >= 32 {
-        "↑/↓ scroll · n decline · y run"
+    let note = if folder.is_some() {
+        "What it reads goes to your AI provider. Secret-looking files stay hidden."
     } else {
-        "↑/↓ · n · y"
+        "Runs as you, with access to your files and network. Tests and builds run repository code."
+    };
+    body.extend(
+        crate::chat::wrap(note, room)
+            .into_iter()
+            .map(|s| Line::styled(s, Style::new().fg(p.dim))),
+    );
+    if let Some(prefix) = &ask.allow_all {
+        let line = if folder.is_some() {
+            format!("a also lets it read anything in {prefix} without asking until ezcode closes.")
+        } else {
+            format!("a also runs every `{prefix}` command without asking until ezcode closes.")
+        };
+        body.extend(
+            crate::chat::wrap(&line, room)
+                .into_iter()
+                .map(|s| Line::styled(s, Style::new().fg(p.dim))),
+        );
+    }
+
+    let footer = match (room >= 32, ask.allow_all.is_some()) {
+        (true, true) if folder.is_some() => "↑/↓ scroll · n decline · y read · a allow folder",
+        (true, true) => "↑/↓ scroll · n decline · y run · a allow all",
+        (true, false) => "↑/↓ scroll · n decline · y run",
+        (false, true) => "↑/↓ · n · y · a",
+        (false, false) => "↑/↓ · n · y",
     };
     let pending = if room >= 32 {
         "↓ more · n decline · Ctrl-C stop"
@@ -1254,7 +1280,12 @@ fn draw_run_ask(f: &mut Frame, ask: &mut crate::llm::RunAsk, p: &Palette) -> Rec
             .into_iter()
             .map(|s| Line::styled(s, Style::new().fg(p.mute))),
     );
-    popup(f, " Run this command? ".into(), lines, p)
+    let title = if folder.is_some() {
+        " Read this file? "
+    } else {
+        " Run this command? "
+    };
+    popup(f, title.into(), lines, p)
 }
 
 fn draw_proposal(f: &mut Frame, app: &mut App, p: &Palette) -> Rect {
@@ -1651,7 +1682,8 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         block = block.title_top(et.right_aligned());
     }
     // context gauge: how full the model's window was on the newest request (`~` estimates
-    // it from the history). Past half, the share ezcode aims for, it turns to a warning.
+    // it from the history). Past `ai_compact_at`, where ezcode compacts, it turns to a
+    // warning.
     if let Some(cfg) = &c.cfg
         && area.width >= 30
     {
@@ -1662,7 +1694,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         let filled = used.saturating_mul(CELLS).div_ceil(window).min(CELLS) as usize;
         let color = if used >= window {
             p.bad
-        } else if used.saturating_mul(2) > window {
+        } else if used.saturating_mul(100) > window.saturating_mul(cfg.compact_at as u64) {
             p.warn
         } else {
             p.accent
