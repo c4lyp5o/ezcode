@@ -25,6 +25,8 @@ pub struct AiConfig {
     pub timeout_secs: u64,
     /// the model's context window in tokens
     pub context: usize,
+    /// the user set `context`; otherwise an ezllm gateway's figure wins
+    pub context_set: bool,
     /// percent of the window a request may fill before ezcode compacts earlier turns and
     /// shortens older tool output (`ai_compact_at`, such as `0.9`)
     pub compact_at: usize,
@@ -360,6 +362,8 @@ impl AppConfig {
                 })
         };
 
+        let context = pick(&["EZCODE_AI_CONTEXT"], &["ai_context"])
+            .and_then(|v| crate::llm::parse_context(&v));
         let ai = pick(&["EZCODE_MODEL"], &["model", "ai.model"]).map(|model| AiConfig {
             base_url: pick(
                 &["EZCODE_BASE_URL", "OPENAI_BASE_URL"],
@@ -421,9 +425,8 @@ impl AppConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|n| (30..=3600).contains(n))
                 .unwrap_or(crate::llm::DEFAULT_TIMEOUT_SECS),
-            context: pick(&["EZCODE_AI_CONTEXT"], &["ai_context"])
-                .and_then(|v| crate::llm::parse_context(&v))
-                .unwrap_or(crate::llm::DEFAULT_CONTEXT),
+            context: context.unwrap_or(crate::llm::DEFAULT_CONTEXT),
+            context_set: context.is_some(),
             compact_at: pick(&["EZCODE_AI_COMPACT_AT"], &["ai_compact_at"])
                 .and_then(|v| crate::llm::parse_compact_at(&v))
                 .unwrap_or(crate::llm::DEFAULT_COMPACT_AT),

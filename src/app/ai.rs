@@ -134,7 +134,7 @@ impl App {
             .chat
             .cfg
             .as_ref()
-            .map_or(llm::DEFAULT_CONTEXT, |c| c.context);
+            .map_or(llm::DEFAULT_CONTEXT, crate::ezllm::context);
         let label = format!("/context {}", llm::context_label(current));
         chat::CONTEXT_CMDS
             .iter()
@@ -151,7 +151,7 @@ impl App {
         let arg = raw.trim();
         if !arg.is_empty() {
             match llm::parse_context(arg) {
-                Some(tokens) => cfg.context = tokens,
+                Some(tokens) => (cfg.context, cfg.context_set) = (tokens, true),
                 None => {
                     self.msg = "usage: /context <size>, such as 128k or 1m".into();
                     return;
@@ -160,7 +160,7 @@ impl App {
         }
         self.msg = format!(
             "context window {}: ezcode compacts at {}% of it (ai_context and ai_compact_at keep it)",
-            llm::context_label(cfg.context),
+            llm::context_label(crate::ezllm::context(cfg)),
             cfg.compact_at
         );
     }

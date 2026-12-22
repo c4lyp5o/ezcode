@@ -1667,10 +1667,16 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         .saturating_sub(10 + effort_cols.map_or(0, |(x0, x1)| (x1 - x0) as usize))
         .max(4);
     let model_fit: String = model.chars().take(max_model_w).collect();
-    let title = Line::from(vec![
+    let mut title = Line::from(vec![
         Span::styled(" AI ", Style::new().fg(p.ink).bold()),
         Span::styled(format!("· {model_fit} "), Style::new().fg(p.mute)),
     ]);
+    // on an ezllm gateway: say so, with what this run of ezcode has cost
+    if let Some(ez) = c.cfg.as_ref().and_then(crate::ezllm::label)
+        && area.width as usize >= 26 + model_fit.chars().count() + ez.len()
+    {
+        title.push_span(Span::styled(format!("· {ez} "), Style::new().fg(p.mute)));
+    }
     let mut block = pane_block(title, c.typing, p.surface, p);
     if let Some(et) = effort_title {
         block = block.title_top(et.right_aligned());
@@ -1683,7 +1689,8 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     {
         const CELLS: u64 = 8;
         let (used, estimated) = chat::context_use(c);
-        let window = (cfg.context as u64).max(1);
+        let context = crate::ezllm::context(cfg);
+        let window = (context as u64).max(1);
         let filled = used.saturating_mul(CELLS).div_ceil(window).min(CELLS) as usize;
         let color = if used >= window {
             p.bad
@@ -1697,7 +1704,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
             " {}{}/{} ",
             if estimated { "~" } else { "" },
             crate::llm::tokens_short(used),
-            crate::llm::context_label(cfg.context)
+            crate::llm::context_label(context)
         );
         let gauge = Line::from(vec![
             Span::styled(label, Style::new().fg(p.mute)),

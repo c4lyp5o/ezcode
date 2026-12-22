@@ -725,6 +725,7 @@ fn streamed_text_grows_live_and_tool_calls_run() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     app.key(ratatui::crossterm::event::KeyCode::Char('R').into());
@@ -781,6 +782,7 @@ fn ai_proposes_edits_for_picked_notes_and_user_applies() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     let note = |line, text: &str| crate::notes::Note {
@@ -856,6 +858,7 @@ fn ai_review_writes_notes_and_chat_edits_become_proposals() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     app.key(KeyCode::Char('R').into());
@@ -921,6 +924,7 @@ fn ai_can_propose_a_new_file_and_u_removes_it() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     app.key(KeyCode::Char('R').into());
@@ -1054,6 +1058,7 @@ fn commits_staged_changes_with_typed_or_ai_message() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     app.key(KeyCode::Char('C').into());
@@ -1469,6 +1474,7 @@ fn ai_answers_when_its_tool_rounds_run_out() {
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
             context: 64_000,
+            context_set: false,
             compact_at: crate::llm::DEFAULT_COMPACT_AT,
         });
         app.chat_send("review the repo".into());
@@ -1570,6 +1576,7 @@ fn enter_makes_the_ai_answer_now() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1655,6 +1662,7 @@ fn check_edits_runs_in_a_copy_and_leaves_the_repo_alone() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1736,6 +1744,7 @@ fn answer_round_drops_tool_choice_when_the_server_refuses_it() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     };
     let provider = crate::llm::ProviderOptions::default();
@@ -1818,6 +1827,7 @@ fn ask_with_limit(
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 200_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1992,6 +2002,7 @@ fn ai_is_reminded_to_wrap_up_midway() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     };
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2047,6 +2058,7 @@ fn busy_server_is_retried_and_other_errors_are_not() {
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
             context: 64_000,
+            context_set: false,
             compact_at: crate::llm::DEFAULT_COMPACT_AT,
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2114,6 +2126,7 @@ fn light_tasks_use_the_same_model() {
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
             context: 64_000,
+            context_set: false,
             compact_at: crate::llm::DEFAULT_COMPACT_AT,
         });
         app.chat_send(ask.into());
@@ -2402,6 +2415,7 @@ fn notes_deletion_keeps_picked_indices_and_renamed_secrets_hide_in_context() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     app.chat_send("what changed?".into());
@@ -2725,6 +2739,7 @@ fn qol_commit_picker_and_chat_persistence() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     app.chat_send("Project fact: tests use cargo test\nWhere does it start?".into());
@@ -2795,6 +2810,7 @@ fn qol_commit_picker_and_chat_persistence() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     after_clear.chat_send("/explain".into());
@@ -3087,6 +3103,7 @@ fn a_allows_the_same_search_for_the_session_but_a_recursive_one_still_asks() {
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
             context: 64_000,
+            context_set: false,
             compact_at: crate::llm::DEFAULT_COMPACT_AT,
         });
         app.chat_send("search the notes".into());
@@ -3176,6 +3193,7 @@ fn reading_outside_the_repository_asks_once_per_folder() {
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
             context: 64_000,
+            context_set: false,
             compact_at: crate::llm::DEFAULT_COMPACT_AT,
         });
         app.chat_send("read the skill".into());
@@ -3263,6 +3281,7 @@ fn ai_runs_a_command_only_after_y_or_an_allowlist_match() {
             commands: allow.iter().map(|s| s.to_string()).collect(),
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
             context: 64_000,
+            context_set: false,
             compact_at: crate::llm::DEFAULT_COMPACT_AT,
         });
         // the last scenario's chat is restored from disk; /clear starts clean
@@ -3455,6 +3474,7 @@ fn a_silent_model_times_out_once_and_cancel_stops_at_once() {
         commands: vec![],
         timeout_secs,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     };
 
@@ -3531,6 +3551,7 @@ fn auto_compact_overflow_recovery_and_manual_compact() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     };
     let wait_done = |app: &mut App| {
@@ -3817,6 +3838,7 @@ fn slash_command_list_filters_completes_runs_and_clicks() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: crate::llm::DEFAULT_CONTEXT,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     app.key(KeyCode::Up.into());
@@ -3905,6 +3927,7 @@ fn reasoning_effort_lever_cycles_by_keys_mouse_and_slash_menu() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
 
@@ -4047,6 +4070,7 @@ fn overflow_shortens_the_newest_batch_without_using_a_compaction_retry() {
             commands: vec![],
             timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
             context: 64_000,
+            context_set: false,
             compact_at: crate::llm::DEFAULT_COMPACT_AT,
         });
         app.chat_send("read big.txt".into());
@@ -4118,6 +4142,7 @@ fn context_gauge_shows_how_full_the_window_is() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: crate::llm::DEFAULT_CONTEXT,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     let gauge = |app: &mut App| {
@@ -4528,6 +4553,7 @@ fn edit_results_reach_the_ai_and_applied_edits_are_formatted() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     std::fs::write(d.join("AGENTS.md"), "Rule: never leak secrets.\n").unwrap();
@@ -4583,6 +4609,7 @@ fn progress_note_carries_into_the_next_message() {
         commands: vec![],
         timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
         context: 64_000,
+        context_set: false,
         compact_at: crate::llm::DEFAULT_COMPACT_AT,
     });
     let wait = |app: &mut App| {
@@ -4620,4 +4647,200 @@ fn progress_note_carries_into_the_next_message() {
         bodies[1]
     );
     assert!(app.progress.is_none(), "a finished answer leaves no note");
+}
+
+/// A model endpoint that is an ezllm gateway (`gateway`) or a plain one. Chat requests
+/// get `chat` as (status, body), with a call id; it records each chat request's head
+/// and body. This run of ezcode has cost $0.42 on it.
+fn fake_ezllm(
+    gateway: bool,
+    model: &'static str,
+    chat: (&'static str, String),
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let rec = seen.clone();
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut req = vec![];
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = c.read(&mut buf).unwrap_or(0);
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req);
+                let len = text
+                    .to_ascii_lowercase()
+                    .split("content-length:")
+                    .nth(1)
+                    .and_then(|v| v.split("\r\n").next()?.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if n == 0
+                    || text
+                        .find("\r\n\r\n")
+                        .is_some_and(|end| req.len() >= end + 4 + len)
+                {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&req).into_owned();
+            let path = text
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            let json = |code: &str, body: serde_json::Value| {
+                (code.to_string(), "application/json", body.to_string(), "")
+            };
+            let (code, ctype, body, extra) = if path == "/chat/completions" {
+                rec.lock().unwrap().push(text.clone());
+                let (code, ctype) = chat.0.split_once('|').unwrap_or(("200", chat.0));
+                let extra = if gateway {
+                    "x-ezllm-call: c_00000000000000000042\r\n"
+                } else {
+                    ""
+                };
+                (code.to_string(), ctype, chat.1.clone(), extra)
+            } else if !gateway {
+                json(
+                    "404",
+                    serde_json::json!({"error": {"message": "not found"}}),
+                )
+            } else if path == "/ezllm" {
+                json(
+                    "200",
+                    serde_json::json!({"ezllm": "2.7.0", "api": 1, "client": "acme"}),
+                )
+            } else if path == "/ezllm/models" {
+                json(
+                    "200",
+                    serde_json::json!({"object": "list", "data": [{"id": model, "context_size": 64000, "reasoning": {"values": ["low", "high"], "required": false}}]}),
+                )
+            } else if path.starts_with("/ezllm/sessions/") {
+                json("200", serde_json::json!({"calls": 1, "cost_usd": 0.42}))
+            } else {
+                json("404", serde_json::json!({}))
+            };
+            let resp = format!(
+                "HTTP/1.1 {code} X\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = c.write_all(resp.as_bytes());
+        }
+    });
+    crate::ezllm::ASKED_IN_TESTS
+        .lock()
+        .unwrap()
+        .push(url.clone());
+    (url, seen)
+}
+
+/// Ask once; the chat requests it sent, and the error it ended with.
+fn ask_ezllm(tag: &str, url: String, model: &str) -> (crate::config::AiConfig, Option<String>) {
+    let d = std::env::temp_dir().join(format!("ezcode-ez-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    sh(&d, &["init", "-q"]);
+    let cfg = crate::config::AiConfig {
+        base_url: url,
+        api_key: String::new(),
+        model: model.into(),
+        read_secrets: false,
+        max_steps: crate::llm::DEFAULT_MAX_STEPS,
+        prompt_cache: false,
+        max_output_tokens: None,
+        reasoning_effort: Some("medium".into()),
+        run_commands: false,
+        commands: vec![],
+        timeout_secs: crate::llm::DEFAULT_TIMEOUT_SECS,
+        context: crate::llm::DEFAULT_CONTEXT,
+        context_set: false,
+        compact_at: crate::llm::DEFAULT_COMPACT_AT,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::llm::spawn(
+        cfg.clone(),
+        d.clone(),
+        crate::git::Base::Worktree,
+        vec![serde_json::json!({"role": "user", "content": "hello"})],
+        tx,
+        Default::default(),
+    );
+    let mut error = None;
+    for ev in rx.iter() {
+        match ev {
+            crate::llm::Ev::Err(e) => {
+                error = Some(e);
+                break;
+            }
+            crate::llm::Ev::Done(..) => break,
+            _ => {}
+        }
+    }
+    std::fs::remove_dir_all(&d).ok();
+    (cfg, error)
+}
+
+fn effort_of(request: &str) -> String {
+    let body: serde_json::Value =
+        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    body["reasoning_effort"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn on_ezllm_requests_name_ezcode_and_the_run_and_use_the_model_card() {
+    let reply = sse(&[serde_json::json!({"content": "Hi."})]);
+    let (url, seen) = fake_ezllm(true, "ezc-card", reply);
+    let (cfg, error) = ask_ezllm("card", url, "ezc-card");
+    assert_eq!(error, None);
+    let request = seen.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(
+        request.contains(&format!(
+            "x-ezllm-app: ezcode/{}\r\n",
+            env!("CARGO_PKG_VERSION")
+        )) && request.contains(&format!("x-ezllm-session: {}\r\n", crate::ezllm::session())),
+        "{request}"
+    );
+    // it asked for medium; the model takes low and high
+    assert_eq!(effort_of(&request), "low");
+    assert_eq!(crate::ezllm::context(&cfg), 64_000);
+    assert_eq!(
+        crate::llm::Limits::of(&cfg),
+        crate::llm::Limits::new(64_000, cfg.compact_at),
+        "compaction plans for ezllm's window"
+    );
+    let set = crate::config::AiConfig {
+        context_set: true,
+        ..cfg.clone()
+    };
+    assert_eq!(crate::ezllm::context(&set), crate::llm::DEFAULT_CONTEXT);
+    assert_eq!(crate::ezllm::label(&cfg).as_deref(), Some("ezllm $0.42"));
+}
+
+#[test]
+fn a_plain_endpoint_hears_nothing_of_ezllm() {
+    let reply = sse(&[serde_json::json!({"content": "Hi."})]);
+    let (url, seen) = fake_ezllm(false, "ezc-plain", reply);
+    let (cfg, error) = ask_ezllm("plain", url, "ezc-plain");
+    assert_eq!(error, None);
+    let request = seen.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(!request.contains("x-ezllm-"), "{request}");
+    assert_eq!(effort_of(&request), "medium");
+    assert_eq!(crate::ezllm::context(&cfg), crate::llm::DEFAULT_CONTEXT);
+    assert_eq!(crate::ezllm::label(&cfg), None);
+}
+
+#[test]
+fn an_error_from_ezllm_names_its_call() {
+    let refused = serde_json::json!({"error": {"message": "key not allowed"}}).to_string();
+    let (url, _) = fake_ezllm(true, "ezc-error", ("401|application/json", refused));
+    let (_, error) = ask_ezllm("error", url, "ezc-error");
+    let error = error.expect("an error");
+    assert!(
+        error.ends_with(" (ezllm call c_00000000000000000042)"),
+        "{error}"
+    );
 }

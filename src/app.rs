@@ -236,10 +236,19 @@ fn ctrl_key(c: char, view: View) -> bool {
     }
 }
 
+/// Asks in the background whether the endpoint is ezllm, so the first question doesn't
+/// wait for the answer.
+fn detect_ezllm(ai: &Option<crate::config::AiConfig>) {
+    if let Some(ai) = ai.clone() {
+        std::thread::spawn(move || crate::ezllm::found(&ai));
+    }
+}
+
 impl App {
     pub fn new(root: PathBuf) -> Self {
         let cfg = AppConfig::load(&root);
         let ai_cfg = cfg.ai.clone();
+        detect_ezllm(&ai_cfg);
         let theme = cfg.theme;
         let viewed = git::load_viewed(&root);
         let saved_notes = notes::load(&root);
@@ -991,6 +1000,7 @@ impl App {
                 {
                     ai.reasoning_effort = cur_effort;
                 }
+                detect_ezllm(&next_ai);
                 self.chat.cfg = next_ai;
                 self.reload(true);
                 if self.theme != old_theme {

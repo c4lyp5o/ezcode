@@ -84,8 +84,8 @@ const IDE_CONTEXT_TRIMMED: &str = "\n\n[IDE context trimmed]";
 pub const DEFAULT_CONTEXT: usize = 200_000;
 /// The window the tool-batch limits are tuned for; [`Limits`] scales them to `ai_context`.
 const BASE_CONTEXT: usize = 64_000;
-const MIN_CONTEXT: usize = 16_000;
-const MAX_CONTEXT: usize = 2_000_000;
+pub const MIN_CONTEXT: usize = 16_000;
+pub const MAX_CONTEXT: usize = 2_000_000;
 /// Percent of the window a request may fill before ezcode compacts earlier turns and
 /// shortens the current request's older tool output (`ai_compact_at`). Trimming at a
 /// fixed 16 KB per 64k of window made a model re-read files it had read: in a replay case
@@ -137,8 +137,10 @@ impl Limits {
     }
 
     /// The limits for this configuration.
+    /// The configured window, or the one an ezllm gateway declares for the model when the
+    /// user set none.
     pub fn of(cfg: &AiConfig) -> Self {
-        Self::new(cfg.context, cfg.compact_at)
+        Self::new(crate::ezllm::context(cfg), cfg.compact_at)
     }
 }
 
@@ -640,8 +642,14 @@ pub fn spawn(
         let url = format!("{}/chat/completions", cfg.base_url);
         let tool_specs = tools::specs(cfg.run_commands);
         let cache_key = prompt_cache_key(&root, &cfg.model);
+        // on ezllm, the model's context window and effort levels come from it
+        crate::ezllm::found(&cfg);
         let limits = Limits::of(&cfg);
-        let mut max_tokens_cap = work_output_cap(cfg.max_output_tokens, cfg.max_steps, cfg.context);
+        let mut max_tokens_cap = work_output_cap(
+            cfg.max_output_tokens,
+            cfg.max_steps,
+            crate::ezllm::context(&cfg),
+        );
         let mut overflow_retries = 0usize;
         let mut saved = Baseline {
             memory: memory.clone(),
@@ -773,12 +781,12 @@ pub fn spawn(
                             if cancel.load(Ordering::Relaxed) {
                                 let _ = tx.send(Ev::Err("cancelled".into()));
                             } else {
-                                let _ = tx.send(Ev::Err(err));
+                                let _ = tx.send(Ev::Err(crate::ezllm::with_call(err)));
                             }
                             return;
                         }
                         Err(SendError::Fatal(e)) => {
-                            let _ = tx.send(Ev::Err(e));
+                            let _ = tx.send(Ev::Err(crate::ezllm::with_call(e)));
                             return;
                         }
                     }
@@ -793,7 +801,7 @@ pub fn spawn(
                     Ok(m) if opts.max_tokens && is_cut_off(m) => raised_output_cap(
                         max_tokens_cap,
                         cfg.max_output_tokens,
-                        cfg.context,
+                        crate::ezllm::context(&cfg),
                     )
                     .map(|next| {
                         let cap = max_tokens_cap.replace(next).unwrap_or_default();
@@ -818,7 +826,7 @@ pub fn spawn(
                 match read {
                     Ok(m) => break m,
                     Err(e) => {
-                        let _ = tx.send(Ev::Err(e));
+                        let _ = tx.send(Ev::Err(crate::ezllm::with_call(e)));
                         return;
                     }
                 }
@@ -913,6 +921,7 @@ call, or give your answer.",
                 {
                     return;
                 }
+                crate::ezllm::refresh_spent(&cfg);
                 if !send_event(&tx, &cancel, Ev::Stats(rounds, started.elapsed(), used)) {
                     return;
                 }
@@ -1273,8 +1282,10 @@ fn send_round(
         if opts.effort
             && let Some(effort) = cfg.reasoning_effort.as_deref()
         {
-            body["reasoning_effort"] =
-                json!(round_effort(effort, elevate_effort, opts.effort_cap_high));
+            body["reasoning_effort"] = json!(crate::ezllm::effort(
+                cfg,
+                round_effort(effort, elevate_effort, opts.effort_cap_high)
+            ));
         }
         let mut resp =
             send_with_retry(agent, url, cfg, &body, tx, cancel).map_err(SendError::Fatal)?;
@@ -1603,7 +1614,7 @@ into one updated summary. Output no `@@@` blocks.";
             body["max_completion_tokens"] = json!(cap);
         }
         if local.effort && cfg.reasoning_effort.is_some() {
-            body["reasoning_effort"] = json!("low");
+            body["reasoning_effort"] = json!(crate::ezllm::effort(cfg, "low"));
         }
         let mut r = send_with_retry(agent, url, cfg, &body, tx, cancel)?;
         if r.status().as_u16() == 400 && local.any() {
@@ -2668,7 +2679,9 @@ fn send_with_retry(
         if !cfg.api_key.is_empty() {
             req = req.header("Authorization", format!("Bearer {}", cfg.api_key));
         }
-        let (why, secs) = match (req.send_json(body), next) {
+        let req = crate::ezllm::tag(req, cfg);
+        let sent = req.send_json(body).inspect(crate::ezllm::note_call);
+        let (why, secs) = match (sent, next) {
             (Ok(resp), Some(w)) if retryable(resp.status().as_u16()) => {
                 let secs = retry_after(&resp).unwrap_or(w);
                 (format!("HTTP {}", resp.status().as_u16()), secs)
