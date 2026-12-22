@@ -25,6 +25,8 @@ pub struct AiConfig {
     pub timeout_secs: u64,
     /// the model's context window in tokens; ezcode keeps each request to about half
     pub context: usize,
+    /// the user set `context`; otherwise an ezllm gateway's figure wins
+    pub context_set: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -346,6 +348,8 @@ impl AppConfig {
                 })
         };
 
+        let context = pick(&["EZCODE_AI_CONTEXT"], &["ai_context"])
+            .and_then(|v| crate::llm::parse_context(&v));
         let ai = pick(&["EZCODE_MODEL"], &["model", "ai.model"]).map(|model| AiConfig {
             base_url: pick(
                 &["EZCODE_BASE_URL", "OPENAI_BASE_URL"],
@@ -407,9 +411,8 @@ impl AppConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|n| (30..=3600).contains(n))
                 .unwrap_or(crate::llm::DEFAULT_TIMEOUT_SECS),
-            context: pick(&["EZCODE_AI_CONTEXT"], &["ai_context"])
-                .and_then(|v| crate::llm::parse_context(&v))
-                .unwrap_or(crate::llm::DEFAULT_CONTEXT),
+            context: context.unwrap_or(crate::llm::DEFAULT_CONTEXT),
+            context_set: context.is_some(),
         });
 
         let theme = pick(&["EZCODE_THEME"], &["theme", "ui.theme"])

@@ -9,6 +9,7 @@ mod eval;
 mod eval_replay;
 #[cfg(test)]
 mod eval_work;
+mod ezllm;
 mod fmt;
 mod git;
 mod hl;

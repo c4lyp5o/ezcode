@@ -395,7 +395,7 @@ pub fn snapshot(chat: &Chat, msgs: &[Value], preserve_turns: bool) -> String {
         let context = chat
             .cfg
             .as_ref()
-            .map_or(crate::llm::DEFAULT_CONTEXT, |c| c.context);
+            .map_or(crate::llm::DEFAULT_CONTEXT, crate::ezllm::context);
         crate::llm::compact_for_save(&mut msgs, crate::llm::Limits::for_context(context));
     }
     let refs: Vec<Value> = chat
