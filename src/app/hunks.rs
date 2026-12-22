@@ -184,7 +184,7 @@ impl App {
             KeyCode::Char('y') => self.hunk_action(HunkAct::Stage),
             KeyCode::Char('u') => self.hunk_action(HunkAct::Unstage),
             KeyCode::Char('x') => self.hunk_action(HunkAct::Discard),
-            _ => {}
+            _ => self.msg = "no action for that key — ? for help".into(),
         }
         self.keep_line_cursor_visible();
     }

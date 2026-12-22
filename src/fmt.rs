@@ -209,6 +209,32 @@ pub fn repo_program(root: &Path, rel_path: &str, cfg: &AppConfig) -> Option<Stri
     }
 }
 
+/// The Rust edition of the crate holding `rel_path`: the nearest `Cargo.toml` above it,
+/// inside `root`, that names one (`edition.workspace = true` defers to a higher one).
+fn rust_edition(root: &Path, rel_path: &str) -> Option<String> {
+    let mut dir = root.join(rel_path).parent()?.to_path_buf();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(dir.join("Cargo.toml")) {
+            let found = text.lines().find_map(|l| {
+                let v = l
+                    .trim()
+                    .strip_prefix("edition")?
+                    .trim_start()
+                    .strip_prefix('=')?;
+                let year = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                (year.len() == 4 && year.chars().all(|c| c.is_ascii_digit()))
+                    .then(|| year.to_string())
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        if dir == root || !dir.pop() || !dir.starts_with(root) {
+            return None;
+        }
+    }
+}
+
 pub fn format_buffer(
     root: &Path,
     rel_path: &str,
@@ -229,7 +255,10 @@ pub fn format_buffer(
             let args: Vec<String> = match name {
                 "biome" => vec!["format".into(), "--stdin-file-path".into(), file_str],
                 "prettier" => vec!["--stdin-filepath".into(), file_str],
-                "rustfmt" => vec![],
+                // rustfmt reading stdin does not see Cargo.toml, so pass the crate's edition
+                "rustfmt" => rust_edition(root, rel_path)
+                    .map(|e| vec!["--edition".into(), e])
+                    .unwrap_or_default(),
                 "gofmt" => vec![],
                 "ruff" => vec![
                     "format".into(),
@@ -386,6 +415,38 @@ fn run_stdin_stdout_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_rust_edition_for_rustfmt() {
+        let d = std::env::temp_dir().join(format!("ezcode-ed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("crates/a/src")).unwrap();
+        std::fs::write(
+            d.join("Cargo.toml"),
+            "[workspace.package]\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("crates/a/Cargo.toml"),
+            "[package]\nedition.workspace = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rust_edition(&d, "crates/a/src/lib.rs").as_deref(),
+            Some("2024")
+        );
+        std::fs::write(
+            d.join("crates/a/Cargo.toml"),
+            "[package]\nedition = '2021'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            rust_edition(&d, "crates/a/src/lib.rs").as_deref(),
+            Some("2021")
+        );
+        assert_eq!(rust_edition(&d.join("crates"), "x.rs"), None);
+        std::fs::remove_dir_all(&d).ok();
+    }
 
     #[test]
     fn resolves_biome_and_prettier_by_project_files() {

@@ -245,6 +245,33 @@ fn outside_fence(line: &str, fence: &mut Option<(char, usize)>) -> bool {
     fence.is_none()
 }
 
+/// Most characters of a progress note kept.
+const MAX_PROGRESS: usize = 2_000;
+
+/// The last `@@@ PROGRESS` … `@@@ END` block outside fenced code in an AI answer: what it
+/// did, what comes next and what is open, for when the user continues the task.
+pub fn parse_progress(text: &str) -> Option<String> {
+    let mut fence = None;
+    let mut cur: Option<Vec<&str>> = None;
+    let mut last = None;
+    for line in text.lines() {
+        if !outside_fence(line, &mut fence) {
+            continue;
+        }
+        let t = line.trim();
+        match (&mut cur, t) {
+            (None, "@@@ PROGRESS") => cur = Some(vec![]),
+            (Some(_), "@@@ END") => last = cur.take(),
+            (Some(lines), _) if !t.is_empty() => lines.push(t),
+            _ => {}
+        }
+    }
+    // a block the answer never closed still counts
+    let lines = last.or(cur)?;
+    let note: String = lines.join("\n").chars().take(MAX_PROGRESS).collect();
+    (!note.trim().is_empty()).then_some(note)
+}
+
 /// Extract `@@@ MEMORY <fact>` lines outside fenced code blocks in an AI answer.
 pub fn parse_ai(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -371,6 +398,23 @@ fn escape_tag(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_note_is_the_last_block_outside_fences() {
+        let answer = "Fixed two tests.\n```md\n@@@ PROGRESS\ndone: fake\n@@@ END\n```\n\
+@@@ PROGRESS\ndone: old\n@@@ END\n\n@@@ PROGRESS\n  done: fixed esc test\n\n  next: fix scrollbar test\nopen: Windows untested\n@@@ END\nBye.";
+        assert_eq!(
+            parse_progress(answer).as_deref(),
+            Some("done: fixed esc test\nnext: fix scrollbar test\nopen: Windows untested")
+        );
+        assert_eq!(
+            parse_progress("ran out\n@@@ PROGRESS\nnext: rerun tests").as_deref(),
+            Some("next: rerun tests"),
+            "an unclosed block still counts"
+        );
+        assert_eq!(parse_progress("All done.\n@@@ PROGRESS\n@@@ END"), None);
+        assert_eq!(parse_progress("All done."), None);
+    }
 
     #[test]
     fn notes_dedupe_and_forget() {
