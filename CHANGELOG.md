@@ -4,6 +4,8 @@ All notable changes to ezcode are listed here. Format follows [Keep a Changelog]
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
 ### Added
 - On an ezllm gateway, ezcode uses the model's context window and effort levels from ezllm, names itself and this run on each request, shows ezllm's call id in errors, and shows what the run has cost on the AI panel.
 - The AI can check its edits before it proposes them: it runs a command, such as your tests, in a temporary copy of the repository with its edits applied. Your files stay unchanged, the same rules and approval apply, and the copy is deleted afterwards.
