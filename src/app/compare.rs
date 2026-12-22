@@ -78,7 +78,7 @@ impl App {
                     self.apply_commit_spec(spec, label);
                 }
             }
-            _ => {}
+            _ => self.msg = "no action for that key — ? for help".into(),
         }
     }
 
@@ -107,7 +107,10 @@ impl App {
             KeyCode::Backspace => {
                 self.compare_input.pop();
             }
-            KeyCode::Tab => self.complete_ref(),
+            KeyCode::Tab => {
+                // complete the typed ref; the commit picker is H
+                self.complete_ref();
+            }
             KeyCode::Enter if self.compare_input.trim().is_empty() => {
                 self.comparing = false;
                 self.set_base(self.base_idx);

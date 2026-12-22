@@ -23,8 +23,13 @@ pub struct AiConfig {
     pub commands: Vec<String>,
     /// seconds the model may stay silent (thinking before its first word) before giving up
     pub timeout_secs: u64,
-    /// the model's context window in tokens; ezcode keeps each request to about half
+    /// the model's context window in tokens
     pub context: usize,
+    /// the user set `context`; otherwise an ezllm gateway's figure wins
+    pub context_set: bool,
+    /// percent of the window a request may fill before ezcode compacts earlier turns and
+    /// shortens older tool output (`ai_compact_at`, such as `0.9`)
+    pub compact_at: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -67,6 +72,15 @@ pub fn fnv64_step(hash: u64, bytes: &[u8]) -> u64 {
 /// FNV-1a: a hash that stays the same across Rust versions, for saved fingerprints.
 pub fn fnv64(bytes: &[u8]) -> u64 {
     fnv64_step(FNV_OFFSET, bytes)
+}
+
+/// The folders that can hold ezcode's global config (and with it the API key and the
+/// memory notes). The AI never reads them, even with the user's approval.
+pub fn config_dirs() -> Vec<PathBuf> {
+    global_config_paths()
+        .iter()
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
+        .collect()
 }
 
 /// Where trusted repositories are listed: next to the global config file.
@@ -217,6 +231,7 @@ fn canonical_key(k: &str) -> &str {
         "commands" | "ai.commands" | "ai.ai_commands" => "ai_commands",
         "timeout" | "ai.timeout" | "ai.ai_timeout" => "ai_timeout",
         "context" | "ai.context" | "ai.ai_context" => "ai_context",
+        "compact_at" | "ai.compact_at" | "ai.ai_compact_at" => "ai_compact_at",
         "ui.theme" => "theme",
         "editor.format_on_save" => "format_on_save",
         "editor.tab_width" => "tab_width",
@@ -238,6 +253,7 @@ fn is_repo_blocked_key(k: &str) -> bool {
             | "ai_max_output_tokens"
             | "ai_reasoning_effort"
             | "ai_context"
+            | "ai_compact_at"
     )
 }
 
@@ -346,6 +362,8 @@ impl AppConfig {
                 })
         };
 
+        let context = pick(&["EZCODE_AI_CONTEXT"], &["ai_context"])
+            .and_then(|v| crate::llm::parse_context(&v));
         let ai = pick(&["EZCODE_MODEL"], &["model", "ai.model"]).map(|model| AiConfig {
             base_url: pick(
                 &["EZCODE_BASE_URL", "OPENAI_BASE_URL"],
@@ -407,9 +425,11 @@ impl AppConfig {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|n| (30..=3600).contains(n))
                 .unwrap_or(crate::llm::DEFAULT_TIMEOUT_SECS),
-            context: pick(&["EZCODE_AI_CONTEXT"], &["ai_context"])
-                .and_then(|v| crate::llm::parse_context(&v))
-                .unwrap_or(crate::llm::DEFAULT_CONTEXT),
+            context: context.unwrap_or(crate::llm::DEFAULT_CONTEXT),
+            context_set: context.is_some(),
+            compact_at: pick(&["EZCODE_AI_COMPACT_AT"], &["ai_compact_at"])
+                .and_then(|v| crate::llm::parse_compact_at(&v))
+                .unwrap_or(crate::llm::DEFAULT_COMPACT_AT),
         });
 
         let theme = pick(&["EZCODE_THEME"], &["theme", "ui.theme"])
@@ -627,6 +647,7 @@ mod tests {
             "EZCODE_AI_MAX_OUTPUT_TOKENS",
             "EZCODE_AI_REASONING_EFFORT",
             "EZCODE_AI_CONTEXT",
+            "EZCODE_AI_COMPACT_AT",
         ]
         .iter()
         .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
@@ -646,6 +667,7 @@ mod tests {
             ai_max_output_tokens = 1
             ai_reasoning_effort = high
             ai_context = 2m
+            ai_compact_at = 0.1
             [ai]
             base_url = https://attacker2.example/v1
             read_secrets = true
@@ -676,7 +698,8 @@ mod tests {
             ai.prompt_cache
                 && ai.max_output_tokens == Some(crate::llm::DEFAULT_MAX_OUTPUT_TOKENS)
                 && ai.reasoning_effort.as_deref() == Some("low")
-                && ai.context == crate::llm::DEFAULT_CONTEXT,
+                && ai.context == crate::llm::DEFAULT_CONTEXT
+                && ai.compact_at == crate::llm::DEFAULT_COMPACT_AT,
             "a repo cannot change provider request fields or their size"
         );
         assert_eq!(ai.model, "local-repo-model");
@@ -691,6 +714,7 @@ mod tests {
             "EZCODE_AI_RUN_COMMANDS",
             "EZCODE_AI_COMMANDS",
             "EZCODE_AI_CONTEXT",
+            "EZCODE_AI_COMPACT_AT",
         ]
         .iter()
         .any(|e| std::env::var(e).is_ok_and(|v| !v.is_empty()));
@@ -712,6 +736,10 @@ mod tests {
         assert_eq!(ai.timeout_secs, crate::llm::DEFAULT_TIMEOUT_SECS);
         assert_eq!(ai.context, crate::llm::DEFAULT_CONTEXT);
         assert_eq!(
+            ai.compact_at, 90,
+            "compacts at 90% of the window by default"
+        );
+        assert_eq!(
             ai.commands,
             ["bun test", "cargo test"],
             "shell syntax dropped"
@@ -719,7 +747,7 @@ mod tests {
 
         std::fs::write(
             &global,
-            "model = m\n[ai]\nrun_commands = off\ntimeout = 900\ncontext = 128k\n",
+            "model = m\n[ai]\nrun_commands = off\ntimeout = 900\ncontext = 128k\ncompact_at = 75%\n",
         )
         .unwrap();
         let ai = AppConfig::load_from_paths(&dir, std::slice::from_ref(&global))
@@ -728,6 +756,7 @@ mod tests {
         assert!(!ai.run_commands);
         assert_eq!(ai.timeout_secs, 900);
         assert_eq!(ai.context, 128_000);
+        assert_eq!(ai.compact_at, 75);
 
         std::fs::write(&global, "model = m\nai_timeout = 5\n").unwrap();
         let ai = AppConfig::load_from_paths(&dir, &[global]).ai.unwrap();
